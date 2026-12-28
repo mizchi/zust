@@ -9,8 +9,10 @@ Use an executable filesystem with about 2 GiB free for temporary files.
 
 Wall time includes process startup and linking. The cold target and XDG cache start
 empty for each tool in each round. Registry downloads and the OS page cache are warm.
-The no-op number is the median of three commands. Each edit builds on the preceding
-one. The second edit changes which duplicates are reported, and undo restores both.
+Record the first repeat separately, including any recompilation. The no-op number
+is the median of the next three builds, all without recompilation. Each edit builds
+on the preceding one. The second edit changes which duplicates are reported, and
+undo restores both.
 """
 
 import subprocess
@@ -58,7 +60,7 @@ def main():
         edits = {"message": message, "threshold": threshold, "undo": source}
         return main, edits, ["-p", "similarity-rs"]
 
-    compare(args, REV, PHASES, prepare, probe, hosts=(25, 8, 8))
+    compare(args, REV, PHASES, prepare, probe, hosts=(25, 8, 8), settle=True)
 
 
 if __name__ == "__main__":

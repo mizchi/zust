@@ -235,7 +235,7 @@ fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &Change<'_>, original: Option
         trait_scope_item_base: None, blanket_scope_cache: None, trait_scope_names: Default::default(), fmt_by_position: Default::default(),
         cache_numeric_from_scopes: false, os_string_ext_scope_key: None, must_use_key: None,
         imported_variant_keys: Default::default(), refs: vec![], scoped_associated: Default::default(),
-        group_keys: Default::default(), scoped_group_keys: Default::default(), srefs: vec![], crefs: vec![],
+        group_keys: Default::default(), scoped_group_keys: Default::default(), nested_inline_keys: Default::default(), srefs: vec![], crefs: vec![],
         n_parsed: 1, ext_items: vec![false; n], inl: Default::default(), cl: opts.backend, backend_id: opts.backend_id(),
         target: opts.target, wasm_exports: Default::default(), prelude_line0, dep_ranges: vec![],
         asts: Default::default(), encl: Default::default(), sig_keys: Default::default(), aliases_key: Default::default(),

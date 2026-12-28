@@ -21,6 +21,44 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn release_workspace_reuses_reach_and_tracks_new_dependency_calls() {
+    let dir = scratch("release-reach");
+    fs::write(dir.join("ws.txt"), "lib a a.rs\nlib b b.rs a\nbin app app.rs a b\n").unwrap();
+    fs::write(dir.join("a.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+    let dep = dir.join("b.rs");
+    fs::write(&dep, "pub fn two() -> i32 { a::one() + 1 }\n").unwrap();
+    let build = |expr: &str, expected: Option<&str>, verify: bool| {
+        fs::write(dir.join("app.rs"), format!(r#"fn main() {{ println!("{{}}", {expr}); }}"#)).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zustc"));
+        cmd.args(["build", "ws.txt", "-O", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_DEBUG_REACH", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY");
+        if verify {
+            cmd.env("ZUSTC_DEP_PART_VERIFY", "1");
+        }
+        let result = cmd.output().unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), expected.is_some(), "{trace}");
+        if let Some(value) = expected {
+            let output = Command::new(dir.join("out/app")).output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+        }
+        trace
+    };
+    assert!(build("a::one() + 2", Some("3"), false).contains("reach app:"));
+    assert!(!build("a::one() + 4", Some("5"), false).contains("reach app:"));
+    build("b::two() + 4", Some("6"), true);
+    build("b::two() + 5", Some("7"), true);
+    fs::write(&dep, "pub fn two() -> i32 { a::one() + 7 }\n").unwrap();
+    build("b::two() + 5", Some("13"), true);
+    build("b::missing()", None, true);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn optimized_format_updates_only_its_own_fixed_width_prefix() {
     let dir = scratch("format-prefix");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
@@ -864,6 +902,44 @@ fn main() { println!("{}", value()); }
     run(&source.replace("+ 1", "- 1"), Some("8"), true);
     run(&source.replace("dep::BASE + 1", "false"), None, true);
     run(&source.replace("u32 { dep::BASE + 1", "bool { false"), Some("false"), false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_impl_members_revalidate_owners_declarations_and_cycles() {
+    let dir = scratch("workspace-impl-members");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 9;\n").unwrap();
+    let original = "trait Get { type Value; }\nstruct S;\nimpl Get for S { type Value = u32; }\nfn main() { let x: u32 = dep::N + 1; println!(\"{}\", x); }\n";
+    let check = |source: &str, reuse: bool, diagnostic: &str| {
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(trace.contains("program: reused impl member checks"), reuse, "{trace}");
+        assert_eq!(result.status.success(), diagnostic.is_empty(), "{trace}");
+        assert!(trace.contains(diagnostic), "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "-j", "1", "--no-cache"]);
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    check(original, false, "");
+    check(&original.replace("+ 1", "- 1"), true, "");
+    check(&original.replace("dep::N + 1", "false"), true, "mismatched types");
+    let extra = original.replace("type Value =", "type Extra =");
+    check(&extra, false, "E0437");
+    check(&extra.replace("+ 1", "+ 2"), false, "E0437");
+    check(&original.replace("type Value =", "type Value = u32; type Value ="), false, "E0201");
+    check(&original.replace("type Value;", "type Extra;"), false, "E0437");
+    let cycle = original.replace("impl Get for S {", "impl Get for S where Self::Value: Copy {");
+    check(&cycle, false, "E0275");
+    check(&cycle.replace("+ 1", "+ 2"), false, "E0275");
     fs::remove_dir_all(dir).unwrap();
 }
 

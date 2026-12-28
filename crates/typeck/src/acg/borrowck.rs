@@ -273,6 +273,7 @@ pub struct Bk {
     /// Returned calls of a pinned receiver's method, or of a reference receiver's whose result names no region, use
     /// the sources produced by call lowering, including an empty result. For callback
     /// arguments the key is the closure expression and the sources exclude confined captures.
+    /// For a reference argument supplying a generic value, key the copied contents by the argument path.
     pub(crate) returned_calls: HashMap<usize, Vec<Src>>,
     /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
     /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
@@ -1357,6 +1358,18 @@ pub(crate) fn static_dyn_text(n: &str) -> bool {
 pub fn is_view(prog: &Program, sid: u32) -> bool {
     let b = prog.base_of(sid);
     VIEWS.contains(&prog.structs[b as usize].name.as_str()) && prog.struct_item.get(b as usize).is_some_and(|&i| i >= prog.prelude_from)
+}
+
+// The prelude does not spell out the lifetimes of guards and
+// iterators. Even a result with no region slots may contain one.
+fn contains_view(prog: &Program, ty: Ty, depth: u32) -> bool {
+    if depth >= 24 { return true; }
+    match ty {
+        Ty::Struct(sid) => is_view(prog, sid)
+            || prog.structs[sid as usize].args.iter().any(|&arg| contains_view(prog, arg, depth + 1)),
+        Ty::Box(t) | Ty::Slice(t) | Ty::Array(t, _) => contains_view(prog, *t, depth + 1),
+        _ => false,
+    }
 }
 
 /// Whether a trait object's text names a lifetime other than `'static` and those its `for<..>` binds: `dyn Fn() + 'a`,
@@ -6645,6 +6658,22 @@ impl Cx<'_> {
             return false;
         }
         let Some(regions) = &sig.regions else {
+            // An owned result such as Result<Units<R>, E> constructed
+            // from &Sections<R> may carry the references in R. Its
+            // signature has no slot for the loan of Sections itself.
+            // Preserve the contents of the argument like an explicit
+            // dereference, even when R is instantiated with a reference.
+            if !sig.has_self && sig.ret_from == 1 << 63
+                && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
+                && matches!(sig.params[index], Ty::Ref(false, Ty::Struct(_)))
+                && (0..sig.generics.len().min(64) as u8).any(|k|
+                    super::names_param(self.prog, sig.params[index], k, 0) && super::names_param(self.prog, sig.ret, k, 0))
+                && super::regionck::count(self.prog, sig.params[index], 0) == Some(1)
+                && super::regionck::count(self.prog, sig.ret, 0) == Some(0)
+                && !contains_view(self.prog, sig.ret, 0)
+            {
+                return true;
+            }
             // With an elided lookup key such as remove_entry<Q>(&mut self, key: &Q),
             // the empty result mask excludes the outer loan. A generic result can
             // still hold references from the referent.
@@ -6714,6 +6743,15 @@ impl Cx<'_> {
     /// Whether the result of calling id may borrow from its argument i (self is 0).
     pub(crate) fn bk_ret_from(&self, id: u32, i: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
+        // With one borrowed input, a prelude view returned with an
+        // omitted lifetime (e.g. fn get(&S<T>) -> Ref<T>) borrows it.
+        if i == 0 && !sig.has_self && sig.regions.is_none() && sig.ret_from == 1 << 63
+            && matches!(sig.params.as_slice(), [Ty::Ref(_, Ty::Struct(_))])
+            && self.prog.item_of[id as usize].is_some_and(|n| n < self.prog.prelude_from)
+            && contains_view(self.prog, sig.ret, 0)
+        {
+            return true;
+        }
         if i == 0 && self.bk_cow_borrows_input(id) {
             return true;
         }
@@ -10813,10 +10851,18 @@ impl Cx<'_> {
                 if let Some(id) = self.fn_item(f) {
                     let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
                     for (i, a) in args.iter().enumerate() {
-                        if matches!(strip_paren(a), Expr::Closure(..))
+                        if matches!(strip_paren(a), Expr::Closure(..) | Expr::Path(None, _))
                             && let Some(sources) = self.bk.returned_calls.get(&(a as *const Expr as usize))
                         {
                             out.extend_from_slice(sources);
+                        } else if user && !self.prog.sigs[id as usize].has_self
+                            && self.prog.sigs[id as usize].regions.is_none()
+                            && let Expr::Ref(false, place) = value_tail(a)
+                            && self.bk_ret_skips_argument_region(id, i)
+                        {
+                            // A direct return from parse(&x) keeps x's
+                            // references just as a let-bound result does.
+                            self.bk_direct(place, out);
                         } else if (user && self.bk_ret_from(id, i)) || (i == 0 && self.bk_cow_borrows_input(id)) || self.bk_param_flows(id, i) {
                             self.bk_direct(a, out);
                         } else if user && self.bk_ret_skips_reference_region(id, i)

@@ -285,6 +285,12 @@ mod helper {
     pub fn show(f: &mut fmt::Formatter<'_>) -> fmt::Result {
         render(f)
     }
+
+    // Both paths inline render and must see the new import on each edit.
+    #[inline(always)]
+    pub fn echo(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render(f)
+    }
 }
 
 mod other {
@@ -298,21 +304,22 @@ mod other {
 struct Render;
 impl std::fmt::Display for Render {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        helper::show(f)
+        helper::show(f)?;
+        helper::echo(f)
     }
 }
 fn main() { println!("{}", Render); }
 "#;
     let run = |name: &str| {
-        let mut session = Session::new(Options { opt: true, jobs: 1, ..Default::default() });
+        let mut session = Session::new(Options { opt: true, jobs: 4, ..Default::default() });
         session.load_cache(&cache);
         session.build(&source.replace("TRAIT", name), &out).unwrap();
         session.save_cache(&cache).unwrap();
         std::process::Command::new(&out).output().unwrap().stdout
     };
-    assert_eq!(run("Debug"), b"\"text\"\n");
-    assert_eq!(run("Display"), b"text\n");
-    assert_eq!(run("Debug"), b"\"text\"\n");
+    assert_eq!(run("Debug"), b"\"text\"\"text\"\n");
+    assert_eq!(run("Display"), b"texttext\n");
+    assert_eq!(run("Debug"), b"\"text\"\"text\"\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

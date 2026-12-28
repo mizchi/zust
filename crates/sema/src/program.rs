@@ -6582,7 +6582,8 @@ impl Program {
         // (or with two impls for one type, `impl Mul<u8> for S` beside `impl Mul<S> for S`: the arguments choose. So
         // too for two whose types overlap, rustix's `impl<T> Buffer<T> for &mut [T]` beside `impl<T> Buffer<T> for &mut
         // [MaybeUninit<T>]`, both for a `&mut [MaybeUninit<u8>]` (xattr's `B: Buffer<u8>`'s `B::Output`))
-        let mut heads: FxMap<&str, Vec<(&TySyn, &[TySyn], Vec<&str>)>> = FxMap::default();
+        type Head<'a> = (&'a TySyn, &'a [TySyn], Vec<&'a str>);
+        let mut heads: FxMap<&str, FxMap<Option<&str>, Vec<Head<'_>>>> = FxMap::default();
         for sm in &sums[..user.min(sums.len())] {
             let (Some(tr), Some(st)) = (sm.impl_trait.as_deref().filter(|_| !sm.impl_trait_args.is_empty()), sm.impl_self_ty.as_ref()) else { continue };
             let tr = tr.split('<').next().unwrap_or(tr).trim();
@@ -6592,16 +6593,25 @@ impl Program {
             }
             let generics: Vec<&str> = sm.impl_generics.iter().map(|(name, _)| name.as_str()).collect();
             let of = heads.entry(tr).or_default();
-            if of.iter().any(|(t, a, g)| {
+            let name = impl_head_name(st, &generics);
+            let overlaps = |group: &Vec<Head<'_>>| group.iter().any(|(t, a, g)| {
                 if *t == st {
                     *a != sm.impl_trait_args.as_slice()
                 } else {
                     syn_may_overlap(t, g, st, &generics)
                 }
-            }) {
+            });
+            // Unknown heads can unify with any named self type in either
+            // declaration order. Two different known names cannot.
+            let found = if name.is_some() {
+                of.get(&name).is_some_and(overlaps) || of.get(&None).is_some_and(overlaps)
+            } else {
+                of.values().any(overlaps)
+            };
+            if found {
                 p.targ_traits.insert(tr.to_string());
             } else {
-                of.push((st, &sm.impl_trait_args, generics));
+                of.entry(name).or_default().push((st, &sm.impl_trait_args, generics));
             }
         }
         if !p.targ_traits.is_empty() {
@@ -7217,7 +7227,7 @@ impl Program {
         }
         let sums: &[Summary] = &*sums_mut;
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
-        let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
+        let mut self_tys: FxMap<(&str, &str), ImplItems> = FxMap::default();
         let mut auto_object_impls: FxMap<(&str, &str), usize> = FxMap::default();
         let mut deferred_projection_conflicts = vec![];
         let trait_self = TySyn::Named("Self".into());
@@ -8653,7 +8663,7 @@ impl Program {
                         && sums[b].impl_generics.iter().all(|(_, bs)| bs.is_empty())
                         && !sums[b].impl_trait_args.is_empty();
                     if !open && !unconditional { continue; }
-                    for &c in concrete {
+                    for &c in &concrete.all {
                         if c >= user || dependency_items.get(c) == Some(&true)
                             || matches!(sums[c].impl_self_ty, Some(TySyn::Ref(..)))
                             || !sums[c].impl_generics.iter().all(|(_, bs)| bs.is_empty())
@@ -31692,9 +31702,26 @@ pub fn names_ambiguous_const(e: &crate::parse::Expr, ambiguous: &FxSet<String>, 
     found
 }
 
+#[derive(Default)]
+struct ImplItems<'a> {
+    all: Vec<usize>,
+    inputs: Option<Box<crate::traits::HeadIndex<&'a str>>>,
+}
+
+/// syn_unify can match two different names here only through a
+/// parameter. Leave inferred types, projections and const expressions
+/// (which normalize_impl_header may rewrite) in the open set.
+fn impl_input_name(sm: &Summary) -> Option<&str> {
+    match sm.impl_trait_args.first()? {
+        TySyn::Named(n) if !sm.impl_generics.iter().any(|(g, _)| g.strip_prefix('?').unwrap_or(g) == n) => Some(n),
+        TySyn::App(n, _) => Some(n),
+        _ => None,
+    }
+}
+
 /// The impl of header sm overlaps an earlier impl of trait tr for sn: their self types and trait arguments unify
 /// (`impl<T> Tr for (T, T)` and `impl Tr for (usize, isize)` do not; nor `impl Tr<u8> for S` and `impl Tr<u16> for S`)
-fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize>>, deferred: &mut Vec<(usize, usize)>, sums: &[Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool, dependency_items: &[bool]) -> bool {
+fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), ImplItems<'a>>, deferred: &mut Vec<(usize, usize)>, sums: &'a [Summary], user: usize, ii: usize, sn: &'a str, tr: &'a str, dup: bool, dependency_items: &[bool]) -> bool {
     let list = seen.entry((sn, tr)).or_default();
     // (two impls of dependencies were checked when those were: only a pair with one of the crate's is compared)
     let dep = |i: usize| dependency_items.get(i) == Some(&true);
@@ -31708,9 +31735,23 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
         normalize_impl_header(p, &mut header, &gs);
         (header, gs)
     };
-    let r = dup && list.iter().any(|&k| compared(k)) && {
+    let input = impl_input_name(&sums[ii]);
+    // Most groups have only one impl. Build a second index only for
+    // larger groups where the current input can actually use it.
+    if input.is_some() && list.all.len() >= 8 && list.inputs.is_none() {
+        let mut index = crate::traits::HeadIndex::default();
+        for &k in &list.all {
+            index.add(impl_input_name(&sums[k]), k);
+        }
+        list.inputs = Some(Box::new(index));
+    }
+    let (same, open) = match (&list.inputs, input) {
+        (Some(index), Some(name)) => index.candidates(name),
+        _ => (list.all.as_slice(), &[][..]),
+    };
+    let r = dup && same.iter().chain(open).any(|&k| compared(k)) && {
         let (t, gs) = key(&sums[ii]);
-        list.iter().filter(|&&k| compared(k)).any(|&k| {
+        crate::traits::merge_sorted(same, open).filter(|&k| compared(k)).any(|k| {
             let (u, g) = key(&sums[k]);
             if crate::types::fn_quals_differ(&sums[ii], &sums[k]) {
                 return false;
@@ -31763,7 +31804,10 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
             true
         })
     };
-    list.push(ii);
+    if let Some(index) = &mut list.inputs {
+        index.add(input, ii);
+    }
+    list.all.push(ii);
     r
 }
 
@@ -32595,6 +32639,42 @@ struct WideArrayAssoc {
     value: Ty,
 }
 
+
+/// A necessary name match for syn_may_overlap. Peel only constructors
+/// whose contents it compares. Projections and generic parameters must
+/// still be checked against every name.
+fn impl_head_name<'a>(t: &'a TySyn, generics: &[&str]) -> Option<&'a str> {
+    match t {
+        TySyn::Named(n) if !generics.contains(&n.as_str()) => Some(n),
+        TySyn::App(n, _) => Some(n),
+        TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => impl_head_name(inner, generics),
+        _ => None,
+    }
+}
+
+#[test]
+fn impl_head_names_keep_every_possible_overlap() {
+    use TySyn::{App, Assoc, Named, Ref, Slice};
+    let named = |s: &str| Named(s.to_string());
+    let slice = |t| Ref(true, Box::new(Slice(Box::new(t))));
+    let cases = [
+        named("T"), named("A"), named("B"), Assoc(Box::new(named("T")), "Item".into()),
+        App("A".into(), vec![named("T")]), App("A".into(), vec![named("B")]),
+        slice(named("T")), slice(named("B")), slice(App("MaybeUninit".into(), vec![named("T")])),
+    ];
+    assert_eq!(impl_head_name(&cases[8], &["T"]), Some("MaybeUninit"));
+    for a in &cases {
+        for b in &cases {
+            for ga in [&["T"][..], &[]] {
+                for gb in [&["T"][..], &[]] {
+                    if let (Some(x), Some(y)) = (impl_head_name(a, ga), impl_head_name(b, gb)) {
+                        assert!(x == y || !syn_may_overlap(a, ga, b, gb));
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Whether two impls' self types, a's with the generics ga and b's with gb, may be one type: a generic of either
 /// matches any type (`&mut [T]` and `&mut [MaybeUninit<T>]`)

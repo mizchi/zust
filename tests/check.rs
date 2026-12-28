@@ -2417,6 +2417,28 @@ fn main() {}
 }
 
 #[test]
+fn repeated_trait_where_bounds_still_check_each_callers_requirements() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+trait Marker {}
+trait ViewWithReferenceBound where for<'a> &'a Self: Marker {}
+trait ViewWithReferenceBoundExtra {}
+fn unrelated<T: ViewWithReferenceBoundExtra>() {}
+fn first<T: ViewWithReferenceBound>() where for<'a> &'a T: Marker {}
+fn second<U: ViewWithReferenceBound>() {}
+fn main() {}
+"#;
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains("U: Marker")), "{errors:?}");
+    let complete = src.replace("fn second<U: ViewWithReferenceBound>()", "fn second<U: ViewWithReferenceBound>() where for<'a> &'a U: Marker");
+    let errors = check(&complete);
+    assert!(errors.is_empty(), "{errors:?}");
+    let generic = src.replace("trait Marker {}", "trait Marker {} impl<T: ?Sized> Marker for &T {}");
+    let errors = check(&generic);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn trait_where_self_outlives_bounds_apply_to_generic_callers() {
     let source = r#"
 trait Layer<S> where Self: 'static {}
@@ -3974,6 +3996,50 @@ fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
 }
 
 #[test]
+fn owned_generic_results_keep_loans_in_the_referent() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for result in ["parse(r)", "parse(&x)", "let u = parse(r); u", "let u = parse(&x); u"] {
+        for data in ["input", "s.as_str()"] {
+            let src = format!("struct Source<R> {{ data: R }}
+                struct Units<R> {{ field: R }}
+                fn parse<R: Copy>(s: &Source<R>) -> Units<R> {{ Units {{ field: s.data }} }}
+                fn read<'a>(input: &'a str, s: String) -> Units<&'a str> {{
+                    let x = Source {{ data: {data} }};
+                    let r = &x;
+                    {result}
+                }}
+                fn main() {{ let _ = read(\"safe\", String::from(\"local\")); }}");
+            let ds = check(&src);
+            if data == "input" {
+                assert!(ds.is_empty(), "{src}: {ds:?}");
+            } else {
+                assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+            }
+        }
+    }
+    // A lifetime on the output itself can still name the outer loan.
+    for ret in ["Units<'_, R>", "Units<R>"] {
+        let src = format!("struct Source<R> {{ data: R }}
+            struct Units<'a, R> {{ field: &'a R }}
+            fn parse<R>(s: &Source<R>) -> {ret} {{ Units {{ field: &s.data }} }}
+            fn leak<'a>(x: Source<u8>) -> Units<'a, u8> {{ let r = &x; parse(r) }}
+            fn main() {{ let _ = leak(Source {{ data: 3u8 }}); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+    }
+    // Ref has a loan even though the prelude does not write its lifetime.
+    for result in ["view(r)", "let v = view(r); v"] {
+        let src = format!("use std::cell::{{Ref, RefCell}};
+            struct Holder<T> {{ value: RefCell<T> }}
+            fn view<T>(s: &Holder<T>) -> Ref<T> {{ s.value.borrow() }}
+            fn leak<'a>(s: Holder<u8>) -> Ref<'a, u8> {{ let r = &s; {result} }}
+            fn main() {{ let _ = leak(Holder {{ value: RefCell::new(1) }}); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn and_then_copying_a_reference_field_keeps_the_underlying_loan() {
     for (binding, capture) in [("", ""), ("let holder = &holder;", ""), ("", "move ")] {
         for bytes in ["input", "&local"] {
@@ -5377,6 +5443,35 @@ fn review68_supertraits_equations_defaults() {
     assert_eq!(s.check(long).iter().map(|d| d.line).collect::<Vec<_>>(), vec![12], "{:?}", s.check(long));
     for ok in ["trait A8<U>: std::ops::Deref<Target = U> {}\ntrait A7<U>: A8<U> {}\ntrait A6<U>: A7<U> {}\ntrait A5<U>: A6<U> {}\ntrait A4<U>: A5<U> {}\ntrait A3<U>: A4<U> {}\ntrait A2<U>: A3<U> {}\ntrait A1<U>: A2<U> {}\ntrait A0<U>: A1<U> {}\nfn project<T: A0<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "trait View<U> where Self: std::ops::Deref<Target = U> {}\nfn project<T: View<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "trait Num where Self: Copy {}\nfn repeat<T: Num>(x: T) -> [T; 3] {\n    [x; 3]\n}\nfn main() {}\n", "trait View<U>: std::ops::Deref<Target = U> {}\nfn project<T: View<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "enum E<T, U = ()> {\n    V(T, U),\n}\nfn main() {\n    let e = E::<u8, ()>::V(1, ());\n    match e {\n        E::<u8>::V(..) => {}\n    }\n}\n"] {
         assert!(s.check(ok).is_empty(), "{:?}", s.check(ok));
+    }
+}
+
+#[test]
+fn impl_arguments_obey_later_and_prelude_trait_bounds() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (implementation, missing) in [
+        ("Fit<Good>", None),
+        ("Fit<Bad>", Some("Bad: Marker")),
+        ("CopyFit<u8>", None),
+        ("CopyFit<String>", Some("String: Copy")),
+    ] {
+        let src = format!(r#"
+struct Good;
+struct Bad;
+struct Reader;
+impl {implementation} for Reader {{}}
+trait Fit<T: Marker> {{}}
+trait CopyFit<T: Copy> {{}}
+trait Marker {{}}
+impl Marker for Good {{}}
+fn main() {{}}
+"#);
+        let errors = session.check(&src);
+        if let Some(bound) = missing {
+            assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains(bound)), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
     }
 }
 
@@ -16651,6 +16746,33 @@ fn recursive_box_assignments_point_to_unification() {
     ] {
         let ds = Session::new(Options::default()).check(src);
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("overflow assigning")), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn many_trait_inputs_preserve_open_impls_and_the_first_conflict() {
+    let header = "trait Conv<T> {} struct Reader; struct A;\n";
+    let mut many = String::new();
+    for i in 0..40 {
+        many.push_str(&format!("struct In{i}; impl Conv<In{i}> for Reader {{}}\n"));
+    }
+    let concrete = "impl Conv<A> for Reader {}\n";
+    let blanket = "trait Marker {} impl Marker for A {} impl<T: Marker> Conv<T> for Reader {}\n";
+    let check = |body: String| Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{header}{body}\nfn main() {{}}"));
+    let valid = check(format!("{many}{blanket}"));
+    assert!(valid.is_empty(), "{valid:?}");
+    // An open impl remains visible when the index is created, added
+    // afterwards or itself being checked against a concrete input.
+    for (body, line) in [
+        (format!("{blanket}{many}{concrete}"), 43),
+        (format!("{many}{blanket}{concrete}"), 43),
+        (format!("{many}{concrete}{blanket}"), 43),
+        (format!("{many}impl<T> Conv<A> for T {{}}\n{concrete}"), 43),
+        (format!("{many}impl Conv<In3> for Reader {{}}\nimpl Conv<In2> for Reader {{}}"), 42),
+        (format!("{many}type Alias = In3; impl Conv<Alias> for Reader {{}}"), 42),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains("conflicting implementations")), "{errors:?}");
     }
 }
 

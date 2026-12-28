@@ -5361,6 +5361,15 @@ impl Cx<'_> {
             && self.peek(arg).is_some_and(|source| source != target)
         {
             let mut path = p.clone();
+            // Keep the trait in the path when inserting the inferred
+            // owner. Rewriting to T::try_from could select T's own fn.
+            if self.inherent_try_from(target) {
+                path.segs = vec![tr.clone(), conversion.clone()];
+                let ty = PTy::Path(None, path_of(&self.prog.tn(target)));
+                let call = Expr::Call(Box::new(Expr::Path(Some(Box::new(ty)), path)), args.clone());
+                let ne = self.keep_expr(mcall(call, method, margs.clone()));
+                return self.method_call(ne, expected);
+            }
             let mut owner = tr.clone();
             owner.name = self.prog.tn(target);
             owner.text = owner.name.clone();
@@ -19449,7 +19458,7 @@ impl Cx<'_> {
                 && matches!(strip_paren(a), Expr::Path(None, _))
                 && let Some((place, Some(Ty::Ref(false, inner)))) = self.bk_place(a)
                 && place.proj.is_empty()
-                && (matches!(pt, Ty::Ref(false, pointee) if sig0.regions.is_some() || matches!(pointee, Ty::Param(_)))
+                && (matches!(pt, Ty::Ref(false, _))
                     && !store_args.contains(&(i + skip))
                     && self.bk_ret_skips_argument_region(id, i + skip)
                     || exp.is_some_and(|expected| {
@@ -19584,6 +19593,11 @@ impl Cx<'_> {
                 for source in srcs {
                     if source == from {
                         let copied = self.bk_copy_out_of(local, inner);
+                        if !sig0.has_self && sig0.regions.is_none() && matches!(pt, Ty::Ref(false, Ty::Struct(_)))
+                            && self.bk_ret_skips_argument_region(id, i + skip)
+                        {
+                            self.bk.returned_calls.insert(*a as *const Expr as usize, vec![borrowck::Src::Local(copied)]);
+                        }
                         self.bk.src(borrowck::Src::Local(copied));
                     } else {
                         self.bk.src(source);

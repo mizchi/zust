@@ -4263,14 +4263,15 @@ fn reach_file_name(name: &str, trait_fns: bool) -> String {
     format!("{name}.{}", if trait_fns { "check-reach" } else { "reach" })
 }
 
-/// Keep a native development binary's full dependency layout stable
+/// Keep a native application binary's full dependency layout stable
 /// across source edits. It can then reuse the same reach, program,
 /// item offsets and caller keys even when the body record changes.
 /// For a single dependency pruning bodies has no cross-crate layout
 /// fanout, so retain the usual body pruning and retry behavior.
 fn stable_binary(c: &CrateSpec, deps: &[usize], opts: &Options) -> bool {
-    !c.lib && !c.test && !c.shared && !opts.opt && !opts.no_cache && opts.module_writer.is_none()
+    !c.lib && !c.test && !c.shared && !opts.no_cache && opts.module_writer.is_none()
         && deps.len() > 1 && opts.target == crate::target::Target::X86_64Linux
+        && (!opts.opt || !opts.test && !c.cap_lints && !opts.prefer_minclif)
 }
 
 /// A crate's reach (reach_by_name): (crate, item, the item's hash) of every item reached when every body is read,
@@ -5923,6 +5924,13 @@ impl Session {
         let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
         let op = out_dir.join(format!("{}.o", c.name).as_str());
         let cp = out_dir.join(format!("{}.cache", c.name).as_str());
+        // An immutable registry library with no editable dependencies is
+        // reused as a whole object. Keep its normal fingerprints, dependency
+        // interface and analysis cache. An attached proc macro contributes
+        // its expansion here, not an editable Rust body.
+        let whole_object = !self.opts.no_cache && c.shared && c.lib && !c.test
+            && deps.iter().all(|&j| crates[j].shared || crates[j].proc_macro.is_some());
+        let cache_edits = !self.opts.no_cache && !whole_object;
         let mut r = BuildReport::default();
         // (the dependency bodies the last build reached none of are left out (session/bodies.rs). If one was needed,
         // or an error is not in the crate's own lines, the crate is built again with every body: an error comes from
@@ -5950,7 +5958,7 @@ impl Session {
             .then(|| out_dir.join(format!("{}.build-error", c.name)));
         let mut diag = diag_path.as_deref().and_then(failed_literal::Previous::read);
         let mut verify = None;
-        let workspace = stable_binary(c, deps, &self.opts) && !self.opts.test && !c.cap_lints && diag.is_none()
+        let workspace = !self.opts.opt && stable_binary(c, deps, &self.opts) && !self.opts.test && !c.cap_lints && diag.is_none()
             && std::env::var_os("ZUSTC_NO_STAMP").is_none()
             && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none()
             && std::env::var_os("ZUSTC_NO_WORKSPACE_IMAGE").is_none();
@@ -5960,7 +5968,7 @@ impl Session {
         // Avoid opening the normal caches unless the image misses.
         if !workspace && !self.opts.no_cache {
             self.disk = crate::build_cache::BuildCache::open(cp.as_path());
-            if diag.is_none() {
+            if cache_edits && diag.is_none() {
                 self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
             }
         }
@@ -6003,14 +6011,32 @@ impl Session {
             let dropped = self.ctx.bodies_dropped;
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
-                self.spec_path = (!self.opts.no_cache).then(|| out_dir.join(format!("{}.pspec", c.name).as_str()));
+                self.spec_path = cache_edits.then(|| out_dir.join(format!("{}.pspec", c.name).as_str()));
                 // (the codegen runs beside the full preparation that verifies a predicted one (analyze_then): of the
                 // analysis done again too, with the counts as they were before it)
                 let counts = (r.fns_hit, r.fns_compiled);
+                if whole_object {
+                    // Keep the same split by dependency as a workspace analysis
+                    // with a preparation record, without serializing the parts.
+                    self.sel.deps = Default::default();
+                    self.sel.deps.compiler = self.cid;
+                    self.sel.deps.on = true;
+                }
                 let (a, obj) = self.analyze_then(&src, |s, a| {
                     (r.fns_hit, r.fns_compiled) = counts;
-                    s.compile_object(a, &src, &mut r, None, workspace.then_some(&mut pending))
+                    // Siblings still use the machine code in memory, even on
+                    // a clean build. Only persist entries used by analysis
+                    // for immutable libraries so a later check can read them.
+                    let analysis_keys = whole_object.then(|| std::mem::take(&mut s.used));
+                    let obj = s.compile_object(a, &src, &mut r, None, workspace.then_some(&mut pending));
+                    if let Some(keys) = analysis_keys {
+                        s.used = keys;
+                    }
+                    obj
                 });
+                if whole_object {
+                    self.sel.deps = Default::default();
+                }
                 let a = a.map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
                     ((bodies::err_line(&e), None), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))

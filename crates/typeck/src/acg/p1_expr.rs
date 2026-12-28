@@ -11134,17 +11134,37 @@ impl Cx<'_> {
         })
     }
 
+    pub(super) fn inherent_try_from(&self, target: Ty) -> bool {
+        let Ty::Struct(sid) = target else { return false };
+        let Some(id) = self.prog.method(sid, "try_from") else { return false };
+        let own = |id: u32| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.impl_trait.is_none() && sig.trait_of.is_none() && sig.self_ty.is_some_and(|ty| {
+                self.prog.match_ty_exact(ty, target, &mut vec![None; sig.generics.len()])
+            })
+        };
+        own(id) || self.prog.overloads.get(&self.prog.names[id as usize]).is_some_and(|g| g.iter().any(|&id| own(id)))
+    }
+
     /// `S::try_from(x)` / `<S>::try_from(x)` where the program converts x's type into S (`impl From<X> for S`, or
     /// `impl Into<S> for X`): std's blanket `impl<T, U: Into<T>> TryFrom<U> for T`, `Ok(x.into())`, never an error.
     /// Also beside S's own TryFrom of another type, which the path names otherwise (der's derived Choice:
     /// `<Ia5StringRef>::try_from(&ia5)` with `impl TryFrom<AnyRef<'a>> for Ia5StringRef<'a>` and `impl From<&'a
     /// Ia5String> for Ia5StringRef<'a>`, "mismatched types: expected `AnyRef`")
-    fn try_from_by_from(&mut self, target: Ty, x: &Expr) -> Option<R<V>> {
+    fn try_from_by_from(&mut self, target: Ty, x: &Expr, explicit: bool) -> Option<R<V>> {
         if !matches!(target, Ty::Struct(_)) || ["From", "Into", "TryFrom", "TryInto"].iter().any(|t| self.prog.user_traits.contains(*t)) {
             return None;
         }
         let source = self.peek(x)?;
         if source == target || [source, target].iter().any(|&t| self.prog.has_param(t) || self.prog.names_placeholder(t, 0)) || !self.prog.program_converts(source, target) {
+            return None;
+        }
+        // S::try_from and <S>::try_from name an inherent function
+        // before the blanket TryFrom impl. A trait path bypasses it.
+        if !explicit && self.inherent_try_from(target) {
+            return None;
+        }
+        if explicit && self.user_conversion(target, source, "try_from", "TryFrom").is_some() {
             return None;
         }
         let result = self.result_of(target, "Infallible")?;
@@ -12398,6 +12418,11 @@ impl Cx<'_> {
                             if let Some(id) = selected {
                                 return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, None, true, None, None, None);
                             }
+                            if matches!(*target, Ty::Struct(_)) && self.result_of(*target, "Infallible") == Some(result)
+                                && let Some(converted) = self.try_from_by_from(*target, x, true)
+                            {
+                                return converted;
+                            }
                             if Self::slice_to_array_ref(source, *target)
                                 && self.result_of(*target, "TryFromSliceError") == Some(result)
                             {
@@ -12650,7 +12675,7 @@ impl Cx<'_> {
                     }
                 }
                 if let Some(target) = self.path_owner_ty(p)
-                    && let Some(converted) = self.try_from_by_from(target, x)
+                    && let Some(converted) = self.try_from_by_from(target, x, false)
                 {
                     return converted;
                 }
@@ -12732,12 +12757,15 @@ impl Cx<'_> {
             let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![arg.clone()]));
             return self.expr(ok, Some(result));
         }
-        // (`<S>::try_from(x)`: as `S::try_from(x)` above, std's blanket TryFrom of the program's From)
+        // An explicit TryFrom<U> must name the source actually being converted.
+        // A bare <S>::try_from can also resolve to an inherent function.
         if let (Expr::Path(Some(owner), path), [arg]) = (strip_paren(func), cargs.as_slice())
-            && let [method] = path.segs.as_slice()
+            && let [prefix @ .., method] = path.segs.as_slice()
             && method.name == "try_from" && method.args.is_empty()
+            && (prefix.is_empty() || matches!(prefix, [tr] if tr.name == "TryFrom" && (tr.args.is_empty()
+                || matches!(tr.args.as_slice(), [GArg::Ty(ty)] if self.parse_ty(ty).is_ok_and(|t| self.peek(arg) == Some(t))))))
             && let Ok(target) = self.parse_ty(owner)
-            && let Some(converted) = self.try_from_by_from(target, arg)
+            && let Some(converted) = self.try_from_by_from(target, arg, !prefix.is_empty())
         {
             return converted;
         }

@@ -241,6 +241,9 @@ pub struct Analysis {
     /// does not take the lock used by closed crates and checks with different inline locations.
     group_keys: std::sync::OnceLock<Vec<[std::sync::OnceLock<Option<Key>>; 2]>>,
     scoped_group_keys: Mutex<FxMap<(u32, u64), Key>>,
+    /// The same inlinable function can be reached through many groups.
+    /// Its lexical context is local to this analysis, independent of the caller.
+    nested_inline_keys: std::sync::OnceLock<FxMap<u32, std::sync::OnceLock<Key>>>,
     /// 関数ごとの、名前で現れる struct と const / static (キャッシュのキー用)
     pub srefs: Vec<Vec<u32>>,
     pub crefs: Vec<Vec<u32>>,
@@ -2737,13 +2740,25 @@ impl Session {
         let mut dyn_err: Option<String> = None;
         // (E0201 / E0592: two items of one name and namespace in one impl block, before the program is built (which
         // would report it as another error))
-        if let Some(e) = duplicate_impl_item(&src, &items[..user_src]) {
+        let members_key = (self.prog_path.is_some() && !self.ctx.dep_ranges.is_empty() && !self.opts.no_cache)
+            .then(|| member_source_key(self.cid, &src, &items[..user_src]));
+        let mut members = MemberChecks::default();
+        members.checked = members_key.is_some_and(|k| self.get_bytes(k) == Some(b"ok"))
+            && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_none();
+        if members.checked && std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
+            eprintln!("program: reused impl member checks");
+        }
+        if !members.checked && let Some(e) = duplicate_impl_item(&src, &items[..user_src], &mut members.traits) {
             return Err(e);
         }
         // (E0116, E0118, E0091: an inherent impl's self type, a type alias's parameters)
-        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty(), &mut self.sel.deps) {
+        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty(), &mut self.sel.deps, &mut members) {
             return Err(e);
         }
+        if !members.checked && let Some(k) = members_key {
+            self.put(k, b"ok".to_vec());
+        }
+        drop(members);
         // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
         // checks of an item's own code skip them, their own builds having checked them)
         let ext_items: Vec<bool> = {
@@ -7659,7 +7674,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), nested_inline_keys: Default::default(), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -25125,6 +25140,43 @@ impl Session {
             member_parts(ii, &mut h, &|_| true);
             const_member_parts(id, &mut h, &|_| true);
         }
+        let lexical = scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty();
+        let imports = lexical || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty();
+        // The second level of inlining contributes member names, macro spans
+        // and visible imports. Visit the sorted callees once and share the
+        // contribution of each function across all the groups that reach it.
+        // Caller-specific body and line keys stay in the outer hash.
+        let nested = |r: u32, h: &mut KeyHasher| {
+            if !any_member && a.macro_spans_key == 0 && !imports { return; }
+            let keys = a.nested_inline_keys.get_or_init(|| {
+                a.inl.user_origins.keys().map(|&id| (id, Default::default())).collect()
+            });
+            for callee in a.ref_fns(r as usize) {
+                let Some(key) = keys.get(&callee) else { continue };
+                let Some(ri) = a.prog.item_of[callee as usize] else { continue };
+                h.add(key.get_or_init(|| {
+                    let item = ri as usize;
+                    let mut k = KeyHasher::new();
+                    if any_member {
+                        member_parts(item, &mut k, &|_| true);
+                    }
+                    if a.macro_spans_key != 0 {
+                        k.add(&spans_of(item));
+                    }
+                    if imports {
+                        hash_item_imports(callee as usize, &mut k);
+                        if lexical { hash_lexical_imports(item, &mut k); }
+                        if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(item) {
+                            k.add(&mask);
+                        }
+                        if let Some(vis) = a.prog.traits_at_item(ri) {
+                            k.add(&vis.join(","));
+                        }
+                    }
+                    k.finish()
+                }));
+            }
+        };
         let each = |r: u32, h: &mut KeyHasher, check: bool| -> bool {
             if closed && a.prog.item_of[r as usize].is_some_and(|ri| (ri as usize) < pf) {
                 return false;
@@ -25138,53 +25190,21 @@ impl Session {
                         h.add(&origin.line_base);
                     }
                     hash_item_imports(r as usize, h);
-                    // (and the member names the inlined body writes, and those of the user fns inlined into it)
                     if any_member {
                         member_parts(ri as usize, h, &|_| true);
                         const_member_parts(r as usize, h, &|_| true);
-                        for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
-                                member_parts(ri2 as usize, h, &|_| true);
-                            }
-                        }
                     }
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
-                        hash_lexical_imports(ri as usize, h);
-                    }
-                    // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
-                    // reads them, an edition among them, as the caller's own (item_spans))
+                    if lexical { hash_lexical_imports(ri as usize, h); }
                     if a.macro_spans_key != 0 {
                         h.add(&spans_of(ri as usize));
-                        for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
-                                h.add(&spans_of(ri2 as usize));
-                            }
-                        }
                     }
                     if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri as usize) {
                         h.add(&mask);
                     }
-                    // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
-                    // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() || !a.prog.fmt_write_scopes.is_empty() {
-                        if let Some(vis) = a.prog.traits_at_item(ri) {
-                            h.add(&vis.join(","));
-                        }
-                        for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
-                                hash_item_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
-                                    hash_lexical_imports(ri2 as usize, h);
-                                }
-                                if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
-                                    h.add(&mask);
-                                }
-                                if let Some(vis) = a.prog.traits_at_item(ri2) {
-                                    h.add(&vis.join(","));
-                                }
-                            }
-                        }
+                    if imports && let Some(vis) = a.prog.traits_at_item(ri) {
+                        h.add(&vis.join(","));
                     }
+                    nested(r, h);
                 }
             }
             true
@@ -28706,6 +28726,36 @@ fn impl_trait_name<'a>(src: &'a str, hi: &SrcItem) -> Option<&'a str> {
     Some(impl_self_name(rest))
 }
 
+/// Duplicate associated names, membership and projection cycles read
+/// trait and impl items only. Keep successful checks across free function
+/// edits. Both checks can use the same lazily collected declarations.
+#[derive(Default)]
+struct MemberChecks<'a> {
+    checked: bool,
+    traits: Option<TraitMembers<'a>>,
+}
+
+fn member_source_key(compiler: Key, src: &str, items: &[SrcItem]) -> Key {
+    use crate::lexer::ItemKind as K;
+    let mut h = KeyHasher::new();
+    h.add("associated names and projection cycles 1");
+    h.add(&compiler);
+    for (i, it) in items.iter().enumerate() {
+        let (tag, owner) = match it.kind {
+            K::TraitHeader => (1u8, 0),
+            K::ImplHeader => (2, 0),
+            K::TraitMember(owner) => (3, owner),
+            K::ImplMember(owner) => (4, owner),
+            _ => continue,
+        };
+        // Item order, adjacency and ownership matter. Keep the raw text
+        // too since some checks read whitespace and attributes directly.
+        h.add(&(i, tag, owner));
+        h.add(&src[it.start..it.end]);
+    }
+    h.finish()
+}
+
 /// The program's traits, read once for E0437 / E0438: each name's header (None for a name two traits have), the
 /// (trait, a type?, name) of their associated types and consts, and each impl header's trait
 struct TraitMembers<'a> {
@@ -28884,7 +28934,7 @@ fn trait_static_nested_opaque(src: &str, items: &[SrcItem], sums: &[Summary], us
 /// A projection from this impl in its own applicability conditions would
 /// require selecting the impl before those conditions can be checked (E0275).
 #[cold]
-fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str) -> Option<String> {
+fn impl_projection_cycle<'a>(src: &'a str, items: &[SrcItem], index: usize, text: &str, traits: &mut Option<TraitMembers<'a>>) -> Option<String> {
     use crate::lexer::ItemKind as K;
     use crate::parse::{Bound, GArg, GParam, ItemKind, Path, Ty};
     use crate::parse::{path_text, ty_text};
@@ -28939,7 +28989,7 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
     }) || g.params.iter().any(|p| matches!(p, GParam::Ty(n, bounds, _) if has_path(self_ty, n) && assumes_trait(bounds))) {
         return None;
     }
-    let declarations = TraitMembers::new(src, items);
+    let declarations = traits.get_or_insert_with(|| TraitMembers::new(src, items));
     let header = (*declarations.traits.get(trait_name.as_str())?)?;
     let trait_text = &src[items[header as usize].start..items[header as usize].end];
     let trait_file = crate::parse::parse_file(&format!("{}}}", trait_text.trim_end())).ok()?;
@@ -29031,7 +29081,7 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
 /// dependencies) or of a type parameter (E0118), a type parameter of a type alias that the alias's type does not
 /// name (E0091: `type Foo<T> = u32;`; a lifetime or a const parameter may go unused, and so may the parameters of an
 /// `impl Trait` alias)
-fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool, deps: &mut crate::front::DepMemo) -> Option<String> {
+fn item_decl_err<'a>(src: &'a str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool, deps: &mut crate::front::DepMemo, members: &mut MemberChecks<'a>) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let mut impl_check = None;
     let mut aliases = None;
@@ -29039,10 +29089,10 @@ fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcIt
     let mut lts: Option<crate::fxhash::FxSet<&str>> = None;
     let sb = src.as_bytes();
     for (index, it) in items.iter().enumerate() {
-        if it.kind == K::ImplHeader {
+        if !members.checked && it.kind == K::ImplHeader {
             let text = &src[it.start..it.end];
             if text.contains("Self") && text.contains("where") {
-                if let Some(error) = impl_projection_cycle(src, items, index, text) {
+                if let Some(error) = impl_projection_cycle(src, items, index, text, &mut members.traits) {
                     return Some(error);
                 }
             }
@@ -30010,11 +30060,9 @@ fn unused_alias_param_in(src: &str, items: &[SrcItem], it: &SrcItem, lt: usize) 
     None
 }
 
-fn duplicate_impl_item(src: &str, items: &[SrcItem]) -> Option<String> {
+fn duplicate_impl_item<'a>(src: &'a str, items: &[SrcItem], traits: &mut Option<TraitMembers<'a>>) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let mut seen: crate::fxhash::FxSet<(u32, bool, &str)> = Default::default();
-    // (the program's traits and their members, read once)
-    let mut traits: Option<TraitMembers> = None;
     for it in items {
         let K::ImplMember(h) = it.kind else { continue };
         let ids = || it.idents.iter().map(|&(a, b)| src.get(a as usize..b as usize).unwrap_or(""));
@@ -30041,7 +30089,7 @@ fn duplicate_impl_item(src: &str, items: &[SrcItem]) -> Option<String> {
         }
         // (E0437 / E0438: an associated type or const of a trait impl that the program's trait does not declare)
         if x_kind(ids()) != "fn" {
-            if let Some(e) = not_a_member(src, items, it, h, ty, name, &mut traits) {
+            if let Some(e) = not_a_member(src, items, it, h, ty, name, traits) {
                 return Some(e);
             }
         }
@@ -38658,6 +38706,10 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 || sm.impl_generics.iter().any(|g| !g.0.starts_with('\''))
         })
     };
+    // A dependency can contribute a long, qualified trait name. Build
+    // each substring searcher once for the whole workspace analysis.
+    let names: Vec<_> = clauses.iter().map(|c| memchr::memmem::Finder::new(c.0.as_bytes())).collect();
+    let mut has_generic = FxMap::default();
     for (it, sm) in user_items.iter().zip(sums) {
         let fn_or_impl = sm.fns.first().is_some() || sm.impl_self.is_some();
         if !fn_or_impl || sm.trait_decl.is_some() {
@@ -38665,7 +38717,7 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         }
         let text = src.get(it.start..it.end).unwrap_or("");
         let head = text.split('{').next().unwrap_or(text);
-        if !clauses.iter().any(|c| head.contains(c.0.as_str())) {
+        if !names.iter().any(|name| name.find(head.as_bytes()).is_some()) {
             continue;
         }
         let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end().trim_end_matches(';'))) else { continue };
@@ -38683,7 +38735,7 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 let Bound::Trait(_, bp) = b else { continue };
                 let Some(last) = bp.segs.last() else { continue };
                 for (_, ct, cb, tparams) in clauses.iter().filter(|c| c.0 == last.name) {
-                    if generic_impl(cb) {
+                    if *has_generic.entry(cb.as_str()).or_insert_with(|| generic_impl(cb)) {
                         continue;
                     }
                     // (`Self` the parameter, the trait's parameters the bound's arguments: `T: Foo<u8>` asks `(T, u8):
@@ -41023,6 +41075,24 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         ok(text[..i].chars().next_back()) && ok(text[i + w.len()..].chars().next())
     });
+    // Keep the first declaration, as in the source-order lookup. A
+    // workspace may have tens of thousands of items but few traits.
+    let mut declarations = FxMap::default();
+    let mut bounded_names = Vec::new();
+    let mut bounded_traits = Vec::new();
+    for (ii, sm) in sums.iter().enumerate() {
+        if let Some(name) = sm.trait_decl.as_deref() {
+            declarations.entry(name).or_insert(ii);
+            if ii < user && sm.trait_generics.iter().any(|(param, bounds)| !param.starts_with('#') && param != "Self" && !bounds.is_empty()) {
+                bounded_traits.push((name, &sm.trait_generics));
+            }
+        }
+        if ii < user && !sm.adt_bounds.is_empty()
+            && let Some(name) = sm.structs.first().map(|x| &x.0).or_else(|| sm.enums.first().map(|x| &x.0))
+        {
+            bounded_names.push(name.as_str());
+        }
+    }
     // (the first need that fails, with the enclosing item's parameters (names, bounds) and its text)
     let failing = |ns: &[(Ty, String)], gens: &[String], bounds: &dyn Fn(&str) -> Vec<String>, text: &str| -> Option<String> {
         for (a, tr) in ns {
@@ -41060,7 +41130,8 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     }
                 }
                 a if !prog.has_param(a) => {
-                    let own = sums[..user.min(sums.len())].iter().any(|s| s.trait_decl.as_deref() == Some(tr.as_str()));
+                    let declaration = declarations.get(tr.as_str());
+                    let own = declaration.is_some_and(|&ii| ii < user);
                     // (std's marker traits by what the type is made of: `Box<MustBeCopy<String>>`, `AS<Cell<u8>>` of a
                     // `struct AS<T: Sync>`)
                     if !own && matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin") && crate::acg::marker_surely_lacks(prog, a, tr) {
@@ -41068,7 +41139,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                         return Some(format!("{} (E0277)", crate::traits::not_held(&n, tr)));
                     }
                     let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit) || matches!(a, Ty::Struct(x) if prog.structs[x as usize].base.is_none() && prog.structs[x as usize].generics.is_empty());
-                    let prelude = !own && judged && sums.iter().any(|s| s.trait_decl.as_deref() == Some(tr.as_str()));
+                    let prelude = !own && judged && declaration.is_some();
                     if (own || prelude) && !prog.bound_holds(sums, user, a, tr, 0) {
                         let n = prog.tn(a).replace("__u_", "");
                         // (std's message for Iterator: `u8` is not an iterator)
@@ -41125,13 +41196,10 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // (the self types of the program's impls)
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         // (the impl's header once: an impl of members is split into its header and them)
+        if !mine(ii) || !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplHeader) {
+            continue;
+        }
         let Some(st) = &sm.impl_self_ty else { continue };
-        if !mine(ii) {
-            continue;
-        }
-        if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplHeader) {
-            continue;
-        }
         let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
         let Ok(t) = prog.resolve_g(st, &gn) else { continue };
         let mut ns = vec![];
@@ -41140,7 +41208,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         // (`trait Getter<T: Clone2>` with `impl Getter<isize> for isize` needs `isize: Clone2`), for a trait of the
         // program's)
         let tr = sm.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-        let decl = tr.and_then(|tr| sums[..user.min(sums.len())].iter().find(|s| s.trait_decl.as_deref() == Some(tr)));
+        let decl = tr.and_then(|tr| declarations.get(tr)).filter(|&&ii| ii < user).map(|&ii| &sums[ii]);
         let tparams: Vec<&(String, Vec<String>)> = decl.map(|d| d.trait_generics.iter().filter(|g| !g.0.starts_with('#') && g.0 != "Self").collect()).unwrap_or_default();
         for (k, a) in sm.impl_trait_args.iter().enumerate() {
             let Ok(a) = prog.resolve_g(a, &gn) else { continue };
@@ -41163,8 +41231,9 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // (the associated types' values of the program's impls: `type Bar = MySet<T>;` of `impl<T> Foo for T` with `struct
     // MySet<T: MyHash>`, at the struct's name in the value, as rustc's well-formedness check of the impl)
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        if !mine(ii) { continue; }
         let ItemKind::ImplMember(h) = items[ii].kind else { continue };
-        if sm.assocs.is_empty() || !mine(ii) {
+        if sm.assocs.is_empty() {
             continue;
         }
         let Some(hd) = sums.get(h as usize) else { continue };
@@ -41196,16 +41265,6 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         }
     }
     // (the names of the program's structs and enums with a bounded parameter)
-    let bounded_names: Vec<String> = sums[..user.min(sums.len())]
-        .iter()
-        .filter(|sm| !sm.adt_bounds.is_empty())
-        .filter_map(|sm| sm.structs.first().map(|x| x.0.clone()).or_else(|| sm.enums.first().map(|x| x.0.clone())))
-        .collect();
-    let bounded_traits: Vec<_> = sums[..user.min(sums.len())].iter().filter_map(|sm| {
-        let name = sm.trait_decl.as_deref()?;
-        sm.trait_generics.iter().any(|(param, bounds)| !param.starts_with('#') && param != "Self" && !bounds.is_empty())
-            .then_some((name, &sm.trait_generics))
-    }).collect();
     // (a type that writes a lifetime the fn does not declare, or an elided reference: a bound's binder's)
     fn binder_lt(t: &crate::parse::Ty, own: &[&str]) -> bool {
         use crate::parse::{GArg, Ty as PTy};
@@ -41242,7 +41301,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // The signatures and bounds of free functions and trait methods.
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let item = &items[ii];
-        if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) || !mine(ii) {
+        if !mine(ii) || sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) {
             continue;
         }
         for (_, sig) in &sm.fns {
@@ -41260,7 +41319,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             }
             // (the signature only: a bound written in the body is no bound of the fn's)
             let raw_head = src.get(item.start..item.end).unwrap_or("").split('{').next().unwrap_or("");
-            let names_bounded = sig.trait_of.is_none() && bounded_names.iter().any(|n| raw_head.contains(n.as_str()));
+            let names_bounded = sig.trait_of.is_none() && bounded_names.iter().any(|n| raw_head.contains(*n));
             let names_bounded_traits = bounded_traits.iter().any(|(name, _)| raw_head.contains(name));
             if ns.is_empty() && !names_bounded && !names_bounded_traits {
                 continue;
@@ -44540,7 +44599,7 @@ fn impl_elision_success_requires_matching_headers_and_type_lifetimes() {
     ] {
         let src = format!("struct Other<'a>(&'a u8);\n{decl}\n{header} {{}}\n");
         let items = crate::lexer::split(&src).unwrap();
-        let got = item_decl_err(&src, &src, &[], &items, false, &mut deps);
+        let got = item_decl_err(&src, &src, &[], &items, false, &mut deps, &mut MemberChecks::default());
         assert_eq!(got.as_ref().is_some_and(|e| e.contains("E0726")), error, "{src} gave {got:?}");
     }
 }

@@ -247,11 +247,25 @@
     <details class="fold kpi-pair" id="kpi-similarity" hidden>
       <summary></summary>
       <p class="note" id="kpi-similarity-source"></p>
+      <p class="note" id="kpi-similarity-repeat" hidden></p>
       <p class="note">Median build times in milliseconds. Each pair starts with empty build and tool caches.
         The edits run in order and the final build undoes both. Each step checks the CLI output.
         The factor divides Cargo time by zago time. <a href="similarity.json">All samples</a> ·
         <a href="https://github.com/mizchi/zust/blob/main/PERFORMANCE.md#building-similarity-rs">Reproduce this run</a></p>
       <div class="tablewrap"><table class="table" aria-label="Local similarity-rs build times in milliseconds">
+        <thead><tr><th class="l">Operation</th><th>Cargo</th><th>zago</th><th>Factor</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </details>
+    <details class="fold kpi-pair" id="kpi-dioxus" hidden>
+      <summary></summary>
+      <p class="note" id="kpi-dioxus-source"></p>
+      <p class="note" id="kpi-dioxus-repeat" hidden></p>
+      <p class="note">Median native release build times in milliseconds. Each pair starts with empty build and
+        tool caches. A headless render checks the counter after each edit. These times exclude browser and WebAssembly startup.
+        The factor divides Cargo time by zago time. <a href="dioxus.json">All samples</a> ·
+        <a href="https://github.com/mizchi/zust/blob/main/PERFORMANCE.md#building-the-dioxus-counter">Reproduce this run</a></p>
+      <div class="tablewrap"><table class="table" aria-label="Local Dioxus counter build times in milliseconds">
         <thead><tr><th class="l">Operation</th><th>Cargo</th><th>zago</th><th>Factor</th></tr></thead>
         <tbody></tbody>
       </table></div>
@@ -544,14 +558,14 @@
 
   // Never round a small lead or deficit into a tie.
   function speedup(ratio, digits) {
-    const rounded = ratio.toFixed(digits);
+    let rounded = ratio.toFixed(digits);
+    if (digits < 4 && Number(rounded) === 1 && ratio !== 1) rounded = ratio.toFixed(4);
     return Number(rounded) !== 1 ? rounded + '×' : ratio === 1 ? '1×' : ratio < 1 ? '<1×' : '>1×';
   }
 
-  function renderSimilarity({date, commit, env, revision, jobs, unit, runs, medians: {cargo, zago}}) {
+  function renderApp(id, name, edits, {date, commit, env, revision, jobs, unit, runs, medians: {cargo, zago}}) {
     const stages = [
-      ['cold', 'Cold build'], ['noop', 'No changes'], ['message', 'Edit message'],
-      ['threshold', 'Edit threshold'], ['undo', 'Undo both edits'],
+      ['cold', 'Cold build'], ['noop', 'No changes'], ...edits, ['undo', 'Undo both edits'],
     ];
     const native = runs.filter((r) => r.tool === 'zago');
     const pairs = native.length;
@@ -560,15 +574,30 @@
     if (!build_scripts || !proc_macros ||
         native.some((r) => r.build_scripts !== build_scripts || r.proc_macros !== proc_macros)) return;
     if (stages.some(([k]) => ![cargo[k], zago[k]].every((n) => Number.isFinite(n) && n > 0))) return;
-    const panel = document.getElementById('kpi-similarity');
+    const panel = document.getElementById('kpi-' + id);
     const met = stages.filter(([k]) => cargo[k] >= zago[k]).length;
     panel.querySelector('summary').textContent =
-      `similarity-rs · ${met} of ${stages.length} builds reached 1× against Cargo`;
+      `${name} · ${met} of ${stages.length} builds reached 1× against Cargo`;
     const link = (repo, rev) => el('a', {href: 'https://github.com/mizchi/' + repo + '/commit/' + rev},
       repo + ' ' + rev.slice(0, 9));
-    panel.querySelector('#kpi-similarity-source').append('Local run on ', date, ' · ', env, ' · ',
-      link('zust', commit), ' · ', link('similarity', revision), '. ',
+    const app = id === 'similarity' ? link('similarity', revision)
+      : el('a', {href: 'https://github.com/mizchi/zust/tree/' + commit + '/cratebench/ui/apps/dioxus'}, 'Dioxus ' + revision);
+    panel.querySelector('.note').append('Local run on ', date, ' · ', env, ' · ',
+      link('zust', commit), ' · ', app, '. ',
       `${pairs} pairs with ${jobs} jobs. zustc built all ${build_scripts} build scripts and ${proc_macros} proc macros.`);
+    if (runs.every((r) => Number.isFinite(r.post_cold) &&
+        r.post_cold > 0 && typeof r.post_cold_rebuilt === 'boolean')) {
+      const repeat = (tool) => {
+        const rows = runs.filter((r) => r.tool === tool).sort((a, b) => a.post_cold - b.post_cold);
+        const mid = Math.floor(rows.length / 2);
+        const ms = (rows[mid].post_cold + rows[rows.length - mid - 1].post_cold) / 2;
+        return ms.toFixed(2) + ' ms (' + rows.filter((r) => r.post_cold_rebuilt).length + '/' + pairs + ' rebuilt)';
+      };
+      const note = document.getElementById('kpi-' + id + '-repeat');
+      note.textContent = 'First repeat after a cold build · Cargo ' + repeat('cargo') + ' · zago ' + repeat('zago') +
+        '. “No change” uses the next three builds.';
+      note.hidden = false;
+    }
     const body = panel.querySelector('tbody');
     for (const [k, name] of stages) {
       const ratio = cargo[k] / zago[k];
@@ -807,8 +836,13 @@
     .then((arr) => { D = Object.fromEntries(NAMES.map((n, i) => [n, arr[i]])); render(); renderCI(D.kpi, M.datasets.kpi.columns); })
     .then(() => {
       fetchJSON('similarity.json')
-        .then(renderSimilarity)
+        .then((data) => renderApp('similarity', 'similarity-rs',
+          [['message', 'Edit message'], ['threshold', 'Edit threshold']], data))
         .catch((e) => console.warn('Local similarity-rs comparison unavailable', e));
+      fetchJSON('dioxus.json')
+        .then((data) => renderApp('dioxus', 'Dioxus counter',
+          [['label', 'Edit label'], ['initial', 'Edit initial value']], data))
+        .catch((e) => console.warn('Local Dioxus comparison unavailable', e));
       fetchJSON('profiled.json')
         .then((data) => renderProfiled(data, M.datasets.kpi.columns))
         .catch((e) => console.warn('Local KPI snapshot unavailable', e));

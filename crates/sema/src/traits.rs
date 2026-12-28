@@ -3328,7 +3328,7 @@ fn head(p: &Program, t: Ty) -> Option<Head> {
 }
 
 /// Merge two ascending lists of indices without allocating.
-fn merge_sorted<'a>(a: &'a [usize], b: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+pub(crate) fn merge_sorted<'a>(a: &'a [usize], b: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
     let (mut i, mut j) = (0, 0);
     (0..a.len() + b.len()).map(move |_| {
         if j == b.len() || (i < a.len() && a[i] < b[j]) {
@@ -3357,6 +3357,46 @@ impl ProjectedOverlap {
     }
 }
 
+/// Candidates for one position in an impl header. An unclassified head
+/// must be compared with every other head in either declaration order.
+pub(crate) struct HeadIndex<K> {
+    by_head: FxMap<K, Vec<usize>>,
+    open: Vec<usize>,
+}
+
+impl<K> Default for HeadIndex<K> {
+    fn default() -> Self {
+        Self { by_head: FxMap::default(), open: vec![] }
+    }
+}
+
+impl<K: std::hash::Hash + Eq> HeadIndex<K> {
+    pub(crate) fn add(&mut self, h: Option<K>, index: usize) {
+        match h {
+            Some(h) => self.by_head.entry(h).or_default().push(index),
+            None => self.open.push(index),
+        }
+    }
+
+    pub(crate) fn candidates(&self, h: K) -> (&[usize], &[usize]) {
+        (self.by_head.get(&h).map_or(&[], Vec::as_slice), &self.open)
+    }
+}
+
+/// A conversion trait often has thousands of impls for the same self
+/// type and different concrete inputs. both_apply must also unify the
+/// inputs. Leave projections and inputs subject to substitution open.
+fn input_head(p: &Program, c: &Clause) -> Option<Head> {
+    if c.n != 0 || !(c.exact || c.loose) {
+        return None;
+    }
+    let mut t = *c.args.as_ref()?.first()?;
+    while let Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Box(x) = t {
+        t = *x;
+    }
+    head(p, t)
+}
+
 /// Two impls of one trait that surely conflict (E0119): (the later impl's item, the earlier's, the trait, the
 /// common instance of their self types when it is ground). `conflict_sound` of Coherence.lean: substitutions that
 /// make the heads equal (found by unification, and checked equal) under which the solver proves both impls' where
@@ -3379,24 +3419,24 @@ impl TraitDb {
                 (c.exact || c.loose || projected && self.overlap_projections.contains_key(&c.item))
                     && c.self_ty.is_some() && !unknowable_head(p, c)
             }).collect();
-            // (and which pairs: two self types of different heads do not unify (`[u8; 4]`, `[u8; 8]`), so an impl is
-            // compared only with the earlier ones of its head and those whose self type is a parameter (`impl<T> Tr
-            // for T`), in the order of all the pairs: the first conflict found is the one the whole search finds)
-            let heads: Vec<Option<Head>> = cs.iter().map(|c| c.self_ty.and_then(|t| head(p, t))).collect();
-            let mut by_head: FxMap<Head, Vec<usize>> = FxMap::default();
-            let mut open: Vec<usize> = vec![];
+            // Either position rules out disjoint pairs. Pick the smaller
+            // candidate set and retain declaration order, including open
+            // clauses, so the first conflict stays the same.
+            let mut receivers = HeadIndex::default();
+            let mut inputs = HeadIndex::default();
             for (j, b) in cs.iter().enumerate() {
                 if !ok[j] {
                     continue;
                 }
-                let earlier: Vec<usize> = match heads[j] {
+                let receiver = b.self_ty.and_then(|t| head(p, t));
+                let input = input_head(p, b);
+                let by_self = receiver.map(|h| receivers.candidates(h));
+                let by_arg = input.map(|h| inputs.candidates(h));
+                let candidates = by_self.into_iter().chain(by_arg).min_by_key(|(same, open)| same.len() + open.len());
+                let earlier: Vec<usize> = match candidates {
+                    Some((same, open)) => merge_sorted(same, open).collect(),
                     None => (0..j).filter(|&i| ok[i]).collect(),
-                    Some(h) => merge_sorted(by_head.get(&h).map_or(&[][..], Vec::as_slice), &open).collect(),
                 };
-                match heads[j] {
-                    None => open.push(j),
-                    Some(h) => by_head.entry(h).or_default().push(j),
-                }
                 for i in earlier {
                     let a = &cs[i];
                     if two_written(p, a, b) || distinct(a.item, b.item) {
@@ -3413,6 +3453,8 @@ impl TraitDb {
                         return Some((x, y, tr.clone(), g));
                     }
                 }
+                receivers.add(receiver, j);
+                inputs.add(input, j);
             }
         }
         None
