@@ -5479,3 +5479,164 @@ fn discarded_integer_checks_require_success_and_matching_dependencies() {
     bad("16u8", "");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Two crates' traits with a method of one name for one type (ctutils' CtEq and subtle's ConstantTimeEq, elliptic-curve):
+/// a path's trait gives the method, in a dependency's impl, and a method call takes the one in scope
+#[test]
+fn a_methods_trait_across_crates() {
+    let (got, want) = zustc_and_rustc(
+        "method_trait",
+        &[
+            ("ws.txt", "lib ctu ctu.rs edition=2021\nlib subtle subtle.rs ctu edition=2021\nlib form form.rs ctu subtle edition=2021\nlib elem elem.rs ctu subtle form edition=2021\nbin app app.rs ctu subtle form elem edition=2021\n"),
+            ("ctu.rs", r#"#[derive(Clone, Copy, Debug)]
+pub struct Choice(pub u8);
+pub trait CtEq<Rhs = Self> where Rhs: ?Sized { fn ct_eq(&self, o: &Rhs) -> Choice; }
+impl CtEq for u32 { fn ct_eq(&self, o: &Self) -> Choice { Choice((*self == *o) as u8) } }
+"#),
+            ("subtle.rs", r#"#[derive(Clone, Copy, Debug)]
+pub struct Choice(pub u8);
+impl From<Choice> for ctu::Choice { fn from(c: Choice) -> Self { ctu::Choice(c.0 + 40) } }
+impl From<ctu::Choice> for Choice { fn from(c: ctu::Choice) -> Self { Choice(c.0 + 20) } }
+pub trait ConstantTimeEq { fn ct_eq(&self, o: &Self) -> Choice; }
+impl ConstantTimeEq for u32 { fn ct_eq(&self, o: &Self) -> Choice { Choice((*self == *o) as u8 + 10) } }
+"#),
+            ("form.rs", r#"use ctu::{Choice, CtEq};
+use std::marker::PhantomData;
+pub trait Params<const L: usize> {}
+pub struct Form<M: Params<L>, const L: usize> { pub f: u32, pub p: PhantomData<M> }
+impl<M, const L: usize> CtEq for Form<M, L> where M: Params<L> {
+    fn ct_eq(&self, o: &Self) -> Choice { CtEq::ct_eq(&self.f, &o.f) }
+}
+impl<M, const L: usize> subtle::ConstantTimeEq for Form<M, L> where M: Params<L> {
+    fn ct_eq(&self, o: &Self) -> subtle::Choice { CtEq::ct_eq(&self.f, &o.f).into() }
+}
+"#),
+            ("elem.rs", r#"use form::{Form as MontyForm, Params};
+use subtle::{Choice, ConstantTimeEq};
+pub trait FieldParams<const L: usize>: Params<L> {}
+pub struct Elem<M: FieldParams<L>, const L: usize> { pub inner: MontyForm<M, L> }
+impl<M, const L: usize> ConstantTimeEq for Elem<M, L> where M: FieldParams<L> {
+    fn ct_eq(&self, other: &Self) -> Choice { self.inner.ct_eq(&other.inner) }
+}
+impl<M, const L: usize> ctu::CtEq for Elem<M, L> where M: FieldParams<L> {
+    fn ct_eq(&self, other: &Self) -> ctu::Choice { ConstantTimeEq::ct_eq(self, other).into() }
+}
+pub struct Pair<T>(pub T, pub T);
+impl<T: ctu::CtEq> Pair<T> {
+    pub fn same(&self) -> ctu::Choice { self.0.ct_eq(&self.1) }
+}
+pub fn bounded<T: ctu::CtEq>(a: &T, b: &T) -> u8 { a.ct_eq(b).0 }
+pub fn bounded_where<T>(a: T, b: T) -> u8 where T: ctu::CtEq { a.ct_eq(&b).0 }
+"#),
+            ("app.rs", r#"struct P;
+impl form::Params<4> for P {}
+impl elem::FieldParams<4> for P {}
+fn main() {
+    use subtle::ConstantTimeEq;
+    let m = |f| elem::Elem::<P, 4> { inner: form::Form { f, p: std::marker::PhantomData } };
+    println!("{:?} {:?}", m(3).ct_eq(&m(3)), m(3).ct_eq(&m(4)));
+    println!("{:?}", ctu::CtEq::ct_eq(&m(3), &m(3)));
+    println!("{:?} {} {}", elem::Pair(m(3), m(3)).same(), elem::bounded(&m(1), &m(1)), elem::bounded_where(m(1), m(2)));
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "Choice(21) Choice(20)\nChoice(61)\nChoice(61) 61 60\n");
+    assert_eq!(got, want);
+}
+
+/// The method a path's trait gives, `CtLt::ct_lt(uint, &P::M)`, beside a provided one of another crate's trait, and the
+/// conversion of its result to the parameter's type (primefield)
+#[test]
+fn a_paths_trait_beside_a_provided_method() {
+    let (got, want) = zustc_and_rustc(
+        "path_trait",
+        &[
+            ("ws.txt", "lib ctu ctu.rs edition=2021\nlib subtle subtle.rs ctu edition=2021\nlib big big.rs ctu subtle edition=2021\nlib elem elem.rs ctu subtle big edition=2021\nbin app app.rs ctu subtle big elem edition=2021\n"),
+            ("ctu.rs", r#"#[derive(Clone, Copy, Debug)]
+pub struct Choice(pub u8);
+pub trait CtLt { fn ct_lt(&self, o: &Self) -> Choice; }
+impl CtLt for u32 { fn ct_lt(&self, o: &Self) -> Choice { Choice((*self < *o) as u8) } }
+"#),
+            ("subtle.rs", r#"#[derive(Clone, Copy, Debug)]
+pub struct Choice(pub u8);
+#[derive(Clone, Copy, Debug)]
+pub struct CtOption<T>(pub T, pub Choice);
+impl<T> CtOption<T> { pub fn new(t: T, c: Choice) -> Self { CtOption(t, c) } }
+impl From<Choice> for ctu::Choice { fn from(c: Choice) -> Self { ctu::Choice(c.0 + 40) } }
+impl From<ctu::Choice> for Choice { fn from(c: ctu::Choice) -> Self { Choice(c.0 + 20) } }
+pub trait ConstantTimeGreater { fn ct_gt(&self, o: &Self) -> Choice; }
+pub trait ConstantTimeLess: ConstantTimeGreater { fn ct_lt(&self, o: &Self) -> Choice { Choice(self.ct_gt(o).0 ^ 1) } }
+"#),
+            ("big.rs", r#"use ctu::{Choice, CtLt};
+#[derive(Clone, Copy, Debug)]
+pub struct Uint<const L: usize>(pub [u32; L]);
+impl<const L: usize> CtLt for Uint<L> { fn ct_lt(&self, o: &Self) -> Choice { self.0[0].ct_lt(&o.0[0]) } }
+impl<const L: usize> subtle::ConstantTimeGreater for Uint<L> { fn ct_gt(&self, o: &Self) -> subtle::Choice { subtle::Choice((self.0[0] > o.0[0]) as u8) } }
+impl<const L: usize> subtle::ConstantTimeLess for Uint<L> { fn ct_lt(&self, o: &Self) -> subtle::Choice { CtLt::ct_lt(self, o).into() } }
+"#),
+            ("elem.rs", r#"use big::Uint;
+use std::marker::PhantomData;
+use subtle::{Choice, ConstantTimeLess, CtOption};
+pub trait Params<const L: usize> { const M: Uint<L>; fn modulus() -> &'static Uint<L>; }
+#[derive(Debug)]
+pub struct Elem<P: Params<L>, const L: usize>(pub Uint<L>, PhantomData<P>);
+impl<P: Params<L>, const L: usize> Elem<P, L> {
+    pub fn from_uint(uint: &Uint<L>) -> CtOption<Self> {
+        let is_some = ctu::CtLt::ct_lt(uint, &P::M);
+        CtOption::new(Elem(*uint, PhantomData), is_some.into())
+    }
+    pub fn less(&self, uint: &Uint<L>) -> Choice { self.0.ct_lt(uint) }
+}
+"#),
+            ("app.rs", r#"struct Q;
+impl elem::Params<4> for Q { const M: big::Uint<4> = big::Uint([7; 4]); fn modulus() -> &'static big::Uint<4> { static M: big::Uint<4> = big::Uint([7; 4]); &M } }
+fn main() {
+    let e = elem::Elem::<Q, 4>::from_uint(&big::Uint([3; 4]));
+    println!("{:?} {:?} {:?}", e.0.0, e.1, e.0.less(&big::Uint([4; 4])));
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "Uint([3, 3, 3, 3]) Choice(21) Choice(21)\n");
+    assert_eq!(got, want);
+}
+
+/// A const argument in braces in a dependency's signature, `-> Words<{ <P as Params>::LIMBS }> {`, is not the fn's body,
+/// which is left out of what its users read (p256's `to_bytes`)
+#[test]
+fn a_const_argument_in_a_dependencys_return_type() {
+    let (got, want) = zustc_and_rustc(
+        "brace_argument",
+        &[
+            ("ws.txt", "lib a a.rs edition=2021\nbin app app.rs a edition=2021\n"),
+            ("a.rs", r#"pub trait Params {
+    const LIMBS: usize;
+}
+#[derive(Clone, Copy)]
+pub struct P;
+impl Params for P {
+    const LIMBS: usize = 3;
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Words<const N: usize>(pub [u8; N]);
+#[derive(Clone, Copy)]
+pub struct Elem(pub u8);
+impl Elem {
+    pub fn words(self) -> Words<{ <P as Params>::LIMBS }> {
+        Words([self.0; 3])
+    }
+}
+pub fn two(x: u8) -> Words<{ 1 + 1 }> {
+    Words([x, x + 1])
+}
+"#),
+            ("app.rs", r#"fn main() {
+    println!("{:?} {:?}", a::Elem(7).words(), a::two(4));
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "Words([7, 7, 7]) Words([4, 5])\n");
+    assert_eq!(got, want);
+}

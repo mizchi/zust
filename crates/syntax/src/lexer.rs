@@ -11102,9 +11102,14 @@ fn rename_module_collisions_pass(
                 continue;
             }
             // (a path from std's prelude enum under its bare name, `use Option::{self as State, None as Ended};`
-            //  (itertools'): `std::option::Option::..`, where the program defines no item of the name)
+            //  (itertools'): `std::option::Option::..`, where neither the module nor its crate's root (2015's paths) has a
+            //  name of its own for it. Another module's says nothing: prost-types' `struct Option`)
+            let named_in = |m: usize, n: &[u8]| {
+                def_set.contains(&(m, n)) || use_names_of.contains(&(m, n.to_vec()))
+                    || matches!(use_names.via_globs(m, m, n, NS_ANY), GlobHit::Own(_) | GlobHit::Item(..))
+            };
             let path = match path.first().map(|p| p.as_slice()) {
-                Some(r @ (b"Option" | b"Result")) if !def_set.iter().any(|(_, n)| *n == r) => {
+                Some(r @ (b"Option" | b"Result")) if !named_in(sc, r) && !named_in(crate_root(sc), r) => {
                     let m: &[u8] = if r == b"Option" { b"option" } else { b"result" };
                     [vec![b"std".to_vec(), m.to_vec()], path].concat()
                 }
@@ -12830,6 +12835,15 @@ fn expand_module_aliases_with_spans(src: &str, crates: &[String], spans: Option<
                 }
                 by_name
             }).get(alias.as_slice()).map_or(&[][..], |v| v.as_slice());
+            // (a primitive's name beside a module of it: `use crate::char;` and `char::MAX`, which the module does not
+            //  define, is the primitive's constant (proptest's string.rs), as rustc falls back to it)
+            let of_primitive = |n: &[u8]| !facade && is_primitive_name(alias) && !matches!(path[0].as_slice(), b"std" | b"core" | b"alloc")
+                && !ranges.iter().filter(|r| r.0 >= 1 && tk(r.0 - 1) == last.as_slice()).any(|&(o, c)| (o + 1..c).any(|q| {
+                    is_id(q) && (tk(q) == n && !is_sym(q - 1, b':') && !is_sym(q - 1, b'.')
+                        || is_import(q) && uses.iter().find(|u| u.0 == q).is_some_and(|(_, _, _, binds)| binds.iter().any(|(_, name)| {
+                            name == n || name == b"*" && (is_sym(q - 1, b')') || is_id(q - 1) && tk(q - 1) == b"pub")
+                        })))
+                }));
             let first = at.partition_point(|&t| t < lo);
             for &t in &at[first..] {
                 if t >= hi {
@@ -12857,6 +12871,9 @@ fn expand_module_aliases_with_spans(src: &str, crates: &[String], spans: Option<
                     if !in_use[t] {
                         continue;
                     }
+                }
+                if t + 3 < toks.len() && of_primitive(tk(t + 3)) {
+                    continue;
                 }
                 // Atomic hint paths need type-namespace resolution. The
                 // last segment of the import alone cannot identify a module.

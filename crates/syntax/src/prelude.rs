@@ -5946,7 +5946,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 .iter()
                 .any(|t| sc.any_at_by_part("prelude: a tuple of collections", t, &tuple_of_collections_at)))
     {
-        need.extend(["__tuple_collect", "Extend"]);
+        need.extend(["__tuple_collect", "__unit_collect", "Extend"]);
+    }
+    // (and the unit's alone, for an iterator run for its first failure: `it.collect::<Result<(), _>>()`)
+    else if (need.contains("collect") || need.contains("FromIterator")) && (sc.has("Result<()") || sc.has("Option<()>")) {
+        need.insert("__unit_collect");
     }
     // (std's `bool: TryFrom<integer>`, `bool::try_from(1u8)`: a program that converts to a bool by name, or bounds by
     // a TryFrom of an integer (`X: TryFrom<u8>`), or whose own text names bool and converts by try_into)

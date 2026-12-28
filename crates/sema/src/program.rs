@@ -976,6 +976,31 @@ impl It {
     pub fn check(self, v: Option<i128>) -> R<i128> {
         v.filter(|&v| self.fits(v)).ok_or_else(|| "overflow in constant".to_string())
     }
+    /// `l.checked_add(r)` and the others of an integer type: the result where the type has it
+    fn checked(self, method: &str, l: i128, r: i128) -> Option<i128> {
+        // (a u128 is held as its bit pattern; the others' operands and results of these fit an i128, or overflow both)
+        if self.bits == 128 && !self.signed {
+            let (l, r) = (l as u128, r as u128);
+            return match method {
+                "checked_add" => l.checked_add(r),
+                "checked_sub" => l.checked_sub(r),
+                "checked_mul" => l.checked_mul(r),
+                "checked_div" => l.checked_div(r),
+                _ => l.checked_rem(r),
+            }.map(|result| result as i128);
+        }
+        // (MIN / -1 and MIN % -1 are None, though the remainder is 0)
+        if matches!(method, "checked_div" | "checked_rem") && self.signed && r == -1 && l == self.wrap(1i128 << (self.bits - 1)) {
+            return None;
+        }
+        match method {
+            "checked_add" => l.checked_add(r),
+            "checked_sub" => l.checked_sub(r),
+            "checked_mul" => l.checked_mul(r),
+            "checked_div" => l.checked_div(r),
+            _ => l.checked_rem(r),
+        }.filter(|&result| self.fits(result))
+    }
     /// rustc's E0080 for `l op r` of this type that overflows or divides by zero (`attempt to compute `u8::MAX +
     /// 1_u8`, which would overflow`; op "neg" is `-l`), at the operation's place in the text it was parsed from: its
     /// start and its operator's, `1:14:1:22: ..` (see unplaced; 1-based columns); r is of type rt (a shift's own, i32
@@ -6353,11 +6378,17 @@ impl Program {
         // too for two whose types overlap, rustix's `impl<T> Buffer<T> for &mut [T]` beside `impl<T> Buffer<T> for &mut
         // [MaybeUninit<T>]`, both for a `&mut [MaybeUninit<u8>]` (xattr's `B: Buffer<u8>`'s `B::Output`))
         let mut heads: FxMap<&str, Vec<(&TySyn, &[TySyn], Vec<&str>)>> = FxMap::default();
-        for sm in &sums[..user.min(sums.len())] {
-            let (Some(tr), Some(st)) = (sm.impl_trait.as_deref().filter(|_| !sm.impl_trait_args.is_empty()), sm.impl_self_ty.as_ref()) else { continue };
+        // (the impls that leave the arguments to the trait's defaults)
+        let mut defaulted: Vec<(usize, &str, &TySyn)> = Vec::new();
+        for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+            let (Some(tr), Some(st)) = (sm.impl_trait.as_deref(), sm.impl_self_ty.as_ref()) else { continue };
             let tr = tr.split('<').next().unwrap_or(tr).trim();
             let tr = tr.path_tail().unwrap_or(tr);
             if p.targ_traits.contains(tr) {
+                continue;
+            }
+            if sm.impl_trait_args.is_empty() {
+                if op_trait_bit(tr) != 0 || p.user_traits.contains(tr) { defaulted.push((ii, tr, st)); }
                 continue;
             }
             let generics: Vec<&str> = sm.impl_generics.iter().map(|(name, _)| name.as_str()).collect();
@@ -6372,6 +6403,36 @@ impl Program {
                 p.targ_traits.insert(tr.to_string());
             } else {
                 of.push((st, &sm.impl_trait_args, generics));
+            }
+        }
+        // (`impl Add for S` beside `impl Add<i32> for S`: so too, `<S as Add>::Output` being that of `Add<S>`, when
+        // they give different types)
+        defaulted.retain(|(_, tr, st)| !p.targ_traits.contains(*tr) && heads.get(tr).is_some_and(|of| of.iter().any(|(t, ..)| t == st)));
+        if !defaulted.is_empty() {
+            let member = |i: usize, tr: &str, st: &TySyn| {
+                let crate::lexer::ItemKind::ImplMember(h) = items[i].kind else { return None };
+                let head = &sums[h as usize];
+                (head.impl_self_ty.as_ref() == Some(st)
+                    && head.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim()).is_some_and(|t| t.path_tail().unwrap_or(t) == tr))
+                    .then_some(h as usize)
+            };
+            let given: Vec<usize> = (0..user.min(sums.len())).filter(|&i| !sums[i].assocs.is_empty()).collect();
+            for &(ii, tr, st) in &defaulted {
+                let values = given.iter().filter(|&&i| member(i, tr, st) == Some(ii)).flat_map(|&i| &sums[i].assocs).collect::<Vec<_>>();
+                if given.iter().any(|&i| member(i, tr, st).is_some_and(|h| h != ii)
+                    && sums[i].assocs.iter().any(|a| values.iter().any(|b| a.name == b.name && a.value != b.value)))
+                {
+                    p.targ_traits.insert(tr.to_string());
+                }
+            }
+        }
+        // (their parameters' defaults, for a projection that leaves the arguments out while the layouts are made)
+        if !p.targ_traits.is_empty() {
+            for sm in &sums[..user.min(sums.len())] {
+                let Some(tr) = sm.trait_decl.as_ref().filter(|tr| !sm.adt_defaults.is_empty() && p.targ_traits.contains(*tr)) else { continue };
+                let params = sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect();
+                p.trait_type_defaults.insert(tr.clone(), (p.edition, sm.adt_defaults.clone()));
+                p.trait_params.insert(tr.clone(), params);
             }
         }
         if !p.targ_traits.is_empty() {
@@ -6556,8 +6617,9 @@ impl Program {
                 };
                 let (ngen, ngat) = gat_split(&gn);
                 let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
+                // (also a generic alias's, `type Size = U<32>;` with typenum's `type U<N> = <Const<N> as ToUInt>::Output;`)
                 let through_alias = match &a.value {
-                    TySyn::Named(n) => p.aliases.get(n).is_some_and(|(_, ty)| syn_has_assoc(ty)),
+                    TySyn::Named(n) | TySyn::App(n, _) => p.aliases.get(n).is_some_and(|(_, ty)| syn_has_assoc(ty)),
                     _ => false,
                 };
                 if syn_has_assoc(&a.value) || through_alias || matches!(value, Ty::Assoc(_)) {
@@ -12607,6 +12669,38 @@ impl Program {
         Ok(())
     }
 
+    /// The arguments of a trait of self_ty with those left out given by their defaults, count in all: `impl Add for A`
+    /// is of `Add<A>` (`Rhs = Self` of std's operators), `Join` of `trait Join<R = Self>` is `Join<A>`
+    fn with_default_trait_args(&self, tr: &str, self_ty: Ty, args: &[Ty], count: usize) -> Option<Vec<Ty>> {
+        let mut full = args.to_vec();
+        if full.len() < count {
+            if self.user_traits.contains(tr) {
+                self.fill_trait_type_defaults(tr, self_ty, &mut full).ok()?;
+            } else if op_trait_bit(tr) != 0 && !matches!(tr, "Neg" | "Not") {
+                full.push(self_ty);
+            }
+        }
+        (full.len() == count).then_some(full)
+    }
+
+    /// `<bt as Tr>::member` of a trait whose arguments choose among its impls (targ_traits), written without them: that
+    /// of its default arguments, `<A as Add>::Output` is `<A as Add<A>>::Output` beside `impl Add<B> for A`
+    fn default_args_projection(&self, bt: Ty, tr: &str, member: &str) -> Option<Ty> {
+        let trn = tr.path_tail().unwrap_or(tr);
+        if !self.targ_traits.contains(trn) || member.starts_with(crate::ast_types::GAT_PREFIX) || matches!(bt, Ty::Dyn(_)) {
+            return None;
+        }
+        let count = if self.user_traits.contains(trn) { self.trait_params.get(trn)?.len() } else { 1 };
+        let args = self.with_default_trait_args(trn, bt, &[], count).filter(|args| !args.is_empty())?;
+        if !self.has_param(bt) && !args.iter().any(|&a| self.has_param(a)) {
+            let name = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
+            return self.assoc_of_targs(bt, trn, &args, name);
+        }
+        let parts: Vec<Ty> = std::iter::once(bt).chain(args).collect();
+        let base = Ty::Struct(self.instantiate(self.tuple_base(parts.len()), parts).ok()?);
+        Some(Ty::Assoc(intern_assoc(AssocTy { base, name: format!("{}{tr}#{member}", crate::ast_types::TARGS_PREFIX) })))
+    }
+
     pub fn trait_parameters(&self, name: &str) -> &[String] {
         self.trait_params.get(name).map_or(&[], Vec::as_slice)
     }
@@ -14758,11 +14852,18 @@ impl Program {
         }
         // Distinct crates may extend the same type with traits of the same short
         // name. Their implementations need the same import information as blankets.
+        // (or two traits that give the type one method name, crypto-bigint's `CtEq` and `subtle::ConstantTimeEq`, both
+        // with a `ct_eq`: `self.inner.ct_eq(&other.inner)` of primefield is the one its module imports. Not two of one
+        // dependency, serde's `SerializeSeq` and `SerializeTuple` of serde_json's `Compound`)
+        let dependency_of = |tr: &str| crates.iter().find(|name| tr.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with("__")));
         for (key, group) in &self.overloads {
             let mut candidates = group.iter().copied().filter(|&id| self.sigs[id as usize].has_self)
                 .filter_map(|id| self.blanket_trait_head(id)).filter(|tr| self.user_traits.contains(*tr));
             let Some(first) = candidates.next() else { continue };
-            if candidates.clone().any(|tr| tr != first && trait_short_name(tr) == trait_short_name(first)) {
+            if candidates.clone().any(|tr| {
+                tr != first && (trait_short_name(tr) == trait_short_name(first)
+                    || dependency_of(tr).is_none_or(|name| dependency_of(first) != Some(name)))
+            }) {
                 traits.insert(first);
                 traits.extend(candidates);
                 methods.insert(Self::method_name(key).to_owned());
@@ -15380,10 +15481,16 @@ impl Program {
                     return Err(format!("cannot resolve associated type `{n}` for `[{}; {count}]`", self.tn(element)));
                 }
                 let bt = r(b)?;
+                let written = n;
                 let (n, std_impls) = match n.strip_prefix(crate::ast_types::NO_STD_ASSOC) {
                     Some(x) => (x, false),
                     None => (n, true),
                 };
+                if let Some(tr) = tr && !self.targ_traits.is_empty() && !keep_projection(tr)
+                    && let Some(ty) = self.default_args_projection(bt, tr, written)
+                {
+                    return Ok(ty);
+                }
                 if self.has_param(bt) {
                     if std_impls && tr == Some("IntoIterator") && !self.user_traits.contains("IntoIterator")
                         && let Some(ty) = self.hash_map_iter_assoc(bt, n)
@@ -16802,7 +16909,7 @@ impl Program {
     }
 
     /// The payload type of the prelude's NonZero wrapper, including during layout.
-    fn const_nonzero_kind(&self, ty: Ty) -> Option<It> {
+    pub(crate) fn const_nonzero_kind(&self, ty: Ty) -> Option<It> {
         let Ty::Struct(id) = ty else { return None };
         let base = self.base_of(id);
         if crate::prelude::unrenamed(&self.structs[base as usize].name) != "NonZero"
@@ -17571,6 +17678,30 @@ impl Program {
         let mut np = p.clone();
         np.segs[0].name = prim;
         Some(np)
+    }
+
+    /// `Scalar::<C>::from_uint` and `<Scalar<C>>::from_uint` through an alias of a projection of its parameter, `type
+    /// Scalar<C> = <C as Arith>::Scalar;`: `<<C as Arith>::Scalar>::from_uint` (elliptic-curve)
+    pub fn projection_alias_path(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path) -> Option<crate::parse::Expr> {
+        use crate::parse::{Expr, GArg, Path, Seg, Ty as PTy};
+        let (owner, member) = match (q, &p.segs[..]) {
+            (None, [owner, member]) => (owner, member),
+            (Some(PTy::Path(None, owner)), [member]) if owner.segs.len() == 1 => (&owner.segs[0], member),
+            _ => return None,
+        };
+        if p.global || owner.args.is_empty() {
+            return None;
+        }
+        let (params, TySyn::Assoc(base, name)) = self.aliases.get(&owner.name)? else { return None };
+        let (TySyn::Named(base), (name, Some(tr))) = (&**base, crate::ast_types::split_trait_assoc(name)) else { return None };
+        if name.starts_with(crate::ast_types::GAT_PREFIX) || params.len() != owner.args.len() {
+            return None;
+        }
+        let GArg::Ty(base) = owner.args.get(params.iter().position(|p| p == base)?)? else { return None };
+        let seg = |name: &str| Seg { name: name.to_string(), args: vec![], fn_args: None, text: name.to_string() };
+        let name = name.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(name);
+        let projection = PTy::Path(Some(Box::new(base.clone())), Path { segs: vec![seg(tr), seg(name)], ..p.clone() });
+        Some(Expr::Path(Some(Box::new(projection)), Path { segs: vec![member.clone()], ..p.clone() }))
     }
 
     /// The name of a cast's target type, through aliases of it (`type Lane = i32` -> "i32"); "" for another type
@@ -19925,6 +20056,14 @@ impl Program {
                 let t = Ty::prim(&p.segs[0].name).or_else(|| Ty::prim(&self.prim_of_name(&p.segs[0].name))).ok_or("unsupported path in constant")?;
                 self.prim_const_t(t, &p.segs[1].name)
             }
+            // (`std::char::MAX`, `core::u8::MIN`: the constants of std's modules named like the primitives)
+            Expr::Path(None, p) if let [root, module, name] = p.segs.as_slice()
+                && matches!(root.name.as_str(), "std" | "core") && module.args.is_empty()
+                && matches!(name.name.as_str(), "MIN" | "MAX" | "REPLACEMENT_CHARACTER")
+                && let Some(t) = Ty::prim(&module.name).filter(|&t| prim_assoc_const(t, &name.name).is_some()) =>
+            {
+                self.prim_const_t(t, &name.name)
+            }
             // (`crate::ffi::MZ_NO_FLUSH`, `super::m::C`: a module's const by its flattened name)
             Expr::Path(None, p) if p.segs.len() > 2 && self.module_const(p).is_some() => {
                 let k = self.module_const(p).unwrap();
@@ -20018,6 +20157,33 @@ impl Program {
             {
                 // Constant arithmetic detects a violated no-overflow precondition.
                 eval(&Expr::Binary(op.into(), recv.clone(), Box::new(rhs.clone()), *span), depth + 1, want)
+            }
+            // (the Option of a checked operation and what takes its value: crypto-bigint's `(size as u32).checked_mul(n)
+            // .expect("u32 overflow")` in an array's length)
+            Expr::MethodCall(option, method, types, rest, span) if types.is_empty()
+                && matches!((method.as_str(), rest.len()), ("unwrap" | "is_some" | "is_none", 0) | ("expect", 1))
+                && let Expr::MethodCall(recv, checked, types, args, _) = strip_parens(option)
+                && types.is_empty() && let [rhs] = args.as_slice()
+                && matches!(checked.as_str(), "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem") =>
+            {
+                let (value, kind) = eval(recv, depth + 1, None)?;
+                let kind = kind.filter(|&kind| kind != It::BOOL && kind != It::CHAR)
+                    .ok_or("expected an integer receiver in constant method call")?;
+                let rhs = self.typed_const_argument(rhs, kind, depth + 1, "mismatched argument type in constant method call", env)?;
+                let result = kind.checked(checked, value, rhs);
+                let message = match (method.as_str(), rest.as_slice()) {
+                    ("is_some", _) => return boolean(result.is_some()),
+                    ("is_none", _) => return boolean(result.is_none()),
+                    (_, [message]) => match crate::ast_consteval::const_string_bytes(self, message, depth + 1) {
+                        Some((crate::ast_consteval::ConstStringKind::Str, text)) => String::from_utf8_lossy(&text).into_owned(),
+                        _ => return Err("unsupported panic message in a constant".into()),
+                    },
+                    _ => "called `Option::unwrap()` on a `None` value".to_string(),
+                };
+                let at = span.start;
+                Ok((result.ok_or_else(|| {
+                    format!("{}:{}:{}:{}: evaluation panicked: {message} (E0080)", at.line, at.col + 1, at.line, at.col + 1)
+                })?, Some(kind)))
             }
             Expr::MethodCall(recv, method, types, args, span) if matches!(method.as_str(), "rem_euclid" | "div_ceil")
                 && types.is_empty() && let [divisor] = args.as_slice() =>
@@ -21459,7 +21625,10 @@ impl Program {
             let x = x.rsplit("::").next().unwrap_or(x);
             x.rsplit("__").find(|p| !p.is_empty()).unwrap_or(x).to_string()
         };
-        let fits = |b: &str| written_args(b).is_some_and(|ws| ws.len() == args.len() && ws.iter().zip(args).all(|(w, &a)| {
+        // (a bound that leaves the trait's arguments out is one of its defaults, `T: Add` beside `T: Add<B>`)
+        let of_defaults = |b: &str| written_args(b).is_none_or(|ws| ws.is_empty())
+            && self.with_default_trait_args(tr, t, &[], args.len()).is_some_and(|defaults| defaults == args);
+        let fits = |b: &str| of_defaults(b) || written_args(b).is_some_and(|ws| ws.len() == args.len() && ws.iter().zip(args).all(|(w, &a)| {
             last(w) == last(compact(&self.tn(a)).trim_end_matches('#'))
         }));
         let b = match of_trait.as_slice() {
@@ -21967,7 +22136,7 @@ impl Program {
         let b = self.base_of(sid);
         let own = self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from);
         // (a clone of the program's own; std's (`Vec<T>`) is Clone when its arguments are)
-        if depth > 4 || (own && !trait_only && self.method(sid, "clone").is_some_and(|id| {
+        if depth > 4 || (own && !trait_only && self.clone_method(sid).is_some_and(|id| {
             !self.impl_bounds_surely_fail(id, t)
         })) {
             return false;
@@ -24898,9 +25067,19 @@ impl Program {
                 continue;
             }
             let Some(ta) = &a.trait_args else { return None };
-            if ta.len() != args.len() {
-                continue;
-            }
+            // (arguments left out are the trait's defaults: `impl Add for A` is the impl of `Add<A>`)
+            let filled;
+            let given;
+            let (ta, args) = if ta.len() == args.len() {
+                (ta.as_slice(), args)
+            } else {
+                let count = ta.len().max(args.len());
+                let (Some(formal), Some(actual)) =
+                    (self.with_default_trait_args(tr, a.self_ty, ta, count), self.with_default_trait_args(tr, t, args, count))
+                else { continue };
+                (filled, given) = (formal, actual);
+                (filled.as_slice(), given.as_slice())
+            };
             let mut sol = vec![None; a.ngen];
             if !crate::traits::mtch(self, a.self_ty, t, &mut sol, false, 0) || !ta.iter().zip(args).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0)) {
                 continue;
@@ -28210,7 +28389,7 @@ impl Program {
 
     /// Resolve a type written in a default method with its supertrait's arguments.
     pub fn resolve_trait_body_type(&self, ty: &TySyn, trait_name: &str, env: &TyEnv, edition: u16) -> R<Ty> {
-        if !self.trait_super_args.is_empty() && syn_has_assoc(ty)
+        if (!self.trait_super_args.is_empty() || !self.targ_traits.is_empty()) && syn_has_assoc(ty)
             && (self.trait_super_args.contains_key(trait_name) || self.trait_supers.contains_key(trait_name))
             && let Some(projection) = self.qualify_inherited_body_projections(ty, trait_name)
         {
@@ -29405,6 +29584,20 @@ impl Program {
             .or_else(|| if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None })
     }
 
+    /// The `clone` a value of the struct type sid calls. Of two impls for instances of one type, aligned-vec's `impl<T:
+    /// Clone> Clone for ABox<T>` beside `.. for ABox<[T]>`, the one whose self type it is, with no unsized type for a
+    /// parameter that is not `?Sized`; the first where none is
+    pub fn clone_method(&self, sid: u32) -> Option<u32> {
+        let first = self.method(sid, "clone")?;
+        let Some(group) = self.overloads.get(&self.names[first as usize]) else { return Some(first) };
+        let fits = |id: u32| {
+            let sig = &self.sigs[id as usize];
+            let mut args = vec![None; sig.generics.len()];
+            sig.self_ty.is_some_and(|st| self.match_ty_exact(st, Ty::Struct(sid), &mut args)) && self.impl_sized_args_fit(id, &args)
+        };
+        group.iter().copied().find(|&id| fits(id)).or(Some(first))
+    }
+
     /// Of a program's type's `as_ref`s, the one that gives its text as a path (`impl AsRef<OsStr>` / `AsRef<Path>` /
     /// `AsRef<str>`, all `&str` here, the prelude's Path and OsStr being str): the first the program declares, as
     /// clap_builder's OsStr has `AsRef<OsStr>` before `AsRef<Path>`, whose `Path::new(self)` goes through the first.
@@ -29459,6 +29652,30 @@ impl Program {
     /// For a receiver of the type by value (self_method_at for one reached through a reference)
     pub fn self_method(&self, sid: u32, name: &str) -> Option<u32> {
         self.self_method_at(sid, name, None)
+    }
+
+    /// The method `Tr::name(&x)` calls on a value of sid's type where another trait declares the name too: the one of
+    /// Tr's impl for the type, or Tr's default where the impl leaves it. None of a trait of blanket impls
+    pub fn named_trait_method(&self, sid: u32, tr: &str, name: &str) -> Option<u32> {
+        if !self.multi_trait_methods.contains(name) {
+            return None;
+        }
+        let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
+        let group = || {
+            self.index.get(&key).copied().into_iter().chain(self.overloads.get(&key).into_iter().flatten().copied())
+                .filter(|&c| self.sigs[c as usize].has_self && self.blanket_trait_head(c) == Some(tr))
+        };
+        let fits = |&c: &u32| {
+            let sig = &self.sigs[c as usize];
+            sig.self_ty.is_some_and(|st| self.match_ty(st, Ty::Struct(sid), &mut vec![None; sig.generics.len()]))
+        };
+        group().find(fits).or_else(|| group().next()).or_else(|| {
+            let default = self.traits.get(tr)?.iter().copied().find(|&d| {
+                let sig = &self.sigs[d as usize];
+                sig.has_self && sig.has_body && self.names[d as usize].path_tail() == Some(name)
+            })?;
+            self.implements(Ty::Struct(sid), tr).then_some(default)
+        })
     }
 
     /// self_method for a receiver that reaches sid's type last through `wrap`: a `&` (Some(false)) or a `&mut`

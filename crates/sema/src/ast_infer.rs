@@ -6379,12 +6379,20 @@ impl Inf<'_> {
                                 // (a generic type's, its arguments written: `Uint::<2>::ZERO` / `Uint::<HALF>::ZERO` of
                                 // `impl<const LIMBS: usize> Uint<LIMBS> { const ZERO: Self = .. }` is that instance's, so
                                 // `l0.add(&z0.0)` with `let z0 = widening_mul(..)` learns the call's const arguments from it
-                                // (crypto-bigint's karatsuba))
-                                if let [.., owner, _] = path
-                                    && !owner.args.is_empty()
-                                    && let Some(ci) = self.assoc_const_index(&tail)
+                                // (crypto-bigint's karatsuba); or an alias of such an instance, `Pt::GENERATOR` of
+                                // `type Pt = Point<P256>;`, as the left side of `Pt::GENERATOR * k` (p256))
+                                if let [.., owner, member] = path
+                                    && let instance = owner.args.is_empty().then(|| self.prog.concrete_alias_instance(&owner.name, self.edition)).flatten()
+                                    && (!owner.args.is_empty() || instance.is_some())
+                                    && let Some(ci) = match instance {
+                                        Some(Ty::Struct(sid)) => {
+                                            let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                                            self.assoc_const_index(&[base, &member.name])
+                                        }
+                                        _ => self.assoc_const_index(&tail),
+                                    }
                                     && let Some(decl) = self.prog.const_generics.get(&ci)
-                                    && let Some(written) = self.prog.path_self(p, self.env)
+                                    && let Some(written) = instance.or_else(|| self.prog.path_self(p, self.env))
                                 {
                                     let mut sol = vec![None; decl.params.len()];
                                     if let Some(value_ty) = decl.value_ty
@@ -8659,6 +8667,14 @@ impl Inf<'_> {
                 return self.call(unsafe { &*f }, args, expected);
             }
         }
+        // (`Scalar::<C>::from_uint(x)`, Scalar an alias of a projection: `<<C as Arith>::Scalar>::from_uint(x)`)
+        if let Expr::Path(q, p) = f && let Some(path) = self.prog.projection_alias_path(q.as_deref(), p) {
+            let ki = self.keep.len();
+            self.keep.push(vec![path]);
+            let f: *const Expr = &self.keep[ki][0];
+            // SAFETY: as above
+            return self.call(unsafe { &*f }, args, expected);
+        }
         // `HashMap::from([(1, 2), ..])`: 配列を Vec<要素> として `from(Vec)` を呼ぶ (syn 版は `vec![..]` に書き換える)
         // (by std's path too, `std::collections::HashMap::from([..])`, which names the same type)
         if let (Expr::Path(None, p), [Expr::Array(es)]) = (f, args) {
@@ -9013,13 +9029,18 @@ impl Inf<'_> {
             }
             // (`A::get(&&s)` of a trait with an impl for references: the method call it becomes is A's, which
             // ref_impl_method keeps to (as the code generator's explicit_traits))
-            if !self.prog.ref_dispatch.is_empty() {
-                if let Expr::Path(None, p) = f {
-                    let pp = PPath::of(p);
-                    let q = self.prog.strip_mods_p(&pp).unwrap_or(pp);
-                    if q.segs.len() == 2 && self.prog.ref_impls_of.contains_key(q.segs[0].name.as_str()) {
-                        self.named_trait = Some((q.segs[1].name.clone(), q.segs[0].name.clone()));
-                    }
+            // (and of one of two traits that declare the method, `a::A::get(&s)` of an s that B gives a `get` too: the
+            // method of the trait written (method_call_rest))
+            if let Expr::Path(None, p) = f
+                && let two_traits = p.segs.last().is_some_and(|m| self.prog.multi_trait_methods.contains(m.name.as_str()))
+                && (two_traits || !self.prog.ref_dispatch.is_empty())
+            {
+                let pp = PPath::of(p);
+                let q = self.prog.strip_mods_p(&pp).unwrap_or(pp);
+                if let [tr, m] = q.segs.as_slice()
+                    && (self.prog.ref_impls_of.contains_key(tr.name.as_str()) || two_traits && self.prog.user_traits.contains(tr.name.as_str()))
+                {
+                    self.named_trait = Some((m.name.clone(), tr.name.clone()));
                 }
             }
             // (`u16::to_le_bytes(a)` / `u8::leading_zeros(t.0)` of an integer literal's value (`let a = 3;`): the
@@ -9678,6 +9699,9 @@ impl Inf<'_> {
                 } else if !owner.args.is_empty()
                     // (`T::lookup(env)` of an instance with T = `Arr<J>`, `impl<U: Tr> Tr for Arr<U>`'s: U is J)
                     || self.prog.sigs[id as usize].is_generic() && self.env.params.iter().any(|(name, _)| *name == owner.name)
+                    // (`Self::from_bytes(&array).into()`: the impl's own parameters are Self's, whatever is expected of the
+                    // call's result (primefield's `&Array<u8, <MOD as MontyFieldParams<LIMBS>>::ByteSize>`))
+                    || owner.name == "Self" && self.prog.sigs[id as usize].is_generic()
                 {
                     self.constrain_written_owner(id, p);
                 }
@@ -11500,7 +11524,7 @@ impl Inf<'_> {
         }
         let name = &prog.names[id as usize];
         let mut picks = std::iter::once(id)
-            .chain(prog.overloads.get(name).into_iter().flatten().copied())
+            .chain(prog.overloads.get(name.split('#').next().unwrap_or(name)).into_iter().flatten().copied())
             .chain(prog.blanket_method(n))
             .filter(|&c| prog.sigs[c as usize].has_self && trait_of(c).as_deref() == Some(want.as_str()));
         let pick = picks.next()?;
@@ -13003,7 +13027,8 @@ impl Inf<'_> {
         }
         let prog = self.prog;
         let default_method = |sid| prog.infer_self_default_method(sid, n);
-        let mut callee = sid.and_then(|sid| {
+        let named_method = named_trait.zip(sid).and_then(|(tr, sid)| prog.named_trait_method(sid, tr, n));
+        let mut callee = named_method.or_else(|| sid.and_then(|sid| {
             prog.self_method_at(sid, n, wrap).map(|id| {
                 io_position.and_then(|position| prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
             }).map(|id| {
@@ -13031,7 +13056,7 @@ impl Inf<'_> {
                     })
                 }).or(Some(id))
             })
-        });
+        }));
         // (a method with `self` of both `impl Tr for S` and `impl Tr for &S`, `(&s).into_iter()`: rustc's probe takes
         // the reference's impl at the receiver's own step, before the struct's at the deref's (`S::__ref_m`, as the
         // lowering calls it), also while the struct's arguments are not known yet, `Stack { items: vec![1, 2] }`)
@@ -13059,13 +13084,31 @@ impl Inf<'_> {
         {
             callee = self.prog.self_method_at(inst, n, wrap);
         }
+        // (of two traits that give the type the method, one that the fn's module does not have in scope is no candidate,
+        // as the lowering's struct_trait_out_of_scope: `S.get()` where only `b::B` is imported is B's, whichever impl
+        // is first. A type parameter's bounds give theirs below; in a closure of a generic fn they are not looked at)
+        if let (Some(id), Some(sid)) = (callee, sid)
+            && named_trait.is_none() && self.user && (self.clo_depth == 0 || self.gen_root.is_none())
+            && prog.multi_trait_methods.contains(n)
+            && let hidden = (|c: u32| prog.blanket_trait_head(c).is_some_and(|tr| prog.tdb.user.contains(tr) && prog.struct_trait_hidden(tr)))
+            && hidden(id)
+        {
+            let visible = |c: u32| {
+                let sig = &prog.sigs[c as usize];
+                sig.has_self && !hidden(c)
+                    && sig.self_ty.is_none_or(|st| prog.match_ty(st, Ty::Struct(sid), &mut vec![None; sig.generics.len()]))
+            };
+            let key = format!("{}::{n}", prog.structs[prog.base_of(sid) as usize].name);
+            callee = prog.overloads.get(&key).into_iter().flatten().copied().find(|&c| visible(c))
+                .or_else(|| prog.self_default_method_matching(sid, n, visible)).or(callee);
+        }
         // (a receiver of a type parameter as the generic body writes it, whose bounds' trait has the method, beside another
         // trait's method of the name that the instance has: the bound's, as the lowering's bound_method_call takes it,
         // so its arguments are typed by it; ed25519-dalek's `h.update([1])` of a `CtxDigest: Digest` at sha2's
         // Sha512, whose Update::update takes a `&[u8]` beside Digest's `impl AsRef<[u8]>`)
         if let Some(id) = callee && self.named_trait.is_none() && self.clo_depth == 0 && self.gen_root.is_some()
             && prog.sigs[id as usize].impl_trait.is_some()
-            && (prog.blanket.contains_key(n) || prog.overloads.contains_key(&prog.names[id as usize]))
+            && (prog.blanket.contains_key(n) || prog.names[id as usize].split('#').next().is_some_and(|group| prog.overloads.contains_key(group)))
             && let Some(pick) = self.bound_trait_pick(recv, n, id)
         {
             callee = Some(pick);

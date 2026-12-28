@@ -8992,6 +8992,9 @@ impl Cx<'_> {
                 return None;
             }
             let i = self.overload_for_exact_self(by_ty(t, &m)?, t);
+            // (`<F>::neg(&self)` in p256's `impl Neg for F`, before F's own `const fn neg(&self)`: a type's path takes
+            // its inherent fn first, a type parameter's its bound's)
+            let i = if p.segs.len() == 1 && self.names_own_type(q) { self.inherent_for_exact_self(i, t) } else { i };
             return Some((i, &self.prog.sigs[i as usize]));
         }
         // (`T::A::m(..)`: a fn of the associated type A of the type parameter T; or of Self's, in an impl,
@@ -9105,6 +9108,30 @@ impl Cx<'_> {
             return id;
         }
         candidates.iter().copied().find(|&candidate| own(candidate)).unwrap_or(id)
+    }
+
+    /// Whether the written type is one by its own name, not a type parameter, the Self of a trait's body or a projection
+    fn names_own_type(&self, written: &crate::parse::Ty) -> bool {
+        let crate::parse::Ty::Path(None, path) = written else { return false };
+        let [.., name] = path.segs.as_slice() else { return false };
+        !self.env.params.iter().any(|(parameter, _)| path.segs[0].name == *parameter)
+            && (name.name != "Self" || self.prog.sigs.get(self.root as usize).is_some_and(|sig| sig.trait_of.is_none()))
+    }
+
+    /// The inherent fn beside the trait impl's fn id for the same self type t, where there is one; id otherwise
+    fn inherent_for_exact_self(&self, id: u32, t: Ty) -> u32 {
+        if self.prog.sigs[id as usize].impl_trait.is_none() {
+            return id;
+        }
+        let group = self.prog.names[id as usize].split('#').next().unwrap_or("");
+        let Some(candidates) = self.prog.overloads.get(group) else { return id };
+        candidates.iter().copied().find(|&candidate| {
+            let sig = &self.prog.sigs[candidate as usize];
+            let mut args = vec![None; sig.generics.len()];
+            sig.impl_trait.is_none() && sig.trait_of.is_none()
+                && sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut args))
+                && self.prog.impl_sized_args_fit(candidate, &args)
+        }).unwrap_or(id)
     }
 
     /// The fn m of `<T as Tr>::A::m` / `T::A::m`: the path without its last segment is a type (an associated one), whose

@@ -9493,7 +9493,8 @@ impl Cx<'_> {
                 }
                 for b in bounds {
                     for (name, want) in assoc_constraints(b) {
-                        let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
+                        // (`I: Iterator<Item = &'a Self>` of an impl's fn: its self type, `Base::multi(iter)`)
+                        let Ok(want) = self.prog.resolve_bound_g(&want, &names, sig.self_ty) else { continue };
                         let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
                         // Callable blanket impls can supply parameters from the call signature.
                         if self.prog.tdb.user.contains(tr) && !self.prog.holds_placeholder(gt, 0) && !matches!(gt, Ty::Dyn(_))
@@ -11863,6 +11864,12 @@ impl Cx<'_> {
                 self.copy_lets(c, ne);
                 return self.call(ne, expected);
             }
+        }
+        // (`Scalar::<C>::from_uint(x)`, Scalar an alias of a projection: `<<C as Arith>::Scalar>::from_uint(x)`)
+        if let Expr::Path(q, p) = &**func && let Some(path) = self.prog.projection_alias_path(q.as_deref(), p) {
+            let ne: &Expr = self.keep_expr(Expr::Call(Box::new(path), cargs.clone()));
+            self.copy_lets(c, ne);
+            return self.call(ne, expected);
         }
         // (`u32::max_value()` / `i8::min_value()`: the integer type's `MAX` / `MIN`, as `u32::MAX` (#265))
         if let Some((t, k)) = crate::parse::int_bound_call(func, cargs) {

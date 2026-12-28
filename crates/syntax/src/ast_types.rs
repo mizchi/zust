@@ -81,6 +81,14 @@ pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
     }
 }
 
+/// const_arg_syn in an impl, whose constants an argument may name through `Self`: `U<{ Self::BITS as usize }>`
+fn const_arg_syn_in(e: &Expr, self_ty: Option<&TySyn>) -> R<TySyn> {
+    Ok(match const_arg_syn(e)? {
+        TySyn::ConstExpr(text) if text.contains("Self") => TySyn::ConstExpr(self_in_text(&text, self_ty)),
+        argument => argument,
+    })
+}
+
 fn local_unit(item: &crate::parse::Item, path: &[crate::parse::Seg]) -> bool {
     use crate::parse::{Fields, ItemKind};
     let Some((head, tail)) = path.split_first() else { return false };
@@ -679,7 +687,7 @@ fn gat_app(base: TySyn, seg: &crate::parse::Seg, self_ty: Option<&TySyn>) -> R<T
             }),
             GArg::Lifetime(_) => {}
             // (`M::S<3>`: a module-qualified type with a const argument also comes here; `Program` resolves it as `S<3>`)
-            GArg::Const(e) => parts.push(const_arg_syn(e)?),
+            GArg::Const(e) => parts.push(const_arg_syn_in(e, self_ty)?),
             GArg::Bind(..) => return Err("unsupported argument of a generic associated type".to_string()),
         }
     }
@@ -1017,7 +1025,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
                 generic_args.push(tysyn(t, self_ty)?)
             }
             GArg::Lifetime(_) => {}
-            GArg::Const(e) => generic_args.push(const_arg_syn(e)?),
+            GArg::Const(e) => generic_args.push(const_arg_syn_in(e, self_ty)?),
             GArg::Bind(..) => return Err("unsupported generic argument".to_string()),
         }
     }

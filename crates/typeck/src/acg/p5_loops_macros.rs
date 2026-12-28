@@ -5754,6 +5754,13 @@ impl Cx<'_> {
                 return self.expr(ne, _expected);
             }
         }
+        // (a constant's, `IntTy::<F>::ZERO`, is found below, among the traits the associated type's bounds name)
+        if (q.is_some() || !p.segs[0].args.is_empty()) && let Some(ne) = self.prog.projection_alias_path(q.as_deref(), p)
+            && self.const_of(e).is_none()
+        {
+            let ne: &Expr = self.keep_expr(ne);
+            return self.expr(ne, _expected);
+        }
         // Preserve the bound's conversion when `T::Assoc::from` is passed as a callback.
         if q.is_none() && matches!(p.segs.as_slice(), [_, _, member] if member.name == "from")
             && let Some(qualified) = self.bound_path(e, &[])

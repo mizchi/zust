@@ -6146,6 +6146,12 @@ impl<'p> Solver<'p> {
             return all;
         }
         match self.shape[root as usize] {
+            // (std's `impl FromIterator<()> for ()`: `it.collect::<Result<(), _>>()`)
+            Some(Shape::Known(Ty::Unit)) => {
+                let unit = self.known(Ty::Unit);
+                self.unify(item, unit);
+                return true;
+            }
             Some(Shape::Bx(inner)) => {
                 if let Some(element) = self.slice_element_var(inner) {
                     self.unify(item, element);
@@ -6193,25 +6199,17 @@ impl<'p> Solver<'p> {
         if matches!(name.as_str(), "Vec" | "BinaryHeap") && vars.len() == 1 {
             self.unify(item, vars[0]);
         } else if matches!(name.as_str(), "Option" | "Result") && !vars.is_empty() {
-            // Option and Result wrap the element of the inner collection,
-            // including a boxed slice collected by a fallible iterator.
-            let r0 = self.find(vars[0]);
-            let inner = match self.shape[r0 as usize] {
-                Some(Shape::Bx(slice)) => self.slice_element_var(slice),
-                Some(Shape::Known(Ty::Box(Ty::Slice(element)))) => Some(self.known(**element)),
-                Some(Shape::Adt(ib, st, l)) if self.prog.structs[ib as usize].name == "Vec" => {
-                    self.adt_vars_of(st, l).first().copied()
-                }
-                Some(Shape::Known(Ty::Struct(s))) if self.prog.structs[self.prog.base_of(s) as usize].name == "Vec" => {
-                    self.prog.structs[s as usize].args.first().copied().map(|a| self.known(a))
-                }
-                _ => None,
-            };
-            let Some(t) = inner else { return false };
-            let mut a = vec![t];
-            a.extend(vars[1..].iter().copied());
-            let it = self.adt(b, a);
-            self.unify(item, it);
+            // Option and Result wrap the element of the inner collection, whichever it is, with the same error.
+            let inner = self.find(vars[0]);
+            if self.shape[inner as usize].is_none() {
+                return false;
+            }
+            let element = self.var();
+            let mut parts = vec![element];
+            parts.extend(vars[1..].iter().copied());
+            let wrapped = self.adt(b, parts);
+            self.unify(item, wrapped);
+            return self.collect_item_into(element, vars[0]);
         // (a map's or a set's hasher, the S after its keys and values, is not the item's)
         } else if name == "HashMap" && matches!(vars.len(), 2 | 3) {
             let tb = self.prog.tuple_base(2);

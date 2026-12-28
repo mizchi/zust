@@ -744,7 +744,7 @@ impl Cx<'_> {
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)
         if let Ty::Struct(sid) = t {
-            if !derived_first && let Some(id) = self.prog.method(sid, "clone") {
+            if !derived_first && let Some(id) = self.prog.clone_method(sid) {
                 for source in sources {
                     self.bk.src(source);
                 }
@@ -843,7 +843,7 @@ impl Cx<'_> {
             return Ok(());
         }
         let explicit = match t {
-            Ty::Struct(sid) => self.prog.method(sid, "clone"),
+            Ty::Struct(sid) => self.prog.clone_method(sid),
             Ty::Box(_) => self.prog.boxed_clone_impl(t),
             _ => None,
         };
@@ -1611,10 +1611,14 @@ impl Cx<'_> {
             Ok(())
         })?;
         let mut saved_params = None;
+        // (an impl's constant read by a trait's provided fn, whose parameter `Self` is the type with the trait's bound:
+        // `const ZERO: Self = Self::ZERO;` of `impl Field for Scalar` is the inherent `Scalar::ZERO` there too, not the
+        // trait's own again, as `is_zero(&self) { self.ct_eq(&Self::ZERO) }` reads it (p256's Scalar))
+        let of_impl = uses_self && c.name.rsplit_once("::").is_some_and(|(owner, _)| !prog.trait_decls.contains(owner));
         let st = match inst {
             Some((ut, value_ty, mut bound)) => {
                 t = value_ty.unwrap_or(t);
-                bound.extend(self.env.params.iter().cloned());
+                bound.extend(self.env.params.iter().filter(|(name, _)| !(of_impl && name == "Self")).cloned());
                 let owner = prog.const_generics.get(&ci).is_some_and(|decl| !decl.bounds.is_empty()).then_some(ci);
                 saved_params = Some((std::mem::replace(&mut self.env.params, bound), std::mem::replace(&mut self.const_owner, owner)));
                 Some(ut)
@@ -1625,6 +1629,10 @@ impl Cx<'_> {
                     Some(&sid) => Some(Ty::Struct(sid)),
                     None => Ty::prim(b).or_else(|| crate::simd_sig::vector_name(b)),
                 });
+                if of_impl && st.is_some() && self.env.params.iter().any(|(name, _)| name == "Self") {
+                    let params = self.env.params.iter().filter(|(name, _)| name != "Self").cloned().collect();
+                    saved_params = Some((std::mem::replace(&mut self.env.params, params), self.const_owner));
+                }
                 // (a trait's default: the type the use names, `T::IS_ZERO_SIZED` of `size_of::<Self>() == 0`
                 // (hashbrown) / `<u8 as Tr>::N`, not the Self of the fn reading it)
                 st.or(default_self)

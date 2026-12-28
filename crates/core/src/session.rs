@@ -32376,7 +32376,12 @@ fn unresolved_const_path(prog: &Program, src: &str, whole: &crate::parse::Block,
         }
         [module, seg] if declares_mod(src, &module.name) => {
             let n = seg.name.as_str();
-            if named(n) || prog.module_const(p).is_some() || written_glob_use(src) {
+            // (a primitive's constant beside a module of its name, `char::MAX`: rustc takes the primitive where the module
+            //  has none)
+            let of_primitive = Ty::prim(&module.name).is_some_and(|t| {
+                crate::program::prim_assoc_const(t, n).is_some() || crate::ast_consteval::float_inherent_const(t, n).is_some()
+            });
+            if named(n) || of_primitive || prog.module_const(p).is_some() || written_glob_use(src) {
                 return None;
             }
             Some(format!("{line}:{}: cannot find {} `{n}` in module `{}` (E0425)", col + module.name.len() + 2, what(n), module.name))

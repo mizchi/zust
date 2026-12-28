@@ -443,7 +443,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "Write" | "Debug", "for", "Sink"] => Some("Sink"),
         // (the FromIterator / Extend of `()` and of the tuples, whose parameters are __TA and on: only for a program
         // that may collect into one)
-        ["impl", "__FromIter", "for"] => Some("__tuple_collect"),
+        ["impl", "__FromIter", "for"] => Some("__unit_collect"),
         // (std's `IntoIterator for &UnixListener`: only for a program that may go through a listener's incoming connections)
         w @ ["impl", ..] if w.contains(&"IntoIterator") && w.last() == Some(&"UnixListener") => Some("__unix_listener_iter"),
         // (std's `bool: TryFrom<integer>`: only for a program that names bool)

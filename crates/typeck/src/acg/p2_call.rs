@@ -13752,6 +13752,24 @@ impl Cx<'_> {
         let ty = self.prog.subst(ty, &types);
         let mut assumptions = Vec::new();
         self.caller_pred_targs(&path.name, ty, args.len(), &names, &types, &mut assumptions);
+        // (and what a parameter's own bounds say, `P: Params<L>`: `P::modulus()` in an instance where P is a type whose
+        // one impl is `Params<4>`)
+        let bounded = caller.generics.iter().zip(&types).filter(|&((_, bounds), &t)| t == ty && !is_const(bounds)).flat_map(|((_, bounds), _)| bounds);
+        assumptions.extend(bounded.filter_map(|bound| {
+            let (name, formal) = crate::ast_summary::bound_args(bound)?;
+            if name != path.name || formal.len() != args.len() {
+                return None;
+            }
+            formal.iter().map(|formal| {
+                let written = match formal {
+                    crate::types::TySyn::ConstExpr(name) | crate::types::TySyn::Named(name) => {
+                        caller.generics.iter().position(|(param, bounds)| param == name && is_const(bounds))
+                    }
+                    _ => None,
+                };
+                written.map(const_at).or_else(|| Some(self.prog.subst(self.prog.resolve_g(formal, &names).ok()?, &types)))
+            }).collect::<Option<Vec<Ty>>>()
+        }));
         if !assumptions.contains(&args) && self.prog.tdb.holds_with(self.prog, ty, &path.name, args) == crate::traits::Ans::No {
             let trait_path = crate::parse::Path { call_origin: None, global: false, segs: vec![path.clone()], pos };
             let subject = crate::parse::ty_text(subject);
