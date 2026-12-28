@@ -1,0 +1,218 @@
+{
+  "date": "2026-12-28",
+  "commit": "142661e6f390aff9884d2cdb954993c56f853f29",
+  "env": "Ryzen 7 7700 · Rust 1.101.0 · PGO zago",
+  "revision": "0.7.10",
+  "jobs": 4,
+  "unit": "ms",
+  "runs": [
+    {
+      "tool": "cargo",
+      "cold": 20554.991217,
+      "post_cold": 125.005222,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        124.539946,
+        129.628395,
+        122.324996
+      ],
+      "noop": 124.539946,
+      "label": 345.290203,
+      "initial": 345.917791,
+      "undo": 352.530137
+    },
+    {
+      "tool": "zago",
+      "cold": 42320.820329,
+      "build_scripts": 25,
+      "proc_macros": 20,
+      "post_cold": 32.759739,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        32.792247,
+        31.180934,
+        32.552244
+      ],
+      "noop": 32.552244,
+      "label": 255.627752,
+      "initial": 577.286264,
+      "undo": 87.895039
+    },
+    {
+      "tool": "zago",
+      "cold": 41299.286792,
+      "build_scripts": 25,
+      "proc_macros": 20,
+      "post_cold": 32.498932,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        30.93209,
+        31.826651,
+        31.094655
+      ],
+      "noop": 31.094655,
+      "label": 259.450755,
+      "initial": 575.421493,
+      "undo": 75.854792
+    },
+    {
+      "tool": "cargo",
+      "cold": 20691.890368,
+      "post_cold": 123.478931,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        128.689962,
+        127.102391,
+        125.029442
+      ],
+      "noop": 127.102391,
+      "label": 356.28782,
+      "initial": 350.806799,
+      "undo": 343.596482
+    },
+    {
+      "tool": "cargo",
+      "cold": 20323.046203,
+      "post_cold": 125.009464,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        127.922298,
+        127.131404,
+        121.883324
+      ],
+      "noop": 127.131404,
+      "label": 345.403239,
+      "initial": 340.593527,
+      "undo": 343.612239
+    },
+    {
+      "tool": "zago",
+      "cold": 39945.074656,
+      "build_scripts": 25,
+      "proc_macros": 20,
+      "post_cold": 32.195907,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        31.124922,
+        31.274718,
+        30.997459
+      ],
+      "noop": 31.124922,
+      "label": 251.352507,
+      "initial": 610.752896,
+      "undo": 84.718353
+    },
+    {
+      "tool": "zago",
+      "cold": 41230.990485,
+      "build_scripts": 25,
+      "proc_macros": 20,
+      "post_cold": 32.1808,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        32.122011,
+        33.37937,
+        34.794629
+      ],
+      "noop": 33.37937,
+      "label": 249.606281,
+      "initial": 626.729905,
+      "undo": 85.326437
+    },
+    {
+      "tool": "cargo",
+      "cold": 20635.639023,
+      "post_cold": 125.224799,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        121.986721,
+        128.868859,
+        124.204218
+      ],
+      "noop": 124.204218,
+      "label": 347.794042,
+      "initial": 357.53861,
+      "undo": 353.451466
+    },
+    {
+      "tool": "cargo",
+      "cold": 20355.543889,
+      "post_cold": 123.903682,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        124.428492,
+        123.01799,
+        123.633853
+      ],
+      "noop": 123.633853,
+      "label": 352.247618,
+      "initial": 347.889737,
+      "undo": 351.890279
+    },
+    {
+      "tool": "zago",
+      "cold": 39983.881839,
+      "build_scripts": 25,
+      "proc_macros": 20,
+      "post_cold": 32.255381,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        30.33848,
+        32.214235,
+        31.272615
+      ],
+      "noop": 31.272615,
+      "label": 253.933696,
+      "initial": 600.2438,
+      "undo": 79.755548
+    },
+    {
+      "tool": "zago",
+      "cold": 39790.055491,
+      "build_scripts": 25,
+      "proc_macros": 20,
+      "post_cold": 32.911264,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        31.364417,
+        32.700223,
+        31.133426
+      ],
+      "noop": 31.364417,
+      "label": 244.843616,
+      "initial": 584.914962,
+      "undo": 82.430261
+    },
+    {
+      "tool": "cargo",
+      "cold": 21429.896944,
+      "post_cold": 121.349388,
+      "post_cold_rebuilt": false,
+      "noop_samples": [
+        123.052065,
+        124.391223,
+        122.230024
+      ],
+      "noop": 123.052065,
+      "label": 343.839289,
+      "initial": 338.91801,
+      "undo": 348.251817
+    }
+  ],
+  "medians": {
+    "cargo": {
+      "cold": 20595.31512,
+      "noop": 124.372082,
+      "label": 346.5986405,
+      "initial": 346.903764,
+      "undo": 350.071048
+    },
+    "zago": {
+      "cold": 40607.436162,
+      "noop": 31.318516,
+      "label": 252.6431015,
+      "initial": 592.579381,
+      "undo": 83.574307
+    }
+  }
+}
