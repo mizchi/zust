@@ -5413,6 +5413,52 @@ impl Cx<'_> {
         self.bk_confine_held(c, local, None);
     }
 
+    /// A callback can pair a borrowed input with a value copied through a
+    /// cursor. Its environment needs the cursor, but the pair does not.
+    /// Check every use of the root, including in editions that capture it whole.
+    pub(crate) fn bk_copies_capture_fields(&self, c: &Expr, name: &str, root: Ty) -> bool {
+        let Expr::Closure(_, params, _, body, _) = c else { return false };
+        let body = strip_paren(body);
+        if !matches!(body, Expr::Tuple(_) | Expr::Struct(_, _, None))
+            || params.iter().any(|(p, _)| crate::ast_closure::pat_binds_name_pub(p, name))
+        {
+            return false;
+        }
+        // Only built-in references and declared fields. In particular a
+        // user-defined Deref can return a view of a different type.
+        fn field(prog: &Program, expr: &Expr, name: &str, root: Ty, depth: u32) -> Option<Ty> {
+            if depth > 32 { return None; }
+            match strip_paren(expr) {
+                Expr::Path(None, p) if super::ident_of(p) == Some(name) => Some(root),
+                Expr::Field(base, f, _) => {
+                    let mut t = field(prog, base, name, root, depth + 1)?;
+                    while let Ty::Ref(_, inner) = t { t = *inner; }
+                    let Ty::Struct(sid) = t else { return None };
+                    Some(prog.field(sid, f)?.0)
+                }
+                Expr::Unary(op, x, _) if op == "*" => {
+                    let Ty::Ref(_, t) = field(prog, x, name, root, depth + 1)? else { return None };
+                    Some(*t)
+                }
+                _ => None,
+            }
+        }
+        let mut seen = false;
+        let mut copied = |expr: &Expr| {
+            if has_macro(expr) { return false; }
+            if !mentions(expr, name) { return true; }
+            let Some(t) = field(self.prog, expr, name, root, 0) else { return false };
+            seen = true;
+            is_proven_copy(self.prog, t) && !has_refs(self.prog, t, 0)
+        };
+        let all = match body {
+            Expr::Tuple(xs) => xs.iter().all(&mut copied),
+            Expr::Struct(_, fs, None) => fs.iter().all(|(_, x)| copied(x)),
+            _ => false,
+        };
+        all && seen
+    }
+
     pub(crate) fn bk_called_capture(&mut self, c: &Expr, local: u32, name: &str, loan: Option<u32>, sid: u32) -> bool {
         let Some(&out) = self.bk.closure_results.get(&local) else { return false };
         if !crate::ast_closure::capture_uses_only(c, name, &[], false, &|_, mode| {
