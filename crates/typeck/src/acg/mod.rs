@@ -9059,7 +9059,14 @@ impl Cx<'_> {
             {
                 return None;
             }
-            let i = self.overload_for_exact_self(by_ty(t, &m)?, t);
+            let mut i = self.overload_for_exact_self(by_ty(t, &m)?, t);
+            // <T>::f has the same inherent item precedence as T::f.
+            // Only <T as Trait>::f selects the trait explicitly.
+            if p.segs.len() == 1 && self.prog.sigs[i as usize].impl_trait.is_some()
+                && let Ok(Some(inherent)) = self.prog.alias_inherent_fn(i, t)
+            {
+                i = inherent;
+            }
             // (`<W as ToString>::to_string(&w)` of a W that is ToString by its Display: no fn of W's own of the name)
             if let [.., tr, _] = p.segs.as_slice()
                 && self.prog.std_path_beside_namesake(&tr.name, &m) && !self.prog.may_be_std_method(i, &m)
