@@ -5640,3 +5640,125 @@ pub fn two(x: u8) -> Words<{ 1 + 1 }> {
     assert_eq!(want, "Words([7, 7, 7]) Words([4, 5])\n");
     assert_eq!(got, want);
 }
+
+/// Lengths that only running a library's `const fn`s gives (a number read from hexadecimal digits, a match on an
+/// Option), in the library and in the program that uses it (primefield's `MODULUS.bits()`, p256)
+#[test]
+fn a_length_from_a_librarys_const_fns() {
+    let (got, want) = zustc_and_rustc(
+        "run_constants",
+        &[
+            ("ws.txt", "lib a a.rs edition=2021\nbin app app.rs a edition=2021\n"),
+            ("a.rs", r#"#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Uint<const N: usize> {
+    pub limbs: [u64; N],
+}
+
+impl<const N: usize> Uint<N> {
+    pub const ZERO: Self = Uint { limbs: [0; N] };
+
+    /// The number that hexadecimal digits write, the most significant first
+    pub const fn from_hex(text: &str) -> Self {
+        let digits = text.as_bytes();
+        let mut out = Self::ZERO;
+        let mut k = 0;
+        while k < digits.len() {
+            let digit = match digits[digits.len() - 1 - k] {
+                d @ b'0'..=b'9' => d - b'0',
+                d @ b'a'..=b'f' => d - b'a' + 10,
+                _ => panic!("not a digit"),
+            };
+            out.limbs[k / 16] |= (digit as u64) << (4 * (k % 16));
+            k += 1;
+        }
+        out
+    }
+
+    pub const fn bits(&self) -> u32 {
+        let mut k = N;
+        while k > 0 {
+            k -= 1;
+            if self.limbs[k] != 0 {
+                return 64 * k as u32 + 64 - self.limbs[k].leading_zeros();
+            }
+        }
+        0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Odd<T>(pub T);
+
+impl<const N: usize> Odd<Uint<N>> {
+    pub const fn new(value: Uint<N>) -> Option<Self> {
+        if value.limbs[0] & 1 == 1 { Some(Odd(value)) } else { None }
+    }
+}
+
+impl<T> Odd<T> {
+    pub const fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+pub struct Params<const N: usize> {
+    modulus: Odd<Uint<N>>,
+    pub shift: u32,
+}
+
+impl<const N: usize> Params<N> {
+    pub const fn new(modulus: Odd<Uint<N>>) -> Self {
+        let shift = 64 * N as u32 - modulus.as_ref().bits();
+        Params { modulus, shift }
+    }
+
+    pub const fn modulus(&self) -> &Odd<Uint<N>> {
+        &self.modulus
+    }
+}
+
+pub const PARAMS: Params<4> = match Odd::new(Uint::from_hex("1ffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")) {
+    Some(modulus) => Params::new(modulus),
+    None => panic!("an even modulus"),
+};
+pub const LENGTH: usize = PARAMS.modulus().as_ref().bits().div_ceil(8) as usize;
+
+pub struct Bytes<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> Bytes<N> {
+    pub const SIZE: usize = N;
+}
+
+pub type Repr = Bytes<{ PARAMS.modulus().as_ref().bits().div_ceil(8) as usize }>;
+
+pub struct Element {
+    pub bytes: [u8; LENGTH],
+    pub extra: [u16; (PARAMS.shift as usize) + 1],
+}
+
+pub fn repr(x: &Uint<4>) -> Repr {
+    let mut out = Bytes([0; Repr::SIZE]);
+    for (k, byte) in out.0.iter_mut().enumerate() {
+        *byte = (x.limbs[k / 8] >> (8 * (k % 8))) as u8;
+    }
+    out
+}
+"#),
+            ("app.rs", r#"use a::{Element, LENGTH, PARAMS, Repr};
+
+fn first(bytes: &[u8; LENGTH]) -> u8 {
+    bytes[0]
+}
+
+fn main() {
+    let r: Repr = a::repr(PARAMS.modulus().as_ref());
+    println!("{} {} {:02x?}", Repr::SIZE, std::mem::size_of::<Repr>(), r.0);
+    let e = Element { bytes: r.0, extra: [7; PARAMS.shift as usize + 1] };
+    println!("{} {:?} {} {}", e.bytes.len(), e.extra, std::mem::size_of::<Element>(), first(&e.bytes));
+}
+"#),
+        ],
+    );
+    assert_eq!(want.lines().last(), Some("32 [7, 7, 7, 7] 40 65"));
+    assert_eq!(got, want);
+}

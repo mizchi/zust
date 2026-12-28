@@ -32,6 +32,7 @@ mod entry;
 mod drop_projections;
 mod bodies;
 mod const_argument_types;
+mod const_run;
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
 #[cfg(feature = "build")]
 mod build;
@@ -698,6 +699,41 @@ fn literal_end(b: &[u8], i: usize) -> Option<usize> {
 
 /// The names of those fns, with the constant's place in their order after it
 pub const CONST_CHECK_FN: &str = "__zust_const_";
+
+/// Puts the items of `text`, which starts at `line`, after the user's and before the prelude's: false if it does not read
+fn append_items(src: &mut String, items: &mut Vec<SrcItem>, user: &mut usize, marks: &mut Vec<(usize, usize)>, text: &str, line: usize) -> bool {
+    if !src.ends_with('\n') {
+        src.push('\n');
+    }
+    let off = src.len();
+    src.push_str(text);
+    // (the constants' fns hoist nothing: their marks are the source's, unless a mark is in their text)
+    if crate::prep::has_hoist_mark(text) {
+        *marks = crate::prep::hoist_marks(src);
+    }
+    let Ok(mut its) = lexer::split(text) else { return false };
+    for it in &mut its {
+        it.start += off;
+        it.end += off;
+        it.line += line - 1;
+        for id in &mut it.idents {
+            id.0 += off as u32;
+            id.1 += off as u32;
+        }
+    }
+    let n = its.len();
+    // (the prelude's items move by n: its members' headers too)
+    for it in &mut items[*user..] {
+        if let ItemKind::ImplMember(h) | ItemKind::TraitMember(h) = &mut it.kind {
+            if *h as usize >= *user {
+                *h += n as u32;
+            }
+        }
+    }
+    items.splice(*user..*user, its);
+    *user += n;
+    true
+}
 
 /// `zustc check`: a fn for each constant and static of the program that binds its initializer to its type
 /// (`fn __zust_const_0() { let _zc: &'static str = ("x"); }`), so that the initializer is checked against the type where
@@ -1623,6 +1659,8 @@ pub struct Session {
     /// the build read (prog_fp), and the last analysis's fingerprint: a program is kept when two analyses in a row
     /// build the same, so opening a file pays nothing for it
     prog_keep: Option<ProgKeep>,
+    /// (const_run) The functions that give the values of the constants whose `const fn`s have to be run
+    const_run: Option<String>,
     /// (a workspace crate's analysis, Session::analyze) Where its program is kept between builds (`<crate>.prog`: the
     /// last one built, by what its build read, prog_disk_key; `<crate>.prog2`, prog2_path: the one it replaced), read
     /// in place of building one that reads the same
@@ -1694,7 +1732,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_written: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![], deferred: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_written: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, const_run: None, prog_path: None, prog_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![], deferred: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -2104,7 +2142,11 @@ impl Session {
             drop_aside(std::mem::take(&mut self.deferred));
         }
         let Some(path) = self.spec_path.take() else {
-            let r = self.analyze_once(src0, fields.as_deref_mut());
+            let before = self.front_state();
+            let mut r = self.analyze_once(src0, fields.as_deref_mut());
+            if let Some(again) = self.analyze_with_constants(src0, &r, before, fields) {
+                r = again;
+            }
             let t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
             return (r, t);
         };
@@ -2150,7 +2192,7 @@ impl Session {
         memo.spec_keep = true;
         memo.spec_compiler = self.cid;
         memo.spec_record_path = Some(path.clone());
-        let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
+        let before = self.front_state();
         let mut r = self.analyze_once(src0, fields.as_deref_mut());
         self.spec_open = true;
         let mut t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
@@ -2172,15 +2214,16 @@ impl Session {
             // (the program of the prediction's analysis is not kept)
             self.prog_write = None;
             self.prog_used = None;
-            let (externs, cfg_err, cfg_checked, calls, expanded) = before;
-            (self.externs, self.cfg_err, self.cfg_checked) = (externs, cfg_err, cfg_checked);
-            self.sel.prep.set_calls(calls);
-            self.sel.prep.expanded = expanded;
+            self.set_front_state(before.clone());
             r = self.analyze_once(src0, fields.as_deref_mut());
             t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
         } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
             let recorded = self.sel.prep.spec_new.is_some() || self.sel.prep.spec_write.is_some();
             eprintln!("prep: {}", if recorded { "recorded" } else { "not recorded" });
+        }
+        if let Some(again) = self.analyze_with_constants(src0, &r, before, fields) {
+            r = again;
+            t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
         }
         self.sel.prep.spec_keep = false;
         self.sel.prep.spec_record_path = None;
@@ -2551,41 +2594,15 @@ impl Session {
         let mut marks = crate::prep::hoist_marks(&src);
         if self.checking {
             if let Some((text, lines, name, places)) = const_check_item(&src, &items[..user], &marks, self.ctx.own_lines as usize) {
-                if !src.ends_with('\n') {
-                    src.push('\n');
-                }
-                let off = src.len();
-                src.push_str(&text);
-                // (the constants' fns hoist nothing: their marks are the source's, unless a mark is in their text)
-                if crate::prep::has_hoist_mark(&text) {
-                    marks = crate::prep::hoist_marks(&src);
-                }
-                if let Ok(mut its) = lexer::split(&text) {
-                    for it in &mut its {
-                        it.start += off;
-                        it.end += off;
-                        it.line += CONST_CHECK_LINE - 1;
-                        for id in &mut it.idents {
-                            id.0 += off as u32;
-                            id.1 += off as u32;
-                        }
-                    }
-                    let n = its.len();
-                    // (the prelude's items move by n: its members' headers too)
-                    for it in &mut items[user..] {
-                        if let ItemKind::ImplMember(h) | ItemKind::TraitMember(h) = &mut it.kind {
-                            if *h as usize >= user {
-                                *h += n as u32;
-                            }
-                        }
-                    }
-                    items.splice(user..user, its);
-                    user += n;
+                if append_items(&mut src, &mut items, &mut user, &mut marks, &text, CONST_CHECK_LINE) {
                     self.const_lines = lines;
                     self.const_places = places;
                     self.const_fn = name;
                 }
             }
+        }
+        if let Some(text) = &self.const_run {
+            append_items(&mut src, &mut items, &mut user, &mut marks, text, CONST_CHECK_LINE * 2);
         }
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
@@ -5541,7 +5558,7 @@ impl Session {
                 }
             }
         }
-        prog.overflow_checks = !self.opts.opt;
+        prog.overflow_checks = !self.opts.opt || self.const_run.is_some();
         prog.allow_arithmetic_overflow = allow_arithmetic_overflow;
         prog.deny_unreachable = deny_unreachable;
         prog.variant_binding_levels = binding_levels;
@@ -6698,10 +6715,12 @@ impl Session {
                 }
             }
         }
+        // (values assumed for constants (const_run) may make types that are not the ones the impls say, or two impls one)
+        let sound_constants = self.const_run.is_none();
         // (E0277: an impl of a trait of the program's needs its supertraits, all the way up, of its self type, with the
         // impl's parameters as placeholders whose bounds are all the impl assumes (`impl<T> Complete for T` with `trait
         // Complete: Partial` and `trait Partial: Copy` needs `T: Copy`))
-        if !prog.tdb.user.is_empty() {
+        if sound_constants && !prog.tdb.user.is_empty() {
             // (the program's trait declarations, for the supertraits written with arguments below: a scan of all the
             // items for each impl and supertrait is dear in a program of many impls)
             let trait_decls: Vec<(usize, &str)> = sums.iter().enumerate().take(user.min(items.len()))
@@ -7136,7 +7155,7 @@ impl Session {
         // (E0271 / E0277: the bounds a trait of the program's puts on its associated types (`type Sibling: Bar2<Ok =
         // Self::Ok>`) hold of each impl's definitions, with the impl's parameters as placeholders: reported at the
         // definition)
-        if !prog.tdb.user.is_empty() && !prog.assoc_bounds.is_empty() {
+        if sound_constants && !prog.tdb.user.is_empty() && !prog.assoc_bounds.is_empty() {
             let mut checks: Vec<(usize, String, String, Ty)> = vec![];
             for cs in prog.tdb.clauses.values() {
                 for c in cs {
@@ -7225,10 +7244,10 @@ impl Session {
                 }
             }
         }
-        if let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
+        if sound_constants && let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
             return Err(format!("{}:1: {message} (E0277)", items[item].line));
         }
-        for &(earlier, later) in &prog.deferred_projection_conflicts {
+        for &(earlier, later) in prog.deferred_projection_conflicts.iter().filter(|_| sound_constants) {
             let header = &sums[later];
             let (Some(tr), Some(subject)) = (&header.impl_trait, &header.impl_self) else { continue };
             if !read_all(earlier) || !read_all(later) || !prog.tdb.projected_impls_are_disjoint(&prog, tr, earlier, later) {
@@ -7241,7 +7260,7 @@ impl Session {
                 return Err(format!("{}:1: conflicting implementations of trait `{tr}` for `{subject}` (E0119)", items[later].line));
             }
         }
-        if let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
+        if sound_constants && let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
             // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of Error, is
             // not std's trait: rustc's E0405 (resolve/issue-102946))
             if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
@@ -26373,6 +26392,19 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
 }
 
 fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline) -> R<(Blob, Vec<u32>)> {
+    let l0 = insts.lock().unwrap().fx_log.len();
+    let (c, req) = record_body(a, insts, id, mode)?;
+    // (what it told the closures it makes goes with its Blob: one read back (a cache, another process) tells them too)
+    let clo_facts = insts.lock().unwrap().facts_since(l0);
+    // (check は機械語にしない。ビルドは記録をバックエンドで機械語にする)
+    if mode.check_only {
+        return Ok((Blob { clo_facts, ..acg::Compiled::empty_blob() }, req));
+    }
+    lower_blob(a, id, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
+}
+
+/// Checks a fn's body and records its instructions
+fn record_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline) -> R<(acg::Compiled, Vec<u32>)> {
     let (body, virtual_method) = {
         let g = insts.lock().unwrap();
         let body = g.body_of(id);
@@ -26419,9 +26451,8 @@ fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline)
         let g = insts.lock().unwrap();
         a.line_shift(&*g, id)
     };
-    let l0 = insts.lock().unwrap().fx_log.len();
     let origin = acg::ItemOrigin { scope_line_base: it.line as u32 - 1, line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
-    let (c, req) = acg::compile(&a.prog, insts, id, f, origin, mode)
+    acg::compile(&a.prog, insts, id, f, origin, mode)
         .map_err(|e| {
             if let Some((part, message)) = e.strip_prefix('\u{6}').and_then(|parts| parts.split_once('\u{6}'))
                 && part.starts_with('m')
@@ -26464,14 +26495,7 @@ fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline)
                 Some((l, c)) => untag_lines(&format!("{l}:{c}: in `{}`: {e}", a.prog.names[body as usize]), shift),
                 None => format!("{}:{}: in `{}`: {e}", it.line, origin.first_col + 1, a.prog.names[body as usize]),
             }
-        })?;
-    // (what it told the closures it makes goes with its Blob: one read back (a cache, another process) tells them too)
-    let clo_facts = insts.lock().unwrap().facts_since(l0);
-    // (check は機械語にしない。ビルドは記録をバックエンドで機械語にする)
-    if mode.check_only {
-        return Ok((Blob { clo_facts, ..acg::Compiled::empty_blob() }, req));
-    }
-    lower_blob(a, id, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
+        })
 }
 
 /// What `check` keeps of a checked fn: no machine code, only the relocations to the instances it requested

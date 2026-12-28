@@ -422,6 +422,44 @@ thread_local! {
     static ALIAS_EXPANDING: std::cell::RefCell<(u32, Vec<(String, AliasExpansionStage)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
 }
 
+thread_local! {
+    /// The constants whose value only running their functions gives, in the program a thread is building (ConstRuns)
+    static CONST_RUNS: std::cell::RefCell<ConstRuns> = std::cell::RefCell::default();
+}
+
+/// A constant: its name, or an array's length (true) or a const argument as written
+pub type ConstRun = (String, bool);
+
+/// The constants the evaluator cannot do (`{ PARAMS.modulus().as_ref().bits().div_ceil(8) as usize }`): their functions
+/// are run, in a program built with a value assumed for each (the session's const_run), and the program is built again
+#[derive(Default)]
+pub struct ConstRuns {
+    pub known: Vec<(ConstRun, u128)>,
+    /// Takes 1 for those that are not known, but not for those that did not run (failed)
+    pub assume: bool,
+    pub failed: Vec<ConstRun>,
+    /// Those that were not known
+    pub missing: Vec<ConstRun>,
+    /// The one whose function is recorded: its initializer is what runs
+    pub running: Option<ConstRun>,
+}
+
+impl ConstRuns {
+    /// Puts self in the place of this thread's, and returns those
+    pub fn set(self) -> ConstRuns {
+        CONST_RUNS.with(|r| r.replace(self))
+    }
+
+    pub fn set_running(run: Option<ConstRun>) {
+        CONST_RUNS.with(|r| r.borrow_mut().running = run);
+    }
+}
+
+/// Whether the error is the evaluator's of an expression it does not read, not one of the constant's own
+pub fn unread_const(error: &str) -> bool {
+    error.contains("unsupported ") || error.contains("not an integer constant")
+}
+
 /// The aliases inside one another whose names are not kept: the chains programs write end well before it, so they pay
 /// a count and no more
 const ALIAS_UNNAMED: u32 = 64;
@@ -1971,6 +2009,8 @@ pub struct Program {
     pub early_syn: FxMap<u32, crate::types::TySyn>,
     /// Generic associated constants whose declared type or initializer uses the impl's parameters.
     pub const_generics: FxMap<u32, GenericConst>,
+    /// The values that running their functions gave (ConstRuns::known)
+    pub const_values: FxMap<ConstRun, u128>,
     /// The `#[panic_handler]` fn (no_std). Panics (out-of-bounds access, unwrap and so on) call it
     pub panic_handler: Option<u32>,
     /// Source coordinates for calls to a custom panic handler in the current crate.
@@ -5281,6 +5321,7 @@ impl Program {
             assoc_items: Vec::new(),
             early_syn: FxMap::default(),
             const_generics: FxMap::default(),
+            const_values: CONST_RUNS.with(|r| r.borrow().known.iter().cloned().collect()),
             alias_fixed_lt: false,
             alias_lts: FxMap::default(),
             alias_rcodes: FxMap::default(),
@@ -15925,6 +15966,42 @@ impl Program {
     }
 
     pub fn const_usize(&self, name: &str) -> R<u64> {
+        self.evaluated_usize(name).or_else(|error| {
+            let value = self.ran_const(name, true, error)?;
+            u64::try_from(value).map_err(|_| format!("constant `{name}` is negative"))
+        })
+    }
+
+    /// The value of a constant the evaluator stopped at with `error`: the one that running it gave (ConstRuns)
+    #[cold]
+    fn ran_const(&self, text: &str, length: bool, error: String) -> R<u128> {
+        // (a named one is its own item's value: const_int_t)
+        if !unread_const(&error) || self.const_index.contains_key(text) {
+            return Err(error);
+        }
+        self.run_value((text.to_string(), length), error)
+    }
+
+    #[cold]
+    fn run_value(&self, run: ConstRun, error: String) -> R<u128> {
+        CONST_RUNS.with(|runs| {
+            let mut runs = runs.borrow_mut();
+            // (its own function computes it)
+            if runs.running.as_ref() == Some(&run) {
+                return Err(error);
+            }
+            if let Some(&value) = self.const_values.get(&run) {
+                return Ok(value);
+            }
+            let assumed = runs.assume && !runs.failed.contains(&run);
+            if !runs.missing.contains(&run) {
+                runs.missing.push(run);
+            }
+            if assumed { Ok(1) } else { Err(error) }
+        })
+    }
+
+    fn evaluated_usize(&self, name: &str) -> R<u64> {
         let usize_typed = |ty: Option<It>| match ty {
             Some(ty) if ty.name() != "usize" => Err(format!("mismatched types: expected `usize`, found `{}`", ty.name())),
             _ => Ok(()),
@@ -15942,12 +16019,12 @@ impl Program {
                 let (tr, last) = rest.rsplit_once("::").unwrap_or_default();
                 let q = format!("{base} as {tr}::{last}");
                 if self.const_index.contains_key(&q) {
-                    return self.const_usize(&q);
+                    return self.evaluated_usize(&q);
                 }
                 // (the impl leaves it out: the trait's default, not an inherent `Foo::SIZE`)
                 // (`impl<T> Tr for T { const N }`: the blanket impl's, which covers Foo)
                 if let Some(k) = self.blanket_defines(tr, last) {
-                    return self.const_usize(&k);
+                    return self.evaluated_usize(&k);
                 }
                 let d = format!("{tr}::{last}");
                 if let Some(&index) = self.const_index.get(&d) {
@@ -15960,9 +16037,9 @@ impl Program {
                         usize_typed(ty)?;
                         return u64::try_from(value).map_err(|_| format!("constant `{name}` is negative"));
                     }
-                    return self.const_usize(&d);
+                    return self.evaluated_usize(&d);
                 }
-                return self.const_usize(&format!("{base}::{last}"));
+                return self.evaluated_usize(&format!("{base}::{last}"));
             }
         }
         // (a const generic argument's expression `{ A - 16 }` comes as the expression's text)
@@ -16094,7 +16171,8 @@ impl Program {
             return Ok(value as u128);
         }
         let expression = crate::parse::parse_expr(text)?;
-        self.eval_t(&expression, 1, None).map(|(value, _)| value as u128).map_err(unplaced)
+        let value = self.eval_t(&expression, 1, None).map(|(value, _)| value as u128);
+        value.map_err(unplaced).or_else(|error| self.ran_const(text, false, error))
     }
 
     /// The type an associated const's `Self` is, when it is one without parameters: `Group::WIDTH` (or `Group as
@@ -17969,6 +18047,12 @@ impl Program {
                 });
             }
             unplaced(e)
+        }).or_else(|error| match decl {
+            // (one that only running its functions gives)
+            Some(_) if unread_const(&error) && !self.const_generics.contains_key(&ci) => {
+                self.run_value((name.to_string(), false), error).map(|value| (value as i128, decl))
+            }
+            _ => Err(error),
         })?;
         Ok(match decl {
             Some(it) => (it.wrap(v), Some(it)),
