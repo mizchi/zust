@@ -2288,12 +2288,16 @@ impl Cx<'_> {
             // (a target that is a Box, `Zeroizing<Box<[u8]>>`'s: the Box's own deref, to its contents. A `&Box` of an
             // unsized one is the (pointer, length) pair, a `&[T]`'s value, as `&Box<[T]>` → `&[T]`; of a sized one, the
             // pointer is loaded)
-            let (r, inner) = match *inner {
-                Ty::Box(b) if *b == want || matches!(*b, Ty::Struct(_)) && !b.is_unsized() => {
-                    (if b.is_unsized() { r } else { self.load_pointer_word(r, 0) }, b)
+            // (nor is a Box that is the type wanted passed through, an `&Rc<Box<S>>` where a `&Box<S>` is)
+            let (mut r, mut inner) = (r, inner);
+            while let Ty::Box(b) = *inner
+                && *inner != want && (*b == want || matches!(*b, Ty::Struct(_) | Ty::Box(_)) && !b.is_unsized())
+            {
+                if !b.is_unsized() {
+                    r = self.load_pointer_word(r, 0);
                 }
-                _ => (r, inner),
-            };
+                inner = b;
+            }
             let matched = if *inner == want {
                 Some(r)
             } else if let Ty::Struct(s2) = *inner && matches!(want, Ty::Str | Ty::Slice(_)) {
@@ -4992,7 +4996,8 @@ impl Cx<'_> {
                     // (of a Box: a borrow of what the box owns, as `&*b` of a `Box<T>` (E0505 when b is moved while
                     // it lives, E0515 when it is returned))
                     // (a method call's auto-ref (`b.iter_mut()`) is made with no position: the box's)
-                    if matches!(it, Ty::Box(_)) && !matches!(expected, Some(Ty::Ptr(..))) {
+                    // (and of a `&mut [T]`: a reborrow of what it reaches, as that of a `&mut T`)
+                    if matches!(it, Ty::Box(_) | Ty::Ref(true, _)) && !matches!(expected, Some(Ty::Ptr(..))) {
                         let sp = err_pos(rexpr);
                         self.bk_borrow(rexpr, m, if sp.line == 0 { err_pos(inner) } else { sp });
                     }
@@ -6011,6 +6016,13 @@ impl Cx<'_> {
             }
         }
         let param_bounds = self.texts.closure_param_bounds.get(&(c as *const Expr as usize)).cloned();
+        if self.user_code && !self.env.params.is_empty() && let Some(calls) = prog.closure_calls(self.root, || {
+            super::p3_ops::method_calls_in(body, &|name| prog.bound_call_of(name, &self.env.params, Some(self.root)))
+        }) {
+            let mut g = self.insts.lock().unwrap();
+            g.closure_bound_calls.insert(cid, calls);
+            g.fx_log.push(cid);
+        }
         let cd = &prog.closures[&cid];
         if !prog.ref_dispatch.is_empty() && !prog.opaque.is_empty()
             && let Expr::Call(callee, _) = strip_paren(body)
@@ -11037,6 +11049,12 @@ impl Cx<'_> {
     pub(crate) fn blanket_assoc_call(&self, func: &Expr, cargs: &[Expr]) -> Option<Expr> {
         let (qualifier, member, p) = match func {
             Expr::Path(Some(q), p) if p.segs.len() == 1 => ((**q).clone(), &p.segs[0], p),
+            // (of a module's type, `m::S::f(..)`: as `S::f(..)`)
+            Expr::Path(None, p) if p.segs.len() > 2 && !p.global => {
+                self.prog.strip_mods_p(&PPath::of(p)).filter(|short| short.segs.len() == 2)?;
+                let short = Path { call_origin: p.call_origin, global: false, segs: p.segs[p.segs.len() - 2..].to_vec(), pos: p.pos };
+                return self.blanket_assoc_call(&Expr::Path(None, short), cargs);
+            }
             Expr::Path(None, p) if !p.global && p.segs.len() == 2 => {
                 (crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![p.segs[0].clone()], pos: p.pos }), &p.segs[1], p)
             }
@@ -12800,7 +12818,7 @@ impl Cx<'_> {
         }
         // (#144: `Tr::m(&&s)` of an impl for references to a type parameter: Self is `&S` as the argument has it, no
         // autoderef, which the method call the rewrite below makes would do)
-        if !self.prog.ref_dispatch.is_empty() {
+        if !self.prog.ref_dispatch.is_empty() || self.prog.has_ref_impls() {
             if let Some(r) = self.ref_impl_ufcs(c, expected)? {
                 return Ok(r);
             }
@@ -13508,7 +13526,7 @@ impl Cx<'_> {
                 // (`<Box<[u8]>>::from_abi(js)` / `Box::<[u8]>::from_abi`: among impls for instances of the type, the one
                 // for this one)
                 if !self.prog.has_param(st) && !has_hole(self.prog, st) {
-                    let group = self.prog.names[id as usize].split('#').next().unwrap_or("");
+                    let group = crate::program::overload_key(&self.prog.names[id as usize]);
                     let own = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty_exact(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
                     if !own(id) {
                         if let Some(&c) = self.prog.overloads.get(group).and_then(|cs| cs.iter().find(|&&c| own(c))) {
@@ -13557,7 +13575,7 @@ impl Cx<'_> {
                 self.seg_self = match q {
                     Some(q) => self.parse_ty(q).ok(),
                     None if by_defaults() => None,
-                    None => self.path_self_ty(p),
+                    None => self.path_owner_ty(p),
                 }
                 .filter(|&t| !self.prog.has_param(t));
             }
@@ -13647,7 +13665,7 @@ impl Cx<'_> {
         // (only when it is the one impl for that self type: `From<u8>` and `From<u16>` for `W<u32>` are still told apart
         // by the argument, `W::<u32>::from(1u16)`)
         let mut kept = false;
-        let group = self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or(""));
+        let group = self.prog.overloads.get(crate::program::overload_key(&self.prog.names[id as usize]));
         // (of its kind, inherent or a trait impl's: an inherent fn beside one trait impl's of the name for that type, or
         // that impl's, which callee took through T's bound (`T::parse(self)` with T = syn's ReturnType beside its own
         // `parse(input, allow_plus)`). Two traits' impls for the type (`It::iter` / `Both::iter` of `[u8]`) and one
@@ -13783,7 +13801,7 @@ impl Cx<'_> {
             Some(t.rsplit("::").next().unwrap_or(t))
         };
         let tr = trait_base(id)?;
-        let group = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1)?;
+        let group = prog.overloads.get(crate::program::overload_key(&prog.names[id as usize])).filter(|g| g.len() > 1)?;
         let subject = self.path_self_ty(path)?;
         let Ty::Struct(subject_sid) = subject else { return None };
         let of_base = |c: u32| matches!(prog.sigs[c as usize].self_ty, Some(Ty::Struct(sid)) if prog.base_of(sid) == prog.base_of(subject_sid));

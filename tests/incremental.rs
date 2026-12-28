@@ -1035,3 +1035,31 @@ fn main() { print!("{} {}", one(), two()); }
     assert_eq!(build(source).unwrap(), "2 11");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A call's own body is unchanged where an impl for a reference to its receiver's type is added: the method is that
+/// impl's now, `&String`'s before `&str`'s, and the first again once the impl is gone
+#[test]
+fn an_added_impl_for_a_reference_checks_its_calls_again() {
+    let dir = std::env::temp_dir().join(format!("reference_impl_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("app");
+    let cache = dir.join("app.cache");
+    let source = r#"
+trait T { fn t(self) -> u8; }
+impl T for &str { fn t(self) -> u8 { 1 } }
+fn call(s: String) -> u8 { s.t() }
+fn main() { print!("{}", call(String::from("a"))); }
+"#;
+    let build = |source: &str| {
+        let mut session = Session::new(Options::default());
+        session.load_cache(&cache);
+        session.build(source, &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        String::from_utf8(std::process::Command::new(&out).output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(build(source), "1");
+    let added = format!("{source}impl T for &String {{ fn t(self) -> u8 {{ 2 }} }}\n");
+    assert_eq!(build(&added), "2");
+    assert_eq!(build(source), "1");
+    std::fs::remove_dir_all(dir).unwrap();
+}

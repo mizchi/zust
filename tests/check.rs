@@ -28350,3 +28350,181 @@ fn a_partial_cmp_takes_what_the_bound_names() {
         }
     }
 }
+
+/// The reference an `impl T for &X` method takes for self is borrowed until the call, and by the result only where it
+/// names self's lifetime (or `Self`, or an associated type)
+#[test]
+fn a_reference_receiver_is_borrowed_as_the_result_says() {
+    let source = |body: &str| {
+        format!(
+            "trait By<'x> {{\n    type O;\n    fn a(self) -> Self::O;\n    fn b(self) -> Self;\n    fn c(self, o: &u8) -> &u8;\n    fn d(self, o: &u8) -> (Self, &u8) where Self: Sized;\n    fn e(self, o: &mut u8) -> usize;\n    fn g(self, o: &'x u8) -> (Self::O, &'x u8);\n    fn h(&mut self) -> &u8;\n    fn i(&mut self) -> Self::O;\n    fn j(&mut self, n: usize) -> usize;\n    fn k(&self, o: &mut u8) -> &u8;\n}}\n\
+             impl<'a, 'x> By<'x> for &'a [u8] {{\n    type O = &'a u8;\n    fn a(self) -> &'a u8 {{ &self[0] }}\n    fn b(self) -> Self {{ self }}\n    fn c(self, o: &u8) -> &u8 {{ o }}\n    fn d(self, o: &u8) -> (Self, &u8) {{ (self, o) }}\n    fn e(self, o: &mut u8) -> usize {{ *o = 1; self.len() }}\n    fn g(self, o: &'x u8) -> (&'a u8, &'x u8) {{ (&self[0], o) }}\n    fn h(&mut self) -> &u8 {{ &self[0] }}\n    fn i(&mut self) -> &'a u8 {{ let r = &self[0]; *self = &self[1..]; r }}\n    fn j(&mut self, n: usize) -> usize {{ *self = &self[1..]; n }}\n    fn k(&self, o: &mut u8) -> &u8 {{ *o = 1; &self[0] }}\n}}\n\
+             fn f<'z>(n: &'z u8) -> &'z u8 {{ {body} }}\nfn main() {{ f(&1); }}\n"
+        )
+    };
+    let check = |body: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source(body));
+    for body in [
+        "let v = vec![1u8]; v.as_slice().c(n)",
+        "let v = vec![1u8]; let s = v.as_slice(); let r = s.c(n); r",
+        "let r = { let v = vec![1u8]; v.as_slice().c(n) }; r",
+        "let mut v = vec![1u8]; let r = v.as_slice().c(n); v.push(1); r",
+        "let v = vec![1u8, 2]; let mut s = v.as_slice(); s.j(s.len()); n",
+        "let mut v = vec![1u8, 2]; let mut o = 1; v.as_slice().e(&mut o); v.push(o); n",
+        "let v = vec![1u8, 2]; let mut s = v.as_slice(); let (a, b) = (s.i(), s.i()); println!(\"{a} {b}\"); n",
+    ] {
+        let errors = check(body);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    for (body, code) in [
+        ("let v = vec![1u8]; v.as_slice().a()", "(E0515)"),
+        ("let v = vec![1u8]; v.as_slice().b().a()", "(E0515)"),
+        ("let v = vec![1u8]; v.as_slice().d(n).0.a()", "(E0515)"),
+        ("let v = vec![1u8]; let mut s = v.as_slice(); s.i()", "(E0515)"),
+        ("let m = 1u8; let v = vec![1u8]; v.as_slice().c(&m)", "(E0515)"),
+        ("let r = { let v = vec![1u8]; v.as_slice().b() }; println!(\"{r:?}\"); n", "(E0597)"),
+        ("let r = { let v = vec![1u8]; v.as_slice().d(n) }; println!(\"{r:?}\"); n", "(E0597)"),
+        ("let r = { let v = vec![1u8]; v.as_slice().g(n) }; println!(\"{r:?}\"); n", "(E0597)"),
+        ("let r = { let m = 1u8; (&[1u8][..]).c(&m) }; println!(\"{r:?}\"); n", "(E0597)"),
+        ("let mut v = vec![1u8]; let r = v.as_slice().b(); v.push(1); println!(\"{r:?}\"); n", "(E0502)"),
+        ("let mut v = vec![1u8]; let s = v.as_slice(); s.e(&mut v[0]); n", "(E0502)"),
+        ("let mut v = vec![1u8]; let s = v.as_slice(); s.k(&mut v[0]); n", "(E0502)"),
+        ("let mut s = &[1u8, 2][..]; let a = s.h(); let b = s.h(); println!(\"{a} {b}\"); n", "(E0499)"),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|e| e.msg.contains(code)), "{body} {errors:?}");
+    }
+}
+
+/// The methods of a result of `-> impl Debug` are its bounds': none of a trait that is implemented for the type behind
+/// it, or for a reference to that
+#[test]
+fn a_result_of_impl_trait_has_no_method_of_the_type_behind_it() {
+    let check = |of: &str, body: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "use std::fmt::Debug;\ntrait T {{ fn t(&self) {{}} fn v(self) where Self: Sized {{}} }}\nimpl{of} {{}}\n#[allow(dead_code)]\nstruct S;\nimpl S {{ #[allow(dead_code)] fn own(&self) {{}} }}\n\
+             fn g<X: T>(_: X) {{}}\nfn mk() -> impl Debug {{ if false {{ {body} }} 1u8 }}\nfn other() -> impl Debug {{ 1u8 }}\nfn main() {{ mk(); other(); g::<&u8>; }}\n"
+        ))
+    };
+    for of in [" T for &u8", "<X: Debug> T for &X"] {
+        let blanket = of.starts_with('<');
+        for (body, code) in [
+            ("let x = &MK(); x.t();", "(E0599)"),
+            ("let x = &MK(); x.v();", "(E0599)"),
+            ("(&MK()).t();", "(E0599)"),
+            ("let x = &&MK(); x.t();", "(E0599)"),
+            ("for x in [MK()].iter() { x.t(); }", "(E0599)"),
+            ("let x = MK(); x.v();", "(E0599)"),
+            ("let x = &MK(); T::t(&x);", "(E0277)"),
+            ("g(&MK());", "(E0277)"),
+        ] {
+            for mk in ["mk", "other"] {
+                let errors = check(of, &body.replace("MK", mk));
+                assert!(if blanket { errors.is_empty() } else { errors.iter().any(|e| e.msg.contains(code)) }, "{of} {body} {mk} {errors:?}");
+            }
+        }
+    }
+    for body in ["let x = other(); x.own();", "let x = &other(); x.own();", "let x = &mk(); x.own();", "other().t();"] {
+        let errors = check("<X: Debug> T for &X", body);
+        assert!(errors.iter().any(|e| e.msg.contains("no method")), "{body} {errors:?}");
+    }
+}
+
+/// `T: From<X>` where either is a type of the program's: an impl of the program's, or one of std's that holds for any type
+#[test]
+fn a_from_bound_asks_for_the_impl_from_that_type() {
+    let check = |to: &str, from: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "#[allow(dead_code)]\nstruct Raw(u8);\nstruct P;\nimpl From<u8> for P {{ fn from(_: u8) -> P {{ P }} }}\nimpl<'a> From<&'a str> for P {{ fn from(_: &'a str) -> P {{ P }} }}\n\
+             #[allow(dead_code)]\nstruct G<T>(T);\nimpl<T> From<T> for G<T> {{ fn from(x: T) -> G<T> {{ G(x) }} }}\ntrait Has {{ type X; }}\nimpl Has for u8 {{ type X = Raw; }}\n\
+             struct Q;\nimpl From<<u8 as Has>::X> for Q {{ fn from(_: Raw) -> Q {{ Q }} }}\nimpl From<Raw> for (u8, u8) {{ fn from(_: Raw) -> (u8, u8) {{ (1, 2) }} }}\n\
+             fn f<T: From<X>, X>() {{}}\nfn i<X: Into<T>, T>() {{}}\nfn main() {{ f::<{to}, {from}>(); i::<{from}, {to}>(); let _ = (P, Q, Raw(1)); }}\n"
+        ))
+    };
+    for (to, from) in [
+        ("P", "u8"), ("P", "&'static str"), ("P", "P"), ("G<Raw>", "Raw"), ("Q", "Raw"), ("(u8, u8)", "Raw"), ("Option<Raw>", "Raw"), ("Box<Raw>", "Raw"),
+        ("std::rc::Rc<Raw>", "Raw"), ("std::rc::Rc<Raw>", "Box<Raw>"), ("std::cell::Cell<P>", "P"), ("Vec<Raw>", "[Raw; 2]"), ("Box<i32>", "i32"),
+    ] {
+        let errors = check(to, from);
+        assert!(errors.is_empty(), "{to}: From<{from}> {errors:?}");
+    }
+    for (to, from) in [
+        ("P", "Raw"), ("P", "u16"), ("P", "&'static Raw"), ("G<u8>", "Raw"), ("Q", "P"), ("String", "Raw"), ("String", "&'static Raw"), ("Option<u8>", "Raw"),
+        ("std::rc::Rc<str>", "Raw"), ("(u8, u8)", "P"), ("Vec<u8>", "Raw"), ("Box<Raw>", "P"),
+    ] {
+        let errors = check(to, from);
+        assert!(errors.iter().any(|e| e.msg.contains("(E0277)") || e.msg.contains("is not satisfied")), "{to}: From<{from}> {errors:?}");
+    }
+}
+
+/// `T: From<X>` and `X: Into<T>` between two of std's types: std's impls, whatever else of the program is made From
+#[test]
+fn a_from_bound_between_two_std_types_is_std_s() {
+    let check = |to: &str, from: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "use std::{{collections::*, num::NonZero, path::PathBuf, rc::Rc, sync::Arc}};\n#[allow(dead_code)]\ntype All = (PathBuf, Rc<u8>, Arc<u8>, NonZero<u8>, BTreeMap<u8, u8>, VecDeque<u8>, BinaryHeap<u8>);\n\
+             fn f<T: From<X>, X>() {{}}\nfn i<X: Into<T>, T>() {{}}\nfn main() {{ f::<{to}, {from}>(); i::<{from}, {to}>(); }}\n"
+        ))
+    };
+    for (to, from) in [
+        ("String", "&'static str"), ("String", "char"), ("String", "Box<str>"), ("PathBuf", "String"), ("Box<str>", "String"), ("Rc<str>", "&'static str"),
+        ("Arc<[u8]>", "Vec<u8>"), ("Rc<u8>", "Box<u8>"), ("Vec<u8>", "&'static str"), ("Vec<u8>", "[u8; 2]"), ("Vec<u8>", "BinaryHeap<u8>"),
+        ("VecDeque<u8>", "Vec<u8>"), ("BTreeMap<u8, u8>", "[(u8, u8); 2]"), ("Option<u8>", "u8"), ("std::cell::RefCell<String>", "String"),
+        ("usize", "NonZero<usize>"), ("u32", "std::net::Ipv4Addr"), ("(u8, u8)", "[u8; 2]"), ("[u8; 2]", "(u8, u8)"), ("u64", "u32"),
+    ] {
+        let errors = check(to, from);
+        assert!(errors.is_empty(), "{to}: From<{from}> {errors:?}");
+    }
+    for (to, from) in [
+        ("usize", "std::ffi::OsString"), ("usize", "String"), ("bool", "&'static str"), ("String", "Vec<u8>"), ("String", "u8"), ("PathBuf", "char"),
+        ("Box<str>", "char"), ("Rc<str>", "Vec<u8>"), ("Vec<String>", "&'static str"), ("Vec<String>", "[u8; 2]"), ("VecDeque<u8>", "&'static [u8]"),
+        ("BTreeMap<u8, u8>", "Vec<(u8, u8)>"), ("Option<u8>", "String"), ("NonZero<u8>", "String"),
+    ] {
+        let errors = check(to, from);
+        assert!(errors.iter().any(|e| e.msg.contains("(E0277)") || e.msg.contains("is not satisfied")), "{to}: From<{from}> {errors:?}");
+    }
+    // (`impl<T: ?Sized + AsRef<OsStr>> From<&T>` is OsString's, not String's)
+    let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(
+        "fn f(s: impl Into<String>) { println!(\"{}\", s.into()); }\nfn main() { f(\"a\"); f(&String::new()); f('a');\n f(&\"a\"); }\n");
+    assert!(errors.len() == 1 && errors[0].line == 3 && errors[0].msg.contains("is not satisfied"), "{errors:?}");
+}
+
+/// `&mut *s` of an `s: &mut [T]` (a str, a trait object) borrows what s reaches, as that of a `&mut T` does
+#[test]
+fn a_reborrow_of_a_mutable_slice_is_a_borrow_of_it() {
+    let check = |body: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "trait Echo {{ fn echo(self) -> Self where Self: Sized {{ self }} fn n(self) -> usize where Self: Sized {{ 1 }} }}\nimpl<T> Echo for &mut [T] {{}}\n\
+             fn two(_: &mut [u32], _: &mut [u32]) {{}}\nfn one(_: &mut [u32], _: usize) {{}}\n\
+             fn f(v: &mut [u32], s: &mut str, d: &mut dyn Iterator<Item = u8>, mut o: Vec<u32>) {{ {body} }}\nfn main() {{}}\n"
+        ))
+    };
+    for body in [
+        "let a = &mut *v; a[0] = 1; v[0] = 2;",
+        "let a = Some(&mut *v); if let Some(a) = a { a[0] = 1; } v[0] = 1;",
+        "let p = &mut *v as *mut [u32]; v[0] = 1; unsafe { (*p)[0] = 2; }",
+        "let r = &mut *v; let t = &mut *r; t[0] = 1; r[0] = 2; v[0] = 3;",
+        "let mut w = v; while !w.is_empty() { let t = &mut *w; w = &mut t[1..]; }",
+        "one(&mut *v, 1); two(&mut *v, &mut []); let n = v.len(); one(&mut *v, n);",
+        "let e = v.echo(); e[0] = 1; let n = v.n(); v[0] = n as u32;",
+        "let n = o.n(); o.push(n as u32); let e = o.echo(); let n = e.len(); o.push(n as u32);",
+        "let a = &*s; let n = a.len(); s.make_ascii_uppercase(); d.nth(n);",
+    ] {
+        let errors = check(body);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    for body in [
+        "let a = &mut *v; let b = &mut *v; a[0] = b[0];",
+        "let a = &mut *v; v[0] = 1; a[0] = 1;",
+        "let a = &*v; v[0] = 1; println!(\"{a:?}\");",
+        "let a = &mut *v; let n = v.len(); a[0] = n as u32;",
+        "let a = &mut *s; let b = &mut *s; a.make_ascii_uppercase(); b.make_ascii_uppercase();",
+        "let a = &mut *d; let b = &mut *d; a.next(); b.next();",
+        "two(&mut *v, &mut *v);",
+        "let a = v.echo(); let b = v.echo(); a[0] = b[0];",
+        "let a = o.echo(); let b = o.echo(); a[0] = b[0];",
+        "let a = o.echo(); o.push(1); a[0] = 1;",
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|e| e.msg.contains("borrow")), "{body} {errors:?}");
+    }
+}

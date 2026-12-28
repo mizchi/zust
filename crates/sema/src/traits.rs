@@ -5171,6 +5171,12 @@ impl Cx<'_> {
                     return Ans::Yes;
                 }
             }
+            // (`P: From<Raw>` of a struct of the program's without that impl)
+            if tr == "From" && let Some([source]) = args
+                && self.concrete(t) && self.concrete(*source) && self.p.from_absent(*source, t, false)
+            {
+                return Ans::No;
+            }
             if let Some(bs) = self.rigid_bounds(t) {
                 // (an impl's parameter: a std trait only by its bounds)
                 let iterator_trait = iterator_supertraits(tr).is_some();

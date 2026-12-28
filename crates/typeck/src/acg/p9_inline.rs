@@ -88,12 +88,12 @@ impl<'p> Cx<'p> {
         }) {
             return Ok(None);
         }
-        let (body_id, env, fnptr, path_callback, path_captures, closure_param_bounds) = {
+        let (body_id, env, fnptr, path_callback, path_captures, closure_param_bounds, closure_bound_calls) = {
             let g = self.insts.lock().unwrap();
             let instance = g.get(target);
             if instance.is_some_and(|i| i.once) { return Ok(None); }
             let body = g.body_of(target);
-            (body, g.env(self.prog, target), instance.is_some_and(|i| i.fnptr), g.path_callbacks.contains(&body), g.path_captures.get(&body).cloned().unwrap_or_default(), g.closure_param_bounds.get(&body).cloned())
+            (body, g.env(self.prog, target), instance.is_some_and(|i| i.fnptr), g.path_callbacks.contains(&body), g.path_captures.get(&body).cloned().unwrap_or_default(), g.closure_param_bounds.get(&body).cloned(), g.closure_bound_calls.get(&body).cloned())
         };
         let Some(f) = self.inl.bodies.get(&body_id) else { return Ok(None) };
         // A user callback needs its own cleanup list when invoked from
@@ -143,6 +143,9 @@ impl<'p> Cx<'p> {
         let mut gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
         if let (Some(closure), Some(bounds)) = (self.prog.closures.get(&body_id), closure_param_bounds) {
             add_inferred_closure_params(self.prog, &mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds, &extra);
+        }
+        if root != body_id && let Some(calls) = &closure_bound_calls {
+            self.prog.give_closure_calls(root, calls);
         }
         // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
         let shared_body = flat_adapter.is_none() && projected_body.is_none();

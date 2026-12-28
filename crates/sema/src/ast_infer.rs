@@ -1953,6 +1953,14 @@ impl Inf<'_> {
             self.intrinsic_vals.push(v);
             return v;
         }
+        // (`St::mk` of an impl for any type, or a provided fn: as `<St>::mk`)
+        if id.is_none() && p.segs.len() >= 2 && !self.prog.user_traits.is_empty()
+            && let Some(id) = self.provided_by_type_path(p)
+            && let Some(owner) = self.prog.path_self(p, self.env)
+            && let Some(value) = self.owned_fn_value(id, owner)
+        {
+            return value;
+        }
         // A written owner such as Punctuated::<LitInt, Comma> can fix a parser's function type.
         if let Some(id) = id
             && p.segs.iter().rev().nth(1).is_some_and(|owner| !owner.args.is_empty())
@@ -2138,40 +2146,29 @@ impl Inf<'_> {
         if !method.args.is_empty() {
             return None;
         }
-        let id = match self.prog.path_self(p, self.env).filter(|&ty| !self.prog.has_param(ty))? {
-            Ty::Struct(sid) => self.prog.default_method(sid, &method.name)?,
-            // (and a number's, `u16::one()`: trait_provided)
-            owner if owner.is_int() || matches!(owner, Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char) => self.trait_provided(owner, None, &method.name, None)?,
-            _ => return None,
+        let owner = self.prog.path_self(p, self.env).filter(|&ty| !self.prog.has_param(ty))?;
+        if let Some(id) = self.prog.wide_impl_fn(owner, None, &method.name, None) {
+            return Some(id);
+        }
+        let id = match owner {
+            Ty::Struct(sid) => match self.prog.default_method(sid, &method.name) {
+                Some(id) => self.prog.scoped_type_fn(id, owner),
+                // (of an impl for any type, `impl<T> Tr for T {}`)
+                None => self.prog.trait_provided(owner, None, &method.name, None)?,
+            },
+            // (and a number's, `u16::one()`, or a box's: trait_provided)
+            owner => self.prog.trait_provided(owner, None, &method.name, None)?,
         };
         let sig = &self.prog.sigs[id as usize];
         (sig.trait_of.as_ref().is_some_and(|tr| self.prog.user_traits.contains(tr.as_str())) && sig.has_body).then_some(id)
-    }
-
-    /// The provided fn named member, of argc arguments where that is given, of the program's trait that owner implements:
-    /// the named trait's, or else the one trait's that has such a fn (None where two have)
-    fn trait_provided(&self, owner: Ty, named: Option<&str>, member: &str, argc: Option<usize>) -> Option<u32> {
-        use crate::program::PathTail;
-        let prog = self.prog;
-        let provided = |tr: &str| prog.traits.get(tr)?.iter().copied().find(|&d| {
-            let sig = &prog.sigs[d as usize];
-            sig.has_body && prog.names[d as usize].path_tail() == Some(member) && argc.is_none_or(|n| sig.params.len() == n)
-        });
-        let holds = |tr: &str| prog.tdb.holds(prog, owner, tr) == crate::traits::Ans::Yes;
-        if let Some(tr) = named {
-            return provided(tr).filter(|_| holds(tr));
-        }
-        let mut found = prog.user_traits.iter().filter_map(|tr| provided(tr).filter(|_| holds(tr)));
-        let id = found.next()?;
-        found.next().is_none().then_some(id)
     }
 
     /// The fn that a qualified path names on the self type it writes, a type of any kind but a parameter (a struct, a
     /// tuple, an array, a number): `<(SectionKind, Vec<u8>)>::pem_slice_iter(pem)` of ureq, `<S as Obj>::one()`,
     /// `<[u8; 2]>::make(3)`. It is the type's own fn of that name (of the named trait's impl, where the path names a
     /// trait), or else the provided fn of the program's trait that the type implements (the named one), whose Self is
-    /// the type (call's pre_pv). With argc arguments. None where the type has type parameters, or nothing fits
-    fn qualified_member(&self, q: &PTy, p: &Path, argc: usize) -> Option<(u32, Ty)> {
+    /// the type (call's pre_pv). With argc arguments, where that is given. None where the type has type parameters, or nothing fits
+    fn qualified_member(&self, q: &PTy, p: &Path, argc: Option<usize>) -> Option<(u32, Ty)> {
         use crate::program::PathTail;
         let (named, member) = match p.segs.as_slice() {
             [member] => (None, member),
@@ -2183,20 +2180,18 @@ impl Inf<'_> {
             return None;
         }
         let prog = self.prog;
-        let owner = self.parse_ty(q).filter(|&t| !prog.has_param(t) && !matches!(t, Ty::Ref(..) | Ty::Dyn(_)))?;
+        let owner = self.parse_ty(q).filter(|&t| !prog.has_param(t))?;
         let base = |t: &str| t.split('<').next().unwrap_or(t).trim().path_tail().unwrap_or(t).to_string();
-        let fits = |id: u32| prog.sigs[id as usize].params.len() == argc;
+        let fits = |id: u32| argc.is_none_or(|n| prog.sigs[id as usize].params.len() == n);
         let own = match owner {
             Ty::Struct(sid) => prog.method(sid, &member.name),
+            Ty::Ref(..) => None,
             t => prog.prim_method(t, &member.name),
         };
         // (of the fns of that name in impls for instances of the type, the one whose impl is for the type written:
         //  `<(u16, u16)>::make()` beside `impl Make for (u8, u8)`; none where two are)
         if let Some(own) = own {
-            // (the group's name: the fn's without an overload's `#1`; a tuple's own starts with `#`, `#tuple2::make`)
-            let name = prog.names[own as usize].as_str();
-            let name = name.rsplit_once('#').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(name, |(head, _)| head);
-            let mut group = prog.overloads.get(name).cloned().unwrap_or_default();
+            let mut group = prog.overloads.get(crate::program::overload_key(&prog.names[own as usize])).cloned().unwrap_or_default();
             if !group.contains(&own) {
                 group.push(own);
             }
@@ -2210,12 +2205,16 @@ impl Inf<'_> {
             match fit.as_slice() {
                 [id] => return Some((*id, owner)),
                 [] => {}
-                _ => return None,
+                // (of two traits of one name, each in a module of its own, the one in scope)
+                _ => return self.scoped_trait_impl(&fit).filter(|_| named.is_none()).map(|id| (id, owner)),
             }
+        }
+        if let Some(id) = prog.wide_impl_fn(owner, named, &member.name, argc) {
+            return Some((id, owner));
         }
         let id = match (named, owner) {
             (None, Ty::Struct(sid)) => prog.default_method(sid, &member.name).filter(|&d| fits(d))?,
-            _ => self.trait_provided(owner, named, &member.name, Some(argc))?,
+            _ => prog.trait_provided(owner, named, &member.name, argc)?,
         };
         let sig = &prog.sigs[id as usize];
         (sig.has_body && sig.trait_of.as_ref().is_some_and(|tr| prog.user_traits.contains(tr.as_str()))).then_some((id, owner))
@@ -2291,6 +2290,25 @@ impl Inf<'_> {
             return None;
         }
         let vars = std::iter::once(owner).chain(args).map(|ty| Some(self.known(ty))).collect();
+        Some(self.fn_value_with_args(id, vars))
+    }
+
+    /// The type of a program's fn that a qualified path names, as a value: `<S as Mk>::mk` in `x.unwrap_or_else(<S as
+    /// Mk>::mk)` is a `fn() -> u8`
+    fn qualified_fn_value(&mut self, q: &PTy, p: &Path) -> Option<u32> {
+        let (id, owner) = self.qualified_member(q, p, None).filter(|&(id, _)| self.prog.is_user_fn(id))?;
+        self.owned_fn_value(id, owner)
+    }
+
+    /// The type of fn id as a value, of an impl for owner or a trait's provided fn whose Self owner is
+    fn owned_fn_value(&mut self, id: u32, owner: Ty) -> Option<u32> {
+        let sig = &self.prog.sigs[id as usize];
+        let mut sol = vec![None; sig.generics.len()];
+        match sig.self_ty {
+            Some(st) if sig.trait_of.is_none() => { self.prog.match_ty(st, owner, &mut sol); }
+            _ => *sol.first_mut()? = Some(owner),
+        }
+        let vars = sol.into_iter().map(|t| t.filter(|&t| !self.prog.has_param(t)).map(|t| self.known(t))).collect();
         Some(self.fn_value_with_args(id, vars))
     }
 
@@ -4420,6 +4438,51 @@ impl Inf<'_> {
         }
     }
 
+    /// A receiver with number literals or unknown types in it, of a method n that the program's traits give references
+    /// (`impl Tr for &[u8]`): where one of the impls fits, rustc's probe makes the receiver what the impl is for
+    /// (`[1, 2].n()` a `[u8; 2]`, `Some(1).n()` an `Option<u8>`)
+    #[cold]
+    #[inline(never)]
+    fn narrow_to_ref_impl(&mut self, receiver: u32, n: &str) {
+        let mut impls = None;
+        let mut cur = receiver;
+        for _ in 0..8 {
+            let r = self.find(cur) as usize;
+            match self.shape[r] {
+                Some(Shape::Known(_)) => return,
+                None if !self.int_lit[r] && !self.float_lit[r] => return,
+                // (a method of the type's own is first: `v.len()` of a Vec beside `impl ReadRef for &[u8]`'s `len`)
+                Some(Shape::Adt(base, ..)) if self.prog.self_method(base, n).is_some() => return,
+                Some(Shape::Slc(_)) if crate::program::Program::std_inherent(Ty::Slice(&Ty::Unit), n) => return,
+                _ => {}
+            }
+            if impls.is_none() {
+                let Some(found) = self.prog.ref_self_impls(n) else { return };
+                impls = Some(found);
+            }
+            let mut fitting = None;
+            for &t in impls.iter().flatten() {
+                let Ty::Ref(_, of) = t else { continue };
+                if self.fits(cur, *of, 0) {
+                    if self.prog.has_param(*of) || fitting.is_some_and(|x| x != *of) {
+                        return;
+                    }
+                    fitting = Some(*of);
+                }
+            }
+            if let Some(of) = fitting {
+                let known = self.known(of);
+                self.unify(cur, known);
+                return;
+            }
+            cur = match self.shape[r] {
+                Some(Shape::Ref(..) | Shape::Bx(_) | Shape::Adt(..)) => self.deref_var(cur),
+                Some(Shape::Arr(element, _)) => self.with(Shape::Slc(element)),
+                _ => return,
+            };
+        }
+    }
+
     /// The one integer type a trait impl for a shared reference to which has the method n (`isize::__ref_n` of `impl
     /// Get for &isize`), or Never for two
     #[cold]
@@ -5142,7 +5205,7 @@ impl Inf<'_> {
         }
         let prog = self.prog;
         // (by the group's name: a candidate's own may carry an overload suffix, `Big::pow#1`, which self_method_at gives)
-        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(prog.names[f as usize].split('#').next().unwrap_or(""))) {
+        let params = if let Some(f) = callee.filter(|&f| !prog.overloads.contains_key(crate::program::overload_key(&prog.names[f as usize]))) {
             let sig = &prog.sigs[f as usize];
             let mut vars = vec![None; sig.generics.len()];
             if let Some(r) = recv { self.receiver_args(f, r, &mut vars); }
@@ -5768,7 +5831,7 @@ impl Inf<'_> {
                 };
                 // (of two impls, `Shl<u8>` and `Shl<u16>`, the one the right operand's type picks: while that is not
                 // known (`let n = 9; S(1) << n`), neither's signature is taken, as code generation picks by it)
-                let group = found.and_then(|id| self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")));
+                let group = found.and_then(|id| self.prog.overloads.get(crate::program::overload_key(&self.prog.names[id as usize])));
                 let found = match (found, group) {
                     (Some(_), Some(g)) if g.iter().filter(|&&c| self.prog.may_be_std_method(c, m)).nth(1).is_some() => {
                         let rt = self.resolve(r);
@@ -5832,7 +5895,7 @@ impl Inf<'_> {
                     Some(Ty::Struct(sid)) if adt => self.prog.std_method(sid, m),
                     _ => None,
                 };
-                let group = found.and_then(|id| self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")));
+                let group = found.and_then(|id| self.prog.overloads.get(crate::program::overload_key(&self.prog.names[id as usize])));
                 if let (Some(_), Some(g)) = (found, group) {
                     if g.len() > 1 {
                         let g: Vec<u32> = g.iter().copied().filter(|&c| self.prog.may_be_std_method(c, m)).collect();
@@ -5940,7 +6003,7 @@ impl Inf<'_> {
     #[inline(never)]
     fn pick_binop_overload(&mut self, id: u32, lt: Option<Ty>, r: u32) -> u32 {
         let prog = self.prog;
-        let key = prog.names[id as usize].split('#').next().unwrap_or("");
+        let key = crate::program::overload_key(&prog.names[id as usize]);
         let Some(g) = prog.overloads.get(key).filter(|g| g.len() > 1) else {
             return id;
         };
@@ -6534,6 +6597,7 @@ impl Inf<'_> {
             // pattern: the type its impls give it, when they all give one with no parameters)
             Expr::Path(Some(_), p) if let Some(t) = self.qualified_const_ty(p) => self.known(t),
             Expr::Path(Some(q), p) if !self.env.params.is_empty() && let Some(v) = self.bound_fn_value(Some(q), p) => v,
+            Expr::Path(Some(q), p) if let Some(v) = self.qualified_fn_value(q, p) => v,
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
                 None if let Some(id) = ident(p) && crate::program::const_generic_value(self.env, id).is_some() => {
@@ -6848,7 +6912,7 @@ impl Inf<'_> {
             Expr::MethodCall(recv, name, tf, args, sp) => {
                 // (a value of `T::Assoc`, a `for`'s binding or a closure's parameter of a type parameter's type, whose
                 // bound's method the instance's type has a namesake of)
-                if self.user && self.named_trait.is_none() && !self.env.params.is_empty() && self.prog.bound_call_name(name) {
+                if self.user && self.named_trait.is_none() && !self.env.params.is_empty() && self.prog.bound_call_of(name, &self.env.params, self.body_root()) {
                     if self.rigid_calls.is_some() {
                         let receiver = self.expr(recv);
                         self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
@@ -6862,8 +6926,9 @@ impl Inf<'_> {
                         }
                     } else if let Some(call) = self.bound_call(sp.at, e)
                         // (a trait with arguments, of a parameter the receiver's written type names: its bound's
-                        // arguments choose the impl, below)
-                        && (call.bound.is_none() || !matches!(self.gen_ty(recv, 0).map(Self::strip_refs_ty), Some(Ty::Param(_))))
+                        // arguments choose the impl, below, but where an impl for a reference may be the one)
+                        && (call.bound.is_none() || self.prog.has_reference_method(name)
+                            || !matches!(self.gen_ty(recv, 0).map(Self::strip_refs_ty), Some(Ty::Param(_))))
                     {
                         if !self.prog.user_traits.contains(&call.tr) {
                             if self.std_bound_beside_namesake(recv, name, &call) {
@@ -9398,10 +9463,10 @@ impl Inf<'_> {
             {
                 let mut full = owner.clone();
                 full.segs.push(member.clone());
-                self.fn_by(&full).or_else(|| self.qualified_member(q, p, args.len()).map(|(id, _)| id))
+                self.fn_by(&full).or_else(|| self.qualified_member(q, p, Some(args.len())).map(|(id, _)| id))
             }
             // (and of a self type of any other kind, and with a trait named: qualified_member)
-            Expr::Path(Some(q), p) => self.qualified_member(q, p, args.len()).map(|(id, _)| id),
+            Expr::Path(Some(q), p) => self.qualified_member(q, p, Some(args.len())).map(|(id, _)| id),
             _ => None,
         };
         // (a trait's provided fn through a type's path, `R64::put(&mut c)` of `trait Radix { type Base; fn put(n: &mut
@@ -9488,7 +9553,7 @@ impl Inf<'_> {
         {
             let prog = self.prog;
             let sig = &prog.sigs[id as usize];
-            let name = prog.names[id as usize].split('#').next().unwrap();
+            let name = crate::program::overload_key(&prog.names[id as usize]);
             if sig.impl_trait.as_deref() == Some("From") && !prog.has_param(sig.ret)
                 && prog.overloads.get(name).is_some_and(|group| group.iter().any(|&candidate| {
                     let other = &prog.sigs[candidate as usize];
@@ -9652,7 +9717,7 @@ impl Inf<'_> {
                 && let Some(owner) = match f {
                     Expr::Path(None, p) if p.segs.len() >= 2 => self.prog.path_self(p, self.env)
                         .filter(|&ty| (matches!(ty, Ty::Struct(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char) || ty.is_int()) && !self.prog.has_param(ty)),
-                    Expr::Path(Some(q), p) => self.qualified_member(q, p, args.len()).filter(|&(found, _)| found == id).map(|(_, owner)| owner),
+                    Expr::Path(Some(q), p) => self.qualified_member(q, p, Some(args.len())).filter(|&(found, _)| found == id).map(|(_, owner)| owner),
                     _ => None,
                 }
             {
@@ -9661,9 +9726,13 @@ impl Inf<'_> {
             }
             // (a qualified path's fn of an impl for the type written, generic over its parts: the impl's parameters
             //  are the written type's, `<(u16, u8)>::mk(1)` of `impl<T: From<u8>> Mk for (T, u8)` gives T = u16)
-            if let Expr::Path(Some(q), p) = f
-                && let Some(st) = self.prog.sigs[id as usize].self_ty.filter(|&st| self.prog.has_param(st))
-                && let Some((_, owner)) = self.qualified_member(q, p, args.len()).filter(|&(found, _)| found == id)
+            // (and a plain path's of an impl for any type, `u8::mk()` of `impl<T> Mk for T`)
+            if let Some(st) = self.prog.sigs[id as usize].self_ty.filter(|&st| self.prog.has_param(st))
+                && let Some(owner) = match f {
+                    Expr::Path(Some(q), p) => self.qualified_member(q, p, Some(args.len())).filter(|&(found, _)| found == id).map(|(_, owner)| owner),
+                    Expr::Path(None, p) if matches!(st, Ty::Param(_)) && p.segs.len() >= 2 => self.prog.path_self(p, self.env).filter(|&ty| !self.prog.has_param(ty)),
+                    _ => None,
+                }
             {
                 let mut sol = vec![None; self.prog.sigs[id as usize].generics.len()];
                 if self.prog.match_ty(st, owner, &mut sol) {
@@ -9962,7 +10031,7 @@ impl Inf<'_> {
         if !prog.is_prelude_rc(base) {
             return None;
         }
-        let candidates = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or(""))?;
+        let candidates = prog.overloads.get(crate::program::overload_key(&prog.names[id as usize]))?;
         let source = self.resolve(argument).filter(|ty| !prog.has_param(*ty))?;
         let target = expected.and_then(|var| self.resolve(var)).filter(|ty| !prog.has_param(*ty));
         let fits = |candidate: u32| {
@@ -9998,7 +10067,7 @@ impl Inf<'_> {
                 _ => name,
             }
         } else {
-            name.split('#').next().unwrap_or("")
+            crate::program::overload_key(name)
         };
         // (std has no inherent `from`: the prelude's `String::from(&str)` beside its `From` impls for String stands for
         // `From<&str>`'s, so that `String::from('c')` is From<char>'s)
@@ -10133,7 +10202,7 @@ impl Inf<'_> {
         if s0.has_self || base(id).is_none() || self.shape[root as usize].is_none() {
             return id;
         }
-        let Some(group) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1) else {
+        let Some(group) = prog.overloads.get(crate::program::overload_key(&prog.names[id as usize])).filter(|g| g.len() > 1) else {
             return id;
         };
         // (an impl for the type the path names, or for all its instances: `impl<F, S> DeserializeAs<'de, DurationSigned>
@@ -10173,7 +10242,7 @@ impl Inf<'_> {
         if s0.has_self || s0.impl_trait.is_some() || s0.is_generic() || s0.params.len() != avs.len() {
             return None;
         }
-        let group = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1)?;
+        let group = prog.overloads.get(crate::program::overload_key(&prog.names[id as usize])).filter(|g| g.len() > 1)?;
         let base = prog.base_of(own);
         let instance = |c: u32| {
             let s = &prog.sigs[c as usize];
@@ -10306,7 +10375,7 @@ impl Inf<'_> {
         if !s0.has_self || prog.has_param(s0.ret) {
             return None;
         }
-        let group = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or(""));
+        let group = prog.overloads.get(crate::program::overload_key(&prog.names[id as usize]));
         let group = group?;
         let base = |t: &str| t.split('<').next().unwrap_or(t).trim().to_string();
         let cands: Vec<u32> = group
@@ -10367,7 +10436,7 @@ impl Inf<'_> {
         let p = self.prog;
         // (by the group's name: self_method may give an overload, `W::f#1`)
         let name = &p.names[id as usize];
-        let Some(group) = p.overloads.get(name.split('#').next().unwrap_or(name)) else { return Some(id) };
+        let Some(group) = p.overloads.get(crate::program::overload_key(name)) else { return Some(id) };
         let inh: Vec<u32> = group.iter().copied().filter(|&c| p.sigs[c as usize].has_self && p.sigs[c as usize].impl_trait.is_none() && p.sigs[c as usize].self_ty.is_some()).collect();
         if inh.len() < 2 || !inh.contains(&id) {
             // (impls of one trait for instances of the type (the prelude's `impl Read for Cursor<Vec<u8>>` and `.. for
@@ -11218,6 +11287,22 @@ impl Inf<'_> {
                 return result;
             }
         }
+        // (a method of an impl for a reference, `impl Tr for &str`, which rustc's probe finds at a type the receiver
+        // dereferences to)
+        if self.user && named.is_none() && self.prog.has_ref_self_method(n) {
+            let written = self.gen_ty(recv, 0);
+            let bound = written.and_then(crate::program::refs_to_param);
+            let receiver = self.expr(recv);
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
+            self.narrow_to_ref_impl(receiver, n);
+            if let Some(ty) = self.resolve(receiver)
+                && (written.is_some() || !crate::program::reference_of_param(ty, &self.env.params, self.body_root().and_then(|root| self.prog.sigs.get(root as usize))))
+                && let Some((id, derefs, borrow)) = self.prog.ref_self_pick(ty, n, bound)
+                && let Some(result) = self.apply_pick(ty, id, derefs, borrow, tf, args, expected)
+            {
+                return result;
+            }
+        }
         // (a type of the program's beside std's trait of the name: rustc's probe chooses, of the traits in scope)
         if self.user && named.is_none() && at.line != 0 && self.prog.own_call_name(n) && !of_param(self) {
             let receiver = self.expr(recv);
@@ -11520,17 +11605,12 @@ impl Inf<'_> {
         // (Self: the receiver through its derefs and the autoref, or what that points to for a `&self` / `&mut self`)
         let mut st = t;
         for _ in 0..derefs {
-            st = match st {
-                Ty::Ref(_, i) | Ty::Box(i) => *i,
-                _ => return None,
-            };
+            st = prog.probe_step(st)?;
         }
         if let Some(m) = autoref {
             st = Ty::Ref(m, intern(st));
         }
-        if let (Ty::Ref(m, Ty::Array(elem, _)), Some(Ty::Ref(_, Ty::Slice(_)))) = (st, prog.sigs[f as usize].params.first()) {
-            st = Ty::Ref(m, intern(Ty::Slice(elem)));
-        }
+        st = prog.unsized_receiver(f, st);
         if matches!(prog.recv_code(f), 1 | 2) {
             st = match st {
                 Ty::Ref(_, i) => *i,
@@ -11776,6 +11856,8 @@ impl Inf<'_> {
             }
             Expr::Unary(op, i, _) if op == "*" => match self.gen_ty(i, depth + 1)? {
                 Ty::Ref(_, t) => Some(*t),
+                // (`**self` of a `self: &Box<T>`, and of the other types that dereference)
+                ty @ (Ty::Box(_) | Ty::Struct(_)) => self.prog.probe_step(ty),
                 _ => None,
             },
             Expr::Ref(m, i) => self.gen_ty(i, depth + 1).map(|t| Ty::Ref(*m, intern(t))),
@@ -11990,7 +12072,7 @@ impl Inf<'_> {
             let id = prog.self_method(sid, name)?;
             let sig = &prog.sigs[id as usize];
             if sig.trait_of.is_some() || sig.impl_trait.is_some()
-                || prog.overloads.contains_key(prog.names[id as usize].split('#').next()?)
+                || prog.overloads.contains_key(crate::program::overload_key(&prog.names[id as usize]))
             {
                 return None;
             }
@@ -12347,7 +12429,7 @@ impl Inf<'_> {
             if tf.is_empty()
                 && let Some(t @ Ty::Struct(sid)) = self.resolve(rv)
                 && let Some(id) = self.prog.std_method(sid, "as_ref")
-                && self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")).is_some_and(|g| g.len() > 1)
+                && self.prog.overloads.get(crate::program::overload_key(&self.prog.names[id as usize])).is_some_and(|g| g.len() > 1)
                 && let [(_, x)] = self.asref_of.iter().filter(|(p, _)| Self::strip_refs_ty(*p) == t).collect::<Vec<_>>().as_slice()
                 && let Ok(Expr::Cast(_, written)) = crate::parse::parse_expr(&format!("0 as {x}"))
                 && let Some(target) = self.parse_ty(&written).filter(|&target| !self.prog.has_param(target))
@@ -12600,19 +12682,19 @@ impl Inf<'_> {
                         return self.known(it);
                     }
                 }
-                // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
-                // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
-                let root = self.find(r);
-                let sid = match self.shape[root as usize] {
-                    Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
-                    Some(Shape::Adt(b, _, _)) => Some(b),
-                    _ => None,
-                };
-                if sid.is_some_and(|sid| self.prog.std_method(sid, "next").is_some() && self.prog.std_method(sid, "into_iter").is_none()
-                    && (named_trait.is_some() || !self.prog.inherent_into_iter(sid, None)))
-                {
-                    return r;
-                }
+            }
+            // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of an
+            // instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls), `(1..4).into_iter()`)
+            let root = self.find(r);
+            let sid = match self.shape[root as usize] {
+                Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                Some(Shape::Adt(b, _, _)) => Some(b),
+                _ => None,
+            };
+            if sid.is_some_and(|sid| self.prog.std_method(sid, "next").is_some() && self.prog.std_method(sid, "into_iter").is_none()
+                && (named_trait.is_some() || !self.prog.inherent_into_iter(sid, None)))
+            {
+                return r;
             }
         }
         // A repeat's Copy obligation is evaluated after method lookup.
@@ -14503,7 +14585,7 @@ impl Inf<'_> {
         }
         let p = self.prog;
         let name = p.names[id as usize].as_str();
-        match p.overloads.get(name.split('#').next().unwrap_or(name)) {
+        match p.overloads.get(crate::program::overload_key(name)) {
             Some(group) if group.len() > 1 => self.user_impls_open(group, rv),
             _ => false,
         }

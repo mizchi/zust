@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 use crate::lexer::{ItemKind, SrcItem};
 pub use crate::prelude_names::STANDARD_ASSOC_TRAITS;
-use crate::prelude_names::{ITER_NAMES, method_call_at};
+use crate::prelude_names::{ITER_NAMES, OP_TRAITS, method_call_at};
 
 /// A prelude item: SrcItem's fields, the identifiers borrowed from build.rs's table (copying them for every item was
 /// most of a small program's prelude setup)
@@ -36,6 +36,10 @@ pub(crate) struct PItem {
     drop_impl: bool,
     sequence_equality: bool,
     more_than_name: bool,
+    /// iterator_names(), is_cmp_trait() and op_trait_name(): the selection asks for each member of an impl or a trait
+    iterator_names: u8,
+    cmp_trait: bool,
+    op_trait: Option<&'static str>,
 }
 
 /// The prelude's items (build.rs split them): (item, the name it defines, whether it is usable only through core::)
@@ -772,27 +776,7 @@ fn char_set_patterns_among_more_arguments() {
 /// The iterator traits a header names: bit 0, the Iterator trait or an Iterator impl (or IntoIter's Drop); bit 1, an
 /// impl that names DoubleEndedIterator; bit 2, one that names ExactSizeIterator (bit 0's "Iterator" is neither)
 fn iterator_names(h: usize) -> u8 {
-    // (computed once per item, in one pass: the selection asks for each impl member on every build)
-    static T: OnceLock<Vec<u8>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            // (asked for headers only: other items are not scanned)
-            .map(|(it, _, _)| {
-                let imp = match it.kind {
-                    ItemKind::ImplHeader => true,
-                    ItemKind::TraitHeader => false,
-                    _ => return 0,
-                };
-                it.idents.iter().fold(0, |m, &(a, b)| match &PRELUDE[a as usize..b as usize] {
-                    "Iterator" | "IntoIter" => m | 1,
-                    "DoubleEndedIterator" if imp => m | 2,
-                    "ExactSizeIterator" if imp => m | 4,
-                    _ => m,
-                })
-            })
-            .collect()
-    })[h]
+    items()[h].0.iterator_names
 }
 
 /// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
@@ -855,29 +839,13 @@ pub fn str_method_name(name: &str) -> &str {
 pub fn str_helper(method: &str) -> Option<&'static str> {
     let suffix = str_method_name(method);
     let key = suffix.strip_suffix("_fn").or_else(|| suffix.strip_suffix("_char")).unwrap_or(suffix);
-    helper_suffixes().get(key)?.iter().copied().find(|s| s.strip_prefix("__exr_str_") == Some(suffix))
+    helpers_of_method(key)?.iter().copied().find(|s| s.strip_prefix("__exr_str_") == Some(suffix))
 }
 
-/// The `__exr_str_<m>` / `__exr_char_<m>` helpers: method name m → helper names
-fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
-    static H: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
-    H.get_or_init(|| {
-        let mut m: HashMap<&'static str, Vec<&'static str>> = HashMap::default();
-        for (_, name, _) in items() {
-            let Some(n) = name.as_deref() else { continue };
-            for pre in ["__exr_str_", "__exr_char_"] {
-                if let Some(suf) = n.strip_prefix(pre) {
-                    if !suf.is_empty() {
-                        // (`trim_matches_fn` is the version taking a closure pattern: looked up by the method name
-                        // `trim_matches`. So is `rsplit_char`, taking a char pattern by value)
-                        let suf = suf.strip_suffix("_fn").or_else(|| suf.strip_suffix("_char")).unwrap_or(suf);
-                        m.entry(suf).or_default().push(n);
-                    }
-                }
-            }
-        }
-        m
-    })
+/// The `__exr_str_<m>` / `__exr_char_<m>` helpers of the method name m (build.rs has them by m's first letter)
+fn helpers_of_method(m: &str) -> Option<&'static [&'static str]> {
+    let of_letter = PRELUDE_HELPERS.get(usize::from(m.as_bytes().first()?.checked_sub(b'a')?))?;
+    of_letter.iter().find(|(name, _)| *name == m).map(|&(_, helpers)| helpers)
 }
 
 /// Whether the item's inclusion can depend on more than its name.
@@ -891,19 +859,7 @@ fn is_drop_impl(h: usize) -> bool {
 }
 
 fn is_cmp_trait(h: usize) -> bool {
-    // (computed once per item: asked for every trait member on each round of the selection)
-    static T: OnceLock<Vec<bool>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            .map(|(it, _, _)| {
-                matches!(it.kind, ItemKind::TraitHeader)
-                    && it.idents.iter().any(|&(a, b)| {
-                        matches!(&PRELUDE[a as usize..b as usize], "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default")
-                    })
-            })
-            .collect()
-    })[h]
+    items()[h].0.cmp_trait
 }
 
 /// std's iterator types (by a path's last two segments) that ast_types reads as one of the prelude's, and the
@@ -936,28 +892,9 @@ const STD_ITER_TYPE_PATHS: &[(&str, &[&str])] = &[
     ("env::SplitPaths", &["IntoIter", "PathBuf"]),
 ];
 
-/// The operator traits (their declarations are added only when the user impls one by hand)
-const OP_TRAITS: &[&str] = &[
-    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
-    "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
-    "Shl", "Shr", "Index", "IndexMut", "From", "Deref", "IntoIterator", "Error", "AsRef", "AsMut", "Into", "Borrow", "BorrowMut",
-    "FromIterator", "Extend", "Sum", "Product", "ToString",
-];
-
-/// The trait's name, when h declares an operator trait (computed once per item)
+/// The trait's name, when h declares an operator trait
 fn op_trait_name(h: usize) -> Option<&'static str> {
-    static T: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            .map(|(it, _, _)| {
-                if !matches!(it.kind, ItemKind::TraitHeader) {
-                    return None;
-                }
-                it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).find(|w| OP_TRAITS.contains(w))
-            })
-            .collect()
-    })[h]
+    items()[h].0.op_trait
 }
 
 /// A use of the trait in a bound, such as `T: Add`, `Clone + core::ops::Not` or `impl Neg`.
@@ -5497,7 +5434,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["add", "add_assign"]);
     }
     // The &str / String / char helpers (`s.replace(..)` → __exr_str_replace)
-    let hs = helper_suffixes();
     // (`matches` is the `matches!` macro's name too: `str::matches` only for a method call of it, `s.matches("ab")`,
     // `s.matches('a')`)
     let str_matches = sc.has("matches") && crate::lexer::match_indices_mm(sc.src, "matches").any(|(i, n)| str_method_call_at(sc.src, i, n, false));
@@ -5533,7 +5469,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat" | "get")
                 || str_evidence(n)
         })
-        .filter_map(|n| hs.get(str_method_name(n)))
+        .filter_map(|n| helpers_of_method(str_method_name(n)))
         .flatten()
         .copied()
         .collect();

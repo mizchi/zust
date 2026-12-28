@@ -6310,14 +6310,17 @@ fn enum_variant_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usiz
 /// The `{` of the body of the item whose head goes on at token k, or its `;`, or end: past the braces of the head's
 /// const arguments, `impl Tr<{ 0 }> for S {`
 fn body_open(s: &[u8], toks: &[(u8, usize, usize)], mut k: usize, end: usize) -> usize {
-    let mut depth = 0i32;
+    // (a `<` in parentheses or brackets compares, `where [(); (1 < 2) as usize]: Sized`: only one outside them opens
+    // arguments that a `{` may be in)
+    let (mut angles, mut groups) = (0i32, 0i32);
     while k < end {
         if toks[k].0 == 1 {
             match s[toks[k].1] {
-                b'{' | b';' if depth <= 0 => break,
-                b'<' | b'(' | b'[' => depth += 1,
-                b'>' if s[toks[k].1 - 1] == b'-' => {}
-                b'>' | b')' | b']' => depth -= 1,
+                b'{' | b';' if angles <= 0 && groups <= 0 => break,
+                b'(' | b'[' => groups += 1,
+                b')' | b']' => groups -= 1,
+                b'<' if groups <= 0 => angles += 1,
+                b'>' if groups <= 0 && s[toks[k].1 - 1] != b'-' => angles -= 1,
                 b'{' => k = brace_close(s, toks, k),
                 _ => {}
             }
