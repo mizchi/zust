@@ -41064,6 +41064,9 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             bounded_names.push(name.as_str());
         }
     }
+    // The first declaration is in source order. Filtering its index
+    // keeps prelude traits out of the checks on impls, defaults and supertraits.
+    let user_trait = |tr: &str| declarations.get(tr).filter(|&&ii| ii < user).map(|&ii| &sums[ii]);
     // (the first need that fails, with the enclosing item's parameters (names, bounds) and its text)
     let failing = |ns: &[(Ty, String)], gens: &[String], bounds: &dyn Fn(&str) -> Vec<String>, text: &str| -> Option<String> {
         for (a, tr) in ns {
@@ -41111,7 +41114,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     }
                     let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit) || matches!(a, Ty::Struct(x) if prog.structs[x as usize].base.is_none() && prog.structs[x as usize].generics.is_empty());
                     let prelude = !own && judged && declaration.is_some();
-                    if (own || prelude) && !prog.bound_holds(sums, user, a, tr, 0) {
+                    if (own || prelude) && !prog.bound_holds(a, tr) {
                         let n = prog.tn(a).replace("__u_", "");
                         // (std's message for Iterator: `u8` is not an iterator)
                         return Some(if tr == "Iterator" { format!("`{n}` is not an iterator (E0277)") } else { format!("the trait bound `{n}: {tr}` is not satisfied (E0277)") });
@@ -41179,7 +41182,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         // (`trait Getter<T: Clone2>` with `impl Getter<isize> for isize` needs `isize: Clone2`), for a trait of the
         // program's)
         let tr = sm.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-        let decl = tr.and_then(|tr| declarations.get(tr)).filter(|&&ii| ii < user).map(|&ii| &sums[ii]);
+        let decl = tr.and_then(user_trait);
         let tparams: Vec<&(String, Vec<String>)> = decl.map(|d| d.trait_generics.iter().filter(|g| !g.0.starts_with('#') && g.0 != "Self").collect()).unwrap_or_default();
         for (k, a) in sm.impl_trait_args.iter().enumerate() {
             let Ok(a) = prog.resolve_g(a, &gn) else { continue };
@@ -41383,8 +41386,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // declaration puts on its parameters (`trait Base<T>: Super<T>` of `trait Super<T: Copy>`). Only the program's
     // traits and the marker traits are judged: a default of std's types (`S: BuildHasher = RandomState`) has impls
     // the prelude may leave out)
-    let own_trait = |tr: &str| sums[..user.min(sums.len())].iter().any(|s| s.trait_decl.as_deref() == Some(tr));
-    let judged = |ns: &mut Vec<(Ty, String)>| ns.retain(|(_, tr)| own_trait(tr) || matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin"));
+    let judged = |ns: &mut Vec<(Ty, String)>| ns.retain(|(_, tr)| user_trait(tr).is_some() || matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin"));
     let plain = |b: &&String| !b.starts_with(crate::types::CONST_GENERIC) && !b.contains(['<', '(', '\'', '?', '=']);
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let is_trait = sm.trait_decl.is_some();
@@ -41440,7 +41442,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let gens: Vec<String> = tps.iter().map(|s| s.to_string()).collect();
         for s in supers {
             let Some((tr, args)) = crate::ast_summary::bound_args(s) else { continue };
-            let Some(decl) = sums[..user.min(sums.len())].iter().find(|x| x.trait_decl.as_deref() == Some(tr.as_str())) else { continue };
+            let Some(decl) = user_trait(&tr) else { continue };
             let tparams: Vec<&(String, Vec<String>)> = decl.trait_generics.iter().filter(|g| !g.0.starts_with(['#', '\'']) && g.0 != "Self").collect();
             if tparams.len() != args.len() || tparams.iter().any(|g| g.1.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))) {
                 continue;

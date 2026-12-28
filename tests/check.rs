@@ -5475,6 +5475,38 @@ fn review68_supertraits_equations_defaults() {
 }
 
 #[test]
+fn defaults_supertraits_and_statics_obey_later_trait_bounds() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (item, missing) in [
+        ("struct Wrapper<T: Marker = Good>(T);", None),
+        ("struct Wrapper<T: Marker = Bad>(T);", Some("Bad: Marker")),
+        ("trait Child: Parent<Good> {}", None),
+        ("trait Child: Parent<Bad> {}", Some("Bad: Marker")),
+        ("trait Child: CopyParent<String> {}", Some("String: Copy")),
+        ("static S: Wrap<Good> = Wrap(Good);", None),
+        ("static S: Wrap<Bad> = Wrap(Bad);", Some("Bad: Marker")),
+    ] {
+        let src = format!(r#"
+{item}
+struct Good;
+struct Bad;
+trait Marker {{}}
+impl Marker for Good {{}}
+trait Parent<T: Marker> {{}}
+trait CopyParent<T: Copy> {{}}
+struct Wrap<T: Marker>(T);
+fn main() {{}}
+"#);
+        let errors = session.check(&src);
+        if let Some(bound) = missing {
+            assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains(bound)), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
+#[test]
 fn impl_arguments_obey_later_and_prelude_trait_bounds() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     for (implementation, missing) in [

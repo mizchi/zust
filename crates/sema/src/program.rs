@@ -9190,10 +9190,10 @@ impl Program {
                 for tr in trs {
                     // (the program's own traits, for any argument; the prelude's (Eq ..), for the arguments `implements`
                     // judges exactly: scalars and non-generic structs)
-                    let own = sums[..user.min(sums.len())].iter().any(|s| s.trait_decl.as_deref() == Some(tr.as_str()));
+                    let own = p.user_traits.contains(tr);
                     let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit) || matches!(a, Ty::Struct(x) if p.structs[x as usize].base.is_none() && p.structs[x as usize].generics.is_empty());
-                    let prelude = !own && judged && sums.iter().any(|s| s.trait_decl.as_deref() == Some(tr.as_str()));
-                    if (own || prelude) && !p.bound_holds(sums, user, a, tr, 0) {
+                    let prelude = !own && judged && p.trait_decls.contains(tr);
+                    if (own || prelude) && !p.bound_holds(a, tr) {
                         // (an extern static: at its own line in the block)
                         let line = items[c.item as usize].line + crate::parse::extern_static(&c.expr).map_or(0, |x| x.0.saturating_sub(1));
                         return Err(format!("{line}:1: the trait bound `{}: {tr}` is not satisfied (E0277)", p.tn(a)));
@@ -10419,10 +10419,10 @@ impl Program {
     /// Whether t: tr holds, for a static's bound or a field's: false only when the trait solver proves it does not
     /// (crate::traits: `No`). For a trait the program declares, its impls are the clauses; others (std's) are asked
     /// of `implements`
-    pub fn bound_holds(&self, sums: &[Summary], user: usize, t: Ty, tr: &str, _depth: u32) -> bool {
+    pub fn bound_holds(&self, t: Ty, tr: &str) -> bool {
         // (the program's own traits: the first `user` summaries are its items, the rest the prelude's, whose traits
         // (Default ..) builtin types implement without an impl to find)
-        if matches!(t, Ty::Param(_)) || self.has_param(t) || !sums[..user.min(sums.len())].iter().any(|s| s.trait_decl.as_deref() == Some(tr)) {
+        if matches!(t, Ty::Param(_)) || self.has_param(t) || !self.user_traits.contains(tr) {
             return self.implements(t, tr);
         }
         self.tdb.holds(self, t, tr) != crate::traits::Ans::No
