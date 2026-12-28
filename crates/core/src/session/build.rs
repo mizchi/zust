@@ -3436,6 +3436,26 @@ fn library_seed_releases_its_jobs_only_after_exit() {
     assert_eq!(seed.released(), 3);
 }
 
+/// Start large host crates while the independent target libraries are
+/// still building. Worker wrappers often have little source of their
+/// own but use thousands of dependency items. Give each item the weight
+/// of a short signature in the estimate. Ties retain dependency order.
+fn host_build_order(n: usize, work: impl Fn(usize) -> (usize, usize)) -> Vec<usize> {
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_by_key(|&k| {
+        let (bytes, items) = work(k);
+        std::cmp::Reverse(bytes.saturating_add(items.saturating_mul(96)))
+    });
+    order
+}
+
+#[test]
+fn host_build_order_prioritizes_large_inputs_and_preserves_ties() {
+    let jobs = [(900, 0), (300, 2), (900, 0), (10, 100), (2000, 0)];
+    let order = host_build_order(jobs.len(), |k| jobs[k]);
+    assert_eq!(order, [3, 4, 0, 2, 1]);
+}
+
 #[derive(Clone, Copy)]
 enum WorkspaceJob {
     Interface(usize), // index in crates
@@ -8010,7 +8030,17 @@ impl Session {
             // soon as the stub finishes, even in a short second batch.
             let refill = pipelined || seed.is_some() || stale.len() > par.saturating_mul(2)
                 || stale.len() > par && stale.iter().any(|(i, _)| crates[*i].proc_macro.is_some());
-            let mut builds = 0..stale.len();
+            // Only reorder a long host queue with all inputs ready.
+            // Keep the original indices for inherited caches, errors and linking.
+            let order = (seed.is_some() && !pipelined && stale.len() > par.saturating_mul(2)).then(|| {
+                host_build_order(stale.len(), |k| {
+                    let i = stale[k].0;
+                    let bytes = own_v[i].as_ref().map_or(0, |(src, _)| src.len());
+                    let items = reach_of[i].as_ref().map_or(0, |(full, _)| full.len());
+                    (bytes, items)
+                })
+            });
+            let mut builds = (0..stale.len()).map(|k| order.as_ref().map_or(k, |o| o[k]));
             let mut kids = Vec::new();
             let mut failed = None;
             loop {
