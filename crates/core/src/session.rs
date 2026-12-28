@@ -73,6 +73,8 @@ fn builtin_table_matches_fresh_summaries() {
 mod associated_names;
 mod check_fields;
 mod entry;
+#[cfg(feature = "build")]
+mod body_cache;
 mod drop_projections;
 mod bodies;
 mod const_argument_types;
@@ -1696,6 +1698,9 @@ pub struct Session {
     /// The program the analysis built, to be written to prog_path once the analysis stands (the prediction of its
     /// preparation found right)
     prog_write: Option<(std::path::PathBuf, Key, Program)>,
+    /// Publish a declaration snapshot only after preparation was verified.
+    #[cfg(feature = "build")]
+    body_write: Option<Box<body_cache::Write>>,
     /// The key of the program the analysis read or built at prog_path, for the record of the last two
     /// (prog_uses_path) that tells the next build's prefetch which slot to read
     prog_used: Option<(std::path::PathBuf, Key)>,
@@ -1760,7 +1765,7 @@ impl Session {
         if opts.module_writer.is_some() {
             opts.target = crate::target::Target::Wasm32;
         }
-        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_written: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![], deferred: vec![] }
+        Session { opts, cid: compiler_id(), disk: crate::build_cache::BuildCache::empty(), disk_check: crate::build_cache::BuildCache::empty(), mem: FxMap::default(), used: FxSet::default(), fresh: vec![], ctx: CrateCtx::default(), last_map: None, sel: Default::default(), sum_fp: FxMap::default(), chk: None, chk_took: false, externs: vec![], cfg_err: None, cfg_checked: false, root_file: None, checking: false, spec_path: None, spec_prefetch: None, spec_open: false, spec_settled: None, chk_path: None, front_key: None, file_segs: vec![], const_lines: vec![], const_places: vec![], const_fn: String::new(), record_types: false, record_files: None, rec: RecState::default(), type_table: vec![], #[cfg(feature = "build")] ws_diags: None, #[cfg(feature = "build")] ws_only: None, #[cfg(feature = "build")] ws_overlay: vec![], #[cfg(feature = "build")] ws_types: FxMap::default(), #[cfg(feature = "build")] ws_table: vec![], #[cfg(feature = "build")] ws_rmeta: vec![], #[cfg(feature = "build")] ws_expanded: vec![], #[cfg(feature = "build")] ws_written: vec![], #[cfg(feature = "build")] ws_cache_reads: vec![], sum_keep: None, dyn_memo: Default::default(), refs_memo: None, prog_keep: None, prog_path: None, prog_write: None, #[cfg(feature = "build")] body_write: None, prog_used: None, prog_prefetch: None, sum_prefetch: None, sum_keys_path: None, writes: vec![], deferred: vec![] }
     }
 
     /// For a session whose document will be edited (zust-analyzer): the preprocessing keeps its chunks from the first
@@ -2134,9 +2139,13 @@ impl Session {
             old.join(self);
         }
         let record = std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none().then(|| spawn_record_read(path.clone()));
-        let prog = (!self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none())
+        #[cfg(feature = "build")]
+        let restored = body_cache::prefer(self, &path);
+        #[cfg(not(feature = "build"))]
+        let restored = false;
+        let prog = (!restored && !self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none())
             .then(|| spawn_program_read(path.with_extension("prog"))).flatten();
-        let sums = self.sums_prefetched().then(|| self.prefetch_summaries(analysis_record(&path, "sum-keys")));
+        let sums = (!restored && self.sums_prefetched()).then(|| self.prefetch_summaries(analysis_record(&path, "sum-keys")));
         self.spec_prefetch = Some(Prefetch { path, record, prog, sums });
     }
 
@@ -2179,13 +2188,17 @@ impl Session {
         if let Some(p) = pre.take_if(|p| p.path != path) {
             p.join(self);
         }
+        #[cfg(feature = "build")]
+        let restored = body_cache::prefer(self, &path);
+        #[cfg(not(feature = "build"))]
+        let restored = false;
         let Prefetch { record: pre_record, prog: mut pre_prog, sums: mut pre_sums, .. } =
             pre.unwrap_or(Prefetch { path: path.clone(), record: None, prog: None, sums: None });
         // (ZUSTC_NO_PROG_CACHE: the program is built every time)
         if !self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() {
             let p = path.with_extension("prog");
             // (ZUSTC_NO_PROG_PREFETCH: read where it is looked up)
-            if std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none() {
+            if !restored && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none() {
                 self.prog_prefetch = pre_prog.take().or_else(|| spawn_program_read(p.clone()));
             }
             self.prog_path = Some(p);
@@ -2193,7 +2206,9 @@ impl Session {
         // (the summaries of the keys the last analysis read, decoded beside the front)
         let keys_path = analysis_record(&path, "sum-keys");
         if self.sums_prefetched() {
-            self.sum_prefetch = Some(pre_sums.take().unwrap_or_else(|| self.prefetch_summaries(keys_path.clone())));
+            if !restored {
+                self.sum_prefetch = Some(pre_sums.take().unwrap_or_else(|| self.prefetch_summaries(keys_path.clone())));
+            }
             self.sum_keys_path = Some(keys_path);
         }
         // (what was read and is not taken)
@@ -2237,6 +2252,8 @@ impl Session {
             drop(r);
             // (the program of the prediction's analysis is not kept)
             self.prog_write = None;
+            #[cfg(feature = "build")]
+            { self.body_write = None; }
             self.prog_used = None;
             let (externs, cfg_err, cfg_checked, calls, expanded) = before;
             (self.externs, self.cfg_err, self.cfg_checked) = (externs, cfg_err, cfg_checked);
@@ -2265,6 +2282,8 @@ impl Session {
             self.write_aside(path, move || rec.to_bytes());
         }
         self.prog_path = None;
+        #[cfg(feature = "build")]
+        if let Some(write) = self.body_write.take() { write.publish(self); }
         // (one the analysis did not take)
         if let Some(h) = self.prog_prefetch.take()
             && let Ok(x) = h.join()
@@ -2777,6 +2796,91 @@ impl Session {
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
         let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && memchr::memmem::find(src0.as_bytes(), b"macro_export").is_some();
         let has_binding_lint = has_attrs && memchr::memmem::find(src0.as_bytes(), b"bindings_with_variant_name").is_some();
+        let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
+            items.iter().map(|it| {
+                let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
+                source_editions.iter().find(|&&(start, end, _)| start as usize <= line && line < end as usize)
+                    .map_or(edition, |&(_, _, edition)| edition)
+            }).collect()
+        };
+        let dep_count = self.ctx.dep_ranges.len();
+        let interface_prefix = |binding_key: u64| {
+            let mut h = KeyHasher::new();
+            if binding_key != 0 { h.add(&binding_key); }
+            // (the items' contexts, which an edit that moves the items leaves as they are; the whole spans' key when
+            // the items are not in order)
+            if macro_spans_key != 0 {
+                match macro_spans.as_ref().and_then(|s| s.ranges_key(items.iter().map(|it| (it.start, it.end)))) {
+                    Some(k) => h.add(&k),
+                    None => h.add(&macro_spans_key),
+                }
+            }
+            h.add(&dep_count);
+            // (the edition changes what a body's check finds: tail temporaries)
+            h.add(&edition);
+            if !item_editions.is_empty() {
+                h.add(&item_editions);
+            }
+            h
+        };
+        macro_rules! analyzed {
+            ($($field:ident),+ $(,)?) => {
+                Analysis {
+                    #[cfg(feature = "build")]
+                    doc_table: std::sync::OnceLock::new(),
+                    archive, src, hoist_marks: marks, macro_spans, macro_spans_key, items, ext_items, prelude_line0,
+                    trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(),
+                    scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(),
+                    scoped_group_keys: Mutex::new(FxMap::default()), nested_inline_keys: Default::default(),
+                    inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(),
+                    target: self.opts.target, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()),
+                    #[cfg(feature = "build")]
+                    lowerings: Default::default(),
+                    encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(),
+                    reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]),
+                    $($field,)*
+                }
+            }
+        }
+        #[cfg(feature = "build")]
+        let snapshot = if !archive && fields.is_none() && self.sum_keep.is_none() && !has_binding_lint && !check_exports
+            && std::env::var_os("ZUSTC_DUMP_SRC").is_none()
+        {
+            body_cache::Snapshot::new(self, src0, &src, &items, user_src, macro_spans_key)
+        } else { None };
+        #[cfg(feature = "build")]
+        if let Some(saved) = snapshot.as_ref().and_then(|p| p.read(self, &items)) {
+            self.speculation_missed()?;
+            let body_cache::State { prog, trait_import_scope_key, trait_scope_item_base, mut blanket_scope_cache,
+                cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key,
+                imported_variant_keys, refs, srefs, crefs, .. } = saved;
+            // The declaration snapshot predates code generation, which
+            // materializes additional lazy scopes as it picks methods.
+            if let Some((key, lines, restored)) = &mut blanket_scope_cache {
+                *restored = self.restore_blanket_scopes(&prog, *key, *lines).unwrap_or(0);
+            }
+            let mut h = interface_prefix(0);
+            for it in &items { h.add(&it.def_hash); }
+            let iface_fp = h.finish() as u64;
+            // Preserve summaries and other analysis entries for the next
+            // edit that needs the full pass. Workspace cache saves prune
+            // everything not marked as used.
+            self.used.extend(saved.used);
+            let n_parsed = saved.parsed;
+            let item_cols = saved.item_cols;
+            let late_err = None;
+            let item_region_errors = Vec::new();
+            let wasm_exports = Default::default();
+            let cache_numeric_from_scopes = has_competing_numeric_from;
+            let mut a = analyzed!(
+                late_err, item_region_errors, iface_fp, item_cols, prog, trait_import_scope_key, trait_scope_item_base,
+                blanket_scope_cache, cache_numeric_from_scopes, os_string_ext_scope_key, must_use_key, imported_variant_keys,
+                refs, srefs, crefs, n_parsed, wasm_exports,
+            );
+            a.assoc_keys = saved.assoc_keys;
+            self.finish_analysis(src0, &mut a);
+            return Ok(Some(a));
+        }
         let expanded = if check_exports {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
             crate::macros::expand_cfg(src0, Some(&cfg))?
@@ -2941,13 +3045,6 @@ impl Session {
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
         // (the fingerprints of the summaries read from the cache, by their bytes (iface_fp))
         let mut bytes_fp: Vec<Option<u64>> = vec![None; items.len()];
-        let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
-            items.iter().map(|it| {
-                let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
-                source_editions.iter().find(|&&(start, end, _)| start as usize <= line && line < end as usize)
-                    .map_or(edition, |&(_, _, edition)| edition)
-            }).collect()
-        };
         let item_edition = |i: usize| item_editions.get(i).copied().unwrap_or(edition);
         let projections = crate::ast_summary::concrete_impl_projections(&src, &items[..user_src]);
         let signatures = (user_src >= 32 && item_editions.is_empty() && projections.is_empty()
@@ -3359,22 +3456,7 @@ impl Session {
         };
         let cache_program = self.prog_keep.is_some() || self.prog_path.is_some();
         let (iface_fp, declarations) = {
-            let mut h = KeyHasher::new();
-            if binding_key != 0 { h.add(&binding_key); }
-            // (the items' contexts, which an edit that moves the items leaves as they are; the whole spans' key when
-            // the items are not in order)
-            if macro_spans_key != 0 {
-                match macro_spans.as_ref().and_then(|s| s.ranges_key(items.iter().map(|it| (it.start, it.end)))) {
-                    Some(k) => h.add(&k),
-                    None => h.add(&macro_spans_key),
-                }
-            }
-            h.add(&self.ctx.dep_ranges.len());
-            // (the edition changes what a body's check finds: tail temporaries)
-            h.add(&edition);
-            if !item_editions.is_empty() {
-                h.add(&item_editions);
-            }
+            let mut h = interface_prefix(binding_key);
             // Optimized check reuse must notice changed inlined bodies.
             // Program construction only reads declarations, in either
             // mode. Keep the original check key separate when caching it.
@@ -7687,10 +7769,33 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), nested_inline_keys: Default::default(), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let cache_numeric_from_scopes = has_competing_numeric_from;
+        let mut a = analyzed!(
+            late_err, item_region_errors, iface_fp, item_cols, prog, trait_import_scope_key, trait_scope_item_base,
+            blanket_scope_cache, cache_numeric_from_scopes, os_string_ext_scope_key, must_use_key, imported_variant_keys,
+            refs, srefs, crefs, n_parsed, wasm_exports,
+        );
         a.assoc_keys = a.assoc_keys(&sums);
+        #[cfg(feature = "build")]
+        if let Some(snapshot) = snapshot { self.body_write = snapshot.capture(self, &a); }
+        self.finish_analysis(src0, &mut a);
+        // (this analysis's summaries for the next, by key. The last ones it did not take are dropped)
+        if let Some(mut k) = keep {
+            k.clear();
+            for (i, sm) in sums.into_iter().enumerate() {
+                k.entry(sum_keys[i]).or_default().push(sm);
+            }
+            self.sum_keep = Some(k);
+        } else {
+            // (freed beside what follows: thousands of them, each of many parts)
+            self.drop_later(sums);
+        }
+        Ok(Some(a))
+    }
+
+    fn finish_analysis(&self, src0: &str, a: &mut Analysis) {
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
-            a.inl = inline_bodies(&a);
+            a.inl = inline_bodies(a);
         }
         #[cfg(feature = "build")]
         if !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -7711,18 +7816,6 @@ impl Session {
                 a.inl.record = Some(Mutex::new(FxMap::default()));
             }
         }
-        // (this analysis's summaries for the next, by key. The last ones it did not take are dropped)
-        if let Some(mut k) = keep {
-            k.clear();
-            for (i, sm) in sums.into_iter().enumerate() {
-                k.entry(sum_keys[i]).or_default().push(sm);
-            }
-            self.sum_keep = Some(k);
-        } else {
-            // (freed beside what follows: thousands of them, each of many parts)
-            self.drop_later(sums);
-        }
-        Ok(Some(a))
     }
 }
 
