@@ -3996,6 +3996,50 @@ fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
 }
 
 #[test]
+fn owned_generic_results_keep_loans_in_the_referent() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for result in ["parse(r)", "parse(&x)", "let u = parse(r); u", "let u = parse(&x); u"] {
+        for data in ["input", "s.as_str()"] {
+            let src = format!("struct Source<R> {{ data: R }}
+                struct Units<R> {{ field: R }}
+                fn parse<R: Copy>(s: &Source<R>) -> Units<R> {{ Units {{ field: s.data }} }}
+                fn read<'a>(input: &'a str, s: String) -> Units<&'a str> {{
+                    let x = Source {{ data: {data} }};
+                    let r = &x;
+                    {result}
+                }}
+                fn main() {{ let _ = read(\"safe\", String::from(\"local\")); }}");
+            let ds = check(&src);
+            if data == "input" {
+                assert!(ds.is_empty(), "{src}: {ds:?}");
+            } else {
+                assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+            }
+        }
+    }
+    // A lifetime on the output itself can still name the outer loan.
+    for ret in ["Units<'_, R>", "Units<R>"] {
+        let src = format!("struct Source<R> {{ data: R }}
+            struct Units<'a, R> {{ field: &'a R }}
+            fn parse<R>(s: &Source<R>) -> {ret} {{ Units {{ field: &s.data }} }}
+            fn leak<'a>(x: Source<u8>) -> Units<'a, u8> {{ let r = &x; parse(r) }}
+            fn main() {{ let _ = leak(Source {{ data: 3u8 }}); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+    }
+    // Ref has a loan even though the prelude does not write its lifetime.
+    for result in ["view(r)", "let v = view(r); v"] {
+        let src = format!("use std::cell::{{Ref, RefCell}};
+            struct Holder<T> {{ value: RefCell<T> }}
+            fn view<T>(s: &Holder<T>) -> Ref<T> {{ s.value.borrow() }}
+            fn leak<'a>(s: Holder<u8>) -> Ref<'a, u8> {{ let r = &s; {result} }}
+            fn main() {{ let _ = leak(Holder {{ value: RefCell::new(1) }}); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn and_then_copying_a_reference_field_keeps_the_underlying_loan() {
     for (binding, capture) in [("", ""), ("let holder = &holder;", ""), ("", "move ")] {
         for bytes in ["input", "&local"] {
