@@ -1,4 +1,5 @@
-//! A plain print statement in a native development build can keep its
+//! A plain print statement in a native development build or the leading text
+//! of a format string in an optimized native build can keep its
 //! message in an independent fixed-width data record. Only an actual
 //! lowering of that statement authorizes a later data-only update.
 //! Check the old object, the old source against the current dependency
@@ -61,9 +62,13 @@ struct Image {
 
 impl Image {
     fn new(slots: &[(u32, usize)], object: &[u8]) -> Option<Self> {
+        Self::with_width(slots, object, acg::message_data(0, "").len())
+    }
+
+    fn with_width(slots: &[(u32, usize)], object: &[u8], width: usize) -> Option<Self> {
         let start = slots.iter().map(|&(_, at)| at).min()?;
         let last = slots.iter().map(|&(_, at)| at).max()?;
-        let end = last.checked_add(acg::message_data(0, "").len())?;
+        let end = last.checked_add(width)?;
         let mut fixed = KeyHasher::new();
         fixed.add("message-record-4");
         fixed.add(&crate::key::text_key(object.get(..start)?));
@@ -92,17 +97,62 @@ pub(super) fn save(op: &Path, fp: &str, src: &str, input: Option<&str>, slots: &
                 })
         });
         let direct = raw.is_some() || (src.len() <= 256 * 1024 && direct_calls(src));
-        save_record(op, fp, raw.unwrap_or(src), direct, slots, obj, &image);
+        save_record(op, fp, raw.unwrap_or(src), direct.then_some(b'@'), slots, obj, &image);
     }
 }
 
-fn save_record(op: &Path, fp: &str, src: &str, direct: bool, slots: &[(u32, usize)], obj: &[u8], image: &Image) {
+/// An optimized format prefix can only be changed at equal width.
+/// A single, unique occurrence in the prepared program ties the source
+/// byte offset to the actual formatter argument seen by code generation.
+pub(super) fn format_candidates(own: &str, prepared: &str) -> FxMap<u32, String> {
+    let mut out = FxMap::default();
+    let candidates = crate::prep_spec::format_prefixes(own);
+    if let [(at, text)] = candidates.as_slice()
+        && memchr::memmem::find_iter(own.as_bytes(), text.as_bytes()).eq([*at as usize])
+        && memchr::memmem::find_iter(prepared.as_bytes(), text.as_bytes()).take(2).count() == 1
+    {
+        out.insert(*at, text.to_string());
+    }
+    out
+}
+
+pub(super) fn save_formats(
+    op: &Path, fp: &str, src: &str, candidates: &FxMap<u32, String>, slots: &[(u32, usize)], obj: &[u8],
+) {
+    // Never infer a patch location by searching the object. Require a
+    // private data item recorded by the emitter and the object writer.
+    // Reject any other copies, including in previously compiled functions.
+    let &[(at, offset)] = slots else { return };
+    let Some(text) = candidates.get(&at) else { return };
+    if src.get(at as usize..at as usize + text.len()) != Some(text.as_str())
+        || !memchr::memmem::find_iter(obj, text.as_bytes()).eq([offset])
+    {
+        return;
+    }
+    if let Some(image) = Image::with_width(slots, obj, text.len()) {
+        save_record(op, fp, src, Some(b'%'), slots, obj, &image);
+    }
+}
+
+/// Keep only a format record belonging to this revision. The next edit
+/// still verifies the slots, object checksum and expanded inputs in update.
+pub(super) fn saved_format(op: &Path, fp: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(op.with_extension("messages")).ok()?;
+    bytes.get(16..)?.strip_prefix(fp.as_bytes())?.strip_prefix(b"\n%")?;
+    let mut precise = std::fs::read(op.with_extension("fp2")).ok()?;
+    if precise.len() != 32 || !precise.iter().all(u8::is_ascii_hexdigit) { return None; }
+    u32::try_from(precise.len().checked_add(bytes.len())?).ok()?;
+    precise.extend_from_slice(&bytes);
+    Some(precise)
+}
+
+fn save_record(op: &Path, fp: &str, src: &str, tag: Option<u8>, slots: &[(u32, usize)], obj: &[u8], image: &Image) {
     use std::io::Write;
     let mut b = Vec::with_capacity(18 + fp.len() + src.len() + slots.len() * 32);
     b.resize(16, 0);
     b.extend_from_slice(fp.as_bytes());
     b.push(b'\n');
-    if direct { b.push(b'@'); }
+    if let Some(tag) = tag { b.push(tag); }
     for (line, offset) in slots {
         write!(&mut b, "{line},{offset} ").unwrap();
     }
@@ -116,12 +166,12 @@ fn save_record(op: &Path, fp: &str, src: &str, direct: bool, slots: &[(u32, usiz
 /// Compare the whole file, including the line endings. Only the bytes
 /// between the two quotes of one recorded literal may differ.
 fn edit<'a>(old: &'a str, new: &'a str) -> Option<(u32, &'a str, &'a str)> {
-    let before = old
-        .as_bytes()
-        .iter()
-        .zip(new.as_bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
+    // A message can follow a long unchanged prefix. Compare complete
+    // blocks first, then locate the exact byte within the first mismatch.
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let blocks = a.as_chunks::<64>().0.iter().zip(b.as_chunks::<64>().0);
+    let common = blocks.take_while(|(x, y)| x == y).count() * 64;
+    let before = common + a[common..].iter().zip(&b[common..]).take_while(|(x, y)| x == y).count();
     let start = old.as_bytes()[..before].iter().rposition(|&c| c == b'\n')? + 1;
     let line = crate::newlines::count(&old.as_bytes()[..start]) as u32 + 1;
     let (old_name, a) = statement(old[start..].lines().next()?)?;
@@ -194,8 +244,15 @@ pub(super) fn update(
     let (prior, rest) = std::str::from_utf8(record).ok()?.split_once('\n')?;
     let (lines, old) = rest.split_once('\n')?;
     let direct = lines.starts_with('@');
-    let lines = lines.strip_prefix('@').unwrap_or(lines);
-    let (line, a, b) = edit(old, src)?;
+    let format = lines.starts_with('%');
+    let lines = lines.strip_prefix(['@', '%']).unwrap_or(lines);
+    let (line, a, b) = if format {
+        // Always check the expanded source and dependency fingerprint.
+        fp2?;
+        crate::prep_spec::format_edit(old, src)?
+    } else {
+        edit(old, src)?
+    };
     let slots: Vec<(u32, usize)> = lines
         .split_whitespace()
         .map(|s| {
@@ -218,12 +275,19 @@ pub(super) fn update(
         return None;
     }
     let mut object = std::fs::read(op).ok()?;
-    let image = Image::new(&slots, &object)?;
+    let image = if format {
+        Image::with_width(&slots, &object, a.len())?
+    } else {
+        Image::new(&slots, &object)?
+    };
     if sum != image.checksum(record, &object) {
         return None;
     }
-    let from = acg::message_data(line, &value(a)?);
-    let to = acg::message_data(line, &value(b)?);
+    let (from, to) = if format {
+        (a.as_bytes().to_vec(), b.as_bytes().to_vec())
+    } else {
+        (acg::message_data(line, &value(a)?), acg::message_data(line, &value(b)?))
+    };
     let data = object.get_mut(at..)?.get_mut(..from.len())?;
     if data != from || data.len() != to.len() || at + data.len() > image.range.end {
         return None;
@@ -237,7 +301,8 @@ pub(super) fn update(
     }
     std::fs::remove_file(op.with_extension("fp")).ok()?;
     crate::fsw::replace(op.with_extension("obj-tmp"), op, &object).ok()?;
-    save_record(op, fp, src, direct, &slots, &object, &image);
+    let tag = if format { Some(b'%') } else { direct.then_some(b'@') };
+    save_record(op, fp, src, tag, &slots, &object, &image);
     if let Some(precise) = fp2 {
         crate::fsw::write(op.with_extension("fp2"), precise).ok()?;
     }
@@ -286,6 +351,19 @@ mod tests {
             assert_eq!(prior.macro_spans, Some(spans(before.find("done").unwrap())));
             map.macro_spans = Some(spans(after.find('"').unwrap() + 2));
             assert!(matches!(super::previous_map(before, after, &map), std::borrow::Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn find_message_edits_across_block_boundaries() {
+        for n in 0..=130 {
+            let src = |msg: &str| format!("[{}]\nprintln!(\"{msg}\");\nend\n", " ".repeat(n));
+            let old = src("ab");
+            let new = src("abc");
+            assert_eq!(super::edit(&old, &new), Some((2, "ab", "abc")));
+            assert_eq!(super::edit(&new, &old), Some((2, "abc", "ab")));
+            assert!(super::edit(&old, &new.replace('[', "(")).is_none());
+            assert!(super::edit(&old, &new.replace("end", "other")).is_none());
         }
     }
 

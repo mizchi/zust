@@ -1549,6 +1549,33 @@ mod tests {
     }
 
     #[test]
+    fn blank_comments_preserves_literal_boundaries_and_offsets() {
+        // Compare against walking every byte, including raw prefixes
+        // which lit_end must reject when the r ends an identifier.
+        fn check(src: &str) {
+            let b = src.as_bytes();
+            let mut expected = b.to_vec();
+            let mut i = 0;
+            while i < b.len() {
+                if let Some(end) = super::lit_end(b, i) {
+                    if b[i] == b'/' {
+                        expected[i..end].fill(b' ');
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            assert_eq!(super::blank_comments(src).as_bytes(), expected, "{src:?}");
+        }
+        for left in ["", "r", "br", "cr", "for", "r##", "br##", "cr##", "'a", "'é'", "'/'", "'\"'", "r#ident"] {
+            for right in ["", "\"a\\\"/* t */\"", "\"a\"//x\"##", "\"a\"/*t*/\"##", "/*x/*y*/z*/", "// é\n", "\"", "/"] {
+                check(&format!("{left}{right} /* comment */ \"//\" // last\nx"));
+            }
+        }
+    }
+
+    #[test]
     fn outer_docs_are_comments_only() {
         fn start(src: &str) -> &str {
             let p = src.find("#[").unwrap();
@@ -1775,28 +1802,36 @@ pub fn lit_end(b: &[u8], i: usize) -> Option<usize> {
 
 /// A text with its comments as spaces (comments are whitespace, `all(/* note */)`); literals are kept as written
 pub fn blank_comments(v: &str) -> std::borrow::Cow<'_, str> {
-    if !v.contains("//") && !v.contains("/*") {
-        return std::borrow::Cow::Borrowed(v);
-    }
     let b = v.as_bytes();
-    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-    while i < b.len() {
-        match lit_end(b, i) {
-            Some(e) if b[i] == b'/' => {
-                out.extend(std::iter::repeat_n(b' ', e - i));
-                i = e;
+    let mut i = 0;
+    let mut out = None;
+    // Only a slash or quote can begin a comment or literal. For a raw
+    // string, give lit_end the r and hashes just before the opening quote.
+    while let Some(n) = memchr::memchr3(b'/', b'"', b'\'', &b[i..]) {
+        let at = i + n;
+        if b[at] == b'"' {
+            let mut r = at;
+            while r > i && b[r - 1] == b'#' {
+                r -= 1;
             }
-            Some(e) => {
-                out.extend_from_slice(&b[i..e]);
-                i = e;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
+            if r > i && b[r - 1] == b'r' && let Some(end) = lit_end(b, r - 1) {
+                i = end;
+                continue;
             }
         }
+        if let Some(end) = lit_end(b, at) {
+            if b[at] == b'/' {
+                out.get_or_insert_with(|| b.to_vec())[at..end].fill(b' ');
+            }
+            i = end;
+        } else {
+            i = at + 1;
+        }
     }
-    std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| v.to_string()))
+    match out {
+        None => std::borrow::Cow::Borrowed(v),
+        Some(bytes) => std::borrow::Cow::Owned(String::from_utf8(bytes).unwrap_or_else(|_| v.to_string())),
+    }
 }
 
 /// The value of a string literal as an attribute takes it (see `str_lit`), with a plain string's escapes decoded:

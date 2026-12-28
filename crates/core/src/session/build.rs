@@ -1459,7 +1459,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                 // the pool even if another constant has the same bytes.
                 if !messages.is_empty() && let Some(&(line, _, _)) = messages.iter().find(|&&(_, f, index)| f == uid && index == k)
                     && let Some(text) = a.inl.messages.get(&line)
-                    && *d == acg::message_data(line, text)
+                    && (if prog.opt { d == text.as_bytes() } else { *d == acg::message_data(line, text) })
                     && blob.relocs.iter().filter(|r| matches!(r.target, Target::Data(i) if i as usize == k)).count() == 1
                     && !blob.data_relocs.iter().any(|r| r.2 as usize == k)
                 {
@@ -3083,11 +3083,13 @@ fn replace_workspace_object(op: &std::path::Path, object: &[u8]) -> R<()> {
 /// either of its two most recent sources after a short series of edits.
 /// Keep the complete fingerprint with each object. The linker still
 /// sees the current dependency objects, including body-only changes.
-fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool) -> R<Option<bool>> {
-    fn lookup<'a>(data: &'a [u8], fp: &str) -> Option<&'a [u8]> {
+fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool, optimized: bool) -> R<Option<bool>> {
+    fn lookup<'a>(data: &'a [u8], fp: &str) -> Option<(&'a [u8], &'a [u8])> {
         let (payload, checksum) = data.split_at(data.len().checked_sub(16)?);
-        let object = payload.strip_prefix(fp.as_bytes())?;
-        (!object.is_empty() && checksum == crate::key::text_key(payload).to_le_bytes()).then_some(object)
+        let record = payload.strip_prefix(fp.as_bytes())?.strip_prefix(b"rev2")?;
+        let (size, rest) = record.split_at_checked(4)?;
+        let (extra, object) = rest.split_at_checked(u32::from_le_bytes(size.try_into().ok()?) as usize)?;
+        (!object.is_empty() && checksum == crate::key::text_key(payload).to_le_bytes()).then_some((object, extra))
     }
 
     let path = op.with_extension("prev-obj");
@@ -3100,7 +3102,7 @@ fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool)
         hit = second.as_deref().and_then(|data| lookup(data, fp));
     }
     let Ok(current) = std::fs::read(op) else { return Ok(None) };
-    let changed = hit.is_some_and(|obj| obj != current.as_slice());
+    let changed = hit.is_some_and(|(obj, _)| obj != current.as_slice());
     // A failed compile leaves the same primary object in place.
     // Retrying it should not evict the other saved revision.
     if previous.as_deref().and_then(|data| lookup(data, old)).is_none() {
@@ -3108,16 +3110,27 @@ fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool)
             let _ = std::fs::remove_file(&older);
             let _ = std::fs::rename(&path, &older);
         }
-        let mut record = Vec::with_capacity(old.len() + 16 + current.len());
+        // Keep the precise input key and format slots with the object.
+        // An undo can then be followed by another data-only edit.
+        let extra = if optimized { messages::saved_format(op, old) } else { None };
+        let size = extra.as_ref().map_or(0, Vec::len);
+        let mut record = Vec::with_capacity(old.len() + 24 + size + current.len());
         record.extend_from_slice(old.as_bytes());
+        record.extend_from_slice(b"rev2");
+        record.extend_from_slice(&(size as u32).to_le_bytes());
+        if let Some(extra) = extra { record.extend_from_slice(&extra); }
         record.extend_from_slice(&current);
         record.extend_from_slice(&crate::key::text_key(&record).to_le_bytes());
         let _ = crate::fsw::replace(path.with_extension("prev-tmp"), &path, record);
     }
-    let Some(object) = hit else { return Ok(None) };
+    let Some((object, extra)) = hit else { return Ok(None) };
     let primary = op.with_extension("fp");
     if changed {
         replace_workspace_object(op, object)?;
+    }
+    if optimized && let Some((precise, slots)) = extra.split_at_checked(32) {
+        let _ = crate::fsw::write(op.with_extension("messages"), slots);
+        let _ = crate::fsw::write(op.with_extension("fp2"), precise);
     }
     crate::fsw::write(&primary, fp).map_err(|e| format!("{}: {e}", primary.display()))?;
     Ok(Some(changed))
@@ -3463,7 +3476,7 @@ fn key_hex(k: Key) -> String {
 }
 
 /// The words a crate's reach (reach_by_name) is found from: each of own's identifiers with how it is read (bits: 1 as a
-/// member, crate::stub::member_position; 2 as a path; 4 after a dot, crate::stub::after_dot), and whether own imports a dependency's
+/// member, crate::stub::member_position; 2 as a path; 4 as a possible inherent member use, including after a dot), and whether own imports a dependency's
 /// names with a glob. A kept reach (<name>.reach) is found from the words of the builds since its dependencies'
 /// interfaces last changed, put together, so that it only grows: an edit and its revert, whose words differ, get the
 /// same dependencies' part of the source, which the preparation predicted from the last build's (prep_spec) needs
@@ -3480,7 +3493,7 @@ fn reach_word_additions_require_absence_and_unchanged_glob() {
     known.words.insert("run".to_string(), 1);
     let mut now = known.clone();
     now.words.insert("label".to_string(), 2);
-    let absent = |word: &str| !"pub fn run() {}".contains(word);
+    let absent = |word: &str, _: u8| !"pub fn run() {}".contains(word);
     assert!(known.additions_are_local(&now, absent));
     now.glob = true;
     assert!(!known.additions_are_local(&now, absent));
@@ -3489,7 +3502,7 @@ fn reach_word_additions_require_absence_and_unchanged_glob() {
     assert!(!known.additions_are_local(&now, absent));
     now.words.remove("run");
     now.words.insert("new_method".to_string(), 4);
-    assert!(!known.additions_are_local(&now, |w| !"fn new_method() {}".contains(w)));
+    assert!(!known.additions_are_local(&now, |w, _| !"fn new_method() {}".contains(w)));
 }
 
 impl ReachWords {
@@ -3501,7 +3514,17 @@ impl ReachWords {
         for (q, t) in own_toks.iter().enumerate() {
             // (not a lifetime's name)
             if t.0 == 0 && !(t.1 > 0 && b[t.1 - 1] == b'\'') && let Ok(w) = std::str::from_utf8(&b[t.1..t.2]) {
-                let m = if crate::stub::member_position(b, &own_toks, q) { 1 } else { 2 } | if crate::stub::after_dot(b, &own_toks, q) { 4 } else { 0 };
+                // In `std::hint::black_box`, `hint` can name a module or type, but cannot call
+                // an inherent method. Keep the call bit for `Type::hint::<T>` and `x.hint()`.
+                let m = if crate::stub::member_position(b, &own_toks, q) {
+                    if crate::stub::after_dot(b, &own_toks, q) { 1 | 4 } else { 1 }
+                } else if q >= 2 && q + 3 < own_toks.len() && own_toks[q + 3].0 == 0
+                    && [q - 2, q - 1, q + 1, q + 2].iter().all(|&i| b[own_toks[i].1] == b':')
+                {
+                    2
+                } else {
+                    2 | 4
+                };
                 match words.get_mut(w) {
                     Some(x) => *x |= m,
                     None => {
@@ -3536,13 +3559,13 @@ impl ReachWords {
     /// if none can affect the dependency closure. All identifier keys
     /// in stub::items come from those texts (a synthetic glob key starts
     /// with '*'). A substring hit is inconclusive, so recompute as usual.
-    fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str) -> bool) -> bool {
+    fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str, u8) -> bool) -> bool {
         if other.glob && !self.glob { return false; }
         let mut probes = 0;
         for (word, &mask) in &other.words {
             if self.words.get(word).is_some_and(|&old| old & mask == mask) { continue; }
             probes += 1;
-            if probes > 8 || word == "impl" || !absent(word) { return false; }
+            if probes > 8 || word == "impl" || !absent(word, mask) { return false; }
         }
         true
     }
@@ -3657,6 +3680,19 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             can_name[t] |= own_bit;
         }
     }
+    // Inherent methods can be called on a value returned through
+    // several layers of dependencies, even when its defining crate
+    // is not directly in scope. Include all such callers, but avoid
+    // pulling methods in for a word from an unrelated crate.
+    let mut can_call = can_name.clone();
+    for via in 0..n {
+        let callers = can_call[via];
+        for mask in &mut can_call {
+            if *mask & (1 << via) != 0 {
+                *mask |= callers;
+            }
+        }
+    }
     // (a member's name, `x.nn()`, names its trait only where the trait is in scope: in a crate that can name the
     //  trait's, and in own where own imports it (then own writes its name) or a dependency's names with a glob)
     let own_glob = words.glob;
@@ -3684,9 +3720,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
         .flat_map(|it| it.names.iter().map(String::as_str)).collect()).collect();
     let defined_any: FxSet<&str> = defined.iter().flatten().copied().collect();
     // (a type alias's targets among the crates' types, `pub type AnsiString<'a> = AnsiGenericString<'a, str>;`: an impl
-    //  for the alias is one for them, reached by their names too, as a value of the type names no alias)
-    let mut alias_targets: FxMap<&str, Vec<&str>> = FxMap::default();
-    for it in (0..n).flat_map(|p| items(p).iter()) {
+    //  for the alias is one for them, reached by their names too, as a value of the type names no alias.
+    //  Only use aliases from the impl crate's dependency graph. An unrelated
+    //  crate may have an entirely different type with the same name.)
+    let mut alias_targets: FxMap<&str, Vec<(&str, u128)>> = FxMap::default();
+    for (owner, it) in (0..n).flat_map(|p| items(p).iter().map(move |it| (p, it))) {
         let [name] = it.names.as_slice() else { continue };
         if it.is_impl || it.is_use || it.keys.is_some() || it.parent.is_some()
             || it.idents.iter().position(|w| w == name).is_none_or(|q| q == 0 || it.idents[q - 1] != "type")
@@ -3694,7 +3732,7 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             continue;
         }
         let targets = it.idents.iter().map(String::as_str).filter(|w| *w != name && defined_any.contains(w));
-        alias_targets.entry(name.as_str()).or_default().extend(targets);
+        alias_targets.entry(name.as_str()).or_default().extend(targets.map(|t| (t, can_call[owner])));
     }
     // (an item by its keys: scoped ones are reached by a word of a crate that can name the item's, the others by
     //  any; gated ones are impls that wait for their trait)
@@ -3746,7 +3784,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                     }
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, Via::Gated(defined[p].contains(w.as_str()))));
-                        for &t in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
+                        for &(t, scope) in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
+                            if scope & (1 << p) == 0 { continue; }
                             by_name.entry(t).or_default().push((p, k, Via::Gated(defined[p].contains(t))));
                         }
                     }
@@ -3817,7 +3856,7 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
 
     let mut work: Vec<(&str, usize, bool)> = vec![];
     for (w, m) in words.sorted() {
-        if m & 6 != 0 {
+        if m & 4 != 0 {
             *read_call.entry(w).or_default() |= own_bit;
         }
         for path in [false, true] {
@@ -3882,11 +3921,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             }
         }
         // (a member of a reached impl, by its name: its impl's members are looked at when the impl is reached. A pub
-        //  one by a word of any crate: a crate calls the methods of a value whose type's crate it cannot name,
+        //  one by a word of any transitive dependent: a crate calls the methods of a value whose type's crate it cannot name,
         //  `spin::lock_api::new(7u8).get()` lock_api's)
         for &(p, k) in by_method.get(w).map_or(&[][..], Vec::as_slice) {
             let call = read_call.get(w).copied().unwrap_or(0);
-            let visible = call & if items(p)[k].is_pub { !0 } else { 1 << p } != 0;
+            let visible = call & if items(p)[k].is_pub { can_call[p] } else { 1 << p } != 0;
             if visible && items(p)[k].parent.is_some_and(|i| seen_item.contains(&(p, i))) && !seen_item.contains(&(p, k)) {
                 hit.push((p, k));
             }
@@ -3972,7 +4011,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 }
                 let reads = if trait_item { &read_in } else { &read_call };
                 let read = x.names.first().and_then(|name| reads.get(name.as_str())).copied().unwrap_or(0);
-                if read & if x.is_pub { !0 } else { 1 << p } != 0 {
+                let scope = if trait_item { !0 } else { can_call[p] };
+                if read & if x.is_pub { scope } else { 1 << p } != 0 {
                     hit.push((p, m));
                 }
             }
@@ -4035,15 +4075,26 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             names.extend(members.iter().map(String::as_str));
         }
         names.extend(pending.keys().copied());
-        for (&name, v) in by_method.iter().chain(&by_trait_fn) {
+        for (&name, v) in &by_trait_fn {
             if v.iter().any(|&(p, k)| items(p)[k].is_pub && !seen_item.contains(&(p, k))) {
                 names.push(name);
             }
         }
         names.sort_unstable();
         names.dedup();
+        // An unreached public inherent method can only be activated by a call.
+        // Keep it separate from names which also matter as ordinary paths.
+        let mut methods: Vec<&str> = by_method.iter().filter_map(|(&name, v)| {
+            v.iter().any(|&(p, k)| items(p)[k].is_pub && !seen_item.contains(&(p, k))).then_some(name)
+        }).collect();
+        methods.sort_unstable();
         watch.push('\t');
         for name in names {
+            watch.push_str(name);
+            watch.push('\t');
+        }
+        for name in methods {
+            watch.push('.');
             watch.push_str(name);
             watch.push('\t');
         }
@@ -4142,7 +4193,7 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool, stable: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 7");
+    h.add("reach by name 9");
     h.add(&stable);
     h.add(&std::env::var_os("ZUSTC_REACH_OR").is_some());
     h.add(&trait_fns);
@@ -4184,9 +4235,49 @@ struct Reach {
 }
 
 impl Reach {
-    fn excludes(&self, name: &str) -> bool {
+    fn excludes(&self, name: &str, mask: u8) -> bool {
         !self.watch.is_empty() && !self.watch.contains(&format!("\t{name}\t"))
+            && (mask & 4 == 0 || !self.watch.contains(&format!("\t.{name}\t")))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reach_uses_transitive_callers_and_excludes_unrelated_aliases() {
+    let file = std::env::temp_dir().join(format!("zust-reach-callers-{}.txt", std::process::id()));
+    std::fs::write(&file, "lib left left.rs\nlib mid mid.rs left\nlib right right.rs\nbin app main.rs mid right\n").unwrap();
+    let crates = read_workspace(&file).unwrap();
+    std::fs::remove_file(file).unwrap();
+    let deps = [0, 1, 2];
+    let items = [
+        Some(crate::stub::items("pub struct A; impl A { pub fn run(&self) {} pub fn hint(&self) {} pub fn touch(&self) {} } impl Clone for A { fn clone(&self) -> A { A } }")),
+        Some(crate::stub::items("pub fn get() -> left::A { loop {} }")),
+        Some(crate::stub::items("pub struct B; pub type A = B; impl Clone for A { fn clone(&self) -> B { B } } impl B { pub fn touch(&self) {} pub fn new<T>() -> B { B } } pub fn call(x: B) { x.touch() }")),
+    ];
+    let has = |src: &str, dep: usize, name: &str| {
+        let words = ReachWords::of(&crates[3], src, &deps, &crates);
+        reach_by_name(&crates[3], &words, &deps, &crates, &items, None, false, None)
+            .into_iter().any(|(p, k)| p == dep && items[p].as_ref().unwrap()[k].names.first().is_some_and(|w| w == name))
+    };
+    let both = "fn main() { mid::get().run(); right::call(right::B); }";
+    assert!(has(both, 0, "run"));
+    let path = "fn main() { std::hint::black_box(mid::get()); }";
+    let call = "fn main() { mid::get().hint(); }";
+    assert!(!has(path, 0, "hint"));
+    assert!(has(call, 0, "hint"));
+    assert!(has("fn main() { right::B::new::<i32>(); }", 2, "new"));
+    assert!(has("fn main() { let _ = right::B::touch; }", 2, "touch"));
+    let words = |s| ReachWords::of(&crates[3], s, &deps, &crates);
+    let kept = words(path);
+    assert_eq!(ReachWords::decode(&kept.encode()), Some(kept.clone()));
+    // Promoting the very same name to a call must invalidate the cached reach.
+    assert!(!kept.covers(&words("hint")));
+    assert!(!kept.covers(&words("std::hint::<i32>")));
+    assert!(!kept.covers(&words(call)));
+    assert!(has(both, 2, "touch"));
+    assert!(!has(both, 0, "touch"));
+    assert!(has("fn main() { right::B.clone(); }", 2, "Clone"));
+    assert!(!has("fn main() { right::B.clone(); }", 0, "Clone"));
 }
 
 #[cfg(test)]
@@ -4221,11 +4312,12 @@ pub fn unused() {}
     assert_eq!(reach, kept);
     if std::env::var_os("ZUSTC_REACH_OR").is_none() {
         for (call, local) in [("let temp = 0;", true), ("std::convert::identity(42);", true),
+            ("std::another::f();", true), ("dep::A::another(&dep::A);", false),
             ("dep::A.another();", false), ("dep::unused();", false), ("dep::A.call();", false),
             ("use dep::*;", false)]
         {
             let (changed, new) = measure(&format!("fn main() {{ dep::A.run(); {call} }}"));
-            let reusable = old.additions_are_local(&changed, |w| kept.excludes(w));
+            let reusable = old.additions_are_local(&changed, |w, mask| kept.excludes(w, mask));
             assert_eq!(reusable, local, "{call}");
             if reusable { assert_eq!(new.full, kept.full); }
         }
@@ -5925,7 +6017,12 @@ impl Session {
         }
         if !self.opts.no_cache && !a.inl.messages.is_empty() {
             let slots = a.inl.message_offsets.lock().unwrap();
-            messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, message_input, &slots, &obj);
+            let own = &loaded[i].as_ref().unwrap().0;
+            if self.opts.opt {
+                messages::save_formats(&op, fp, own, &a.inl.messages, &slots, &obj);
+            } else {
+                messages::save(&op, fp, own, message_input, &slots, &obj);
+            }
         }
         self.drop_later(a);
         r.object_bytes = obj.len();
@@ -6616,7 +6713,9 @@ impl Session {
                 && old.len() == fp.len()
                 && let edit = old.starts_with(&fp[..32])
                 && (if edit {
-                    !self.opts.opt && !self.opts.test && !c.test
+                    // Both debug and release include the optimization
+                    // mode and backend in the context fingerprint.
+                    !self.opts.test && !c.test
                         && loaded[i].as_ref().is_some_and(|(_, map)| !map.volatile)
                         // A workspace image already keeps compiled code for
                         // small edits. Avoid copying and hashing another
@@ -6625,7 +6724,7 @@ impl Session {
                 } else {
                     old.ends_with(&fp[32..])
                 })
-                && let Some(written) = previous_binary_object(&op, &old, &fp, edit)?
+                && let Some(written) = previous_binary_object(&op, &old, &fp, edit, self.opts.opt)?
             {
                 if self.opts.time {
                     let why = if edit { "source" } else { "dependency interface" };
@@ -7530,8 +7629,8 @@ impl Session {
                 let (words, mut kept, extended) = match stored {
                     Some((words, kept)) if words.covers(&cur) => (words, Some(kept), false),
                     Some((mut words, previous)) if words.beyond(&cur) <= 256 => {
-                        let local = words.additions_are_local(&cur, |word| {
-                            if !previous.watch.is_empty() { return previous.excludes(word); }
+                        let local = words.additions_are_local(&cur, |word, mask| {
+                            if !previous.watch.is_empty() { return previous.excludes(word, mask); }
                             let find = memchr::memmem::Finder::new(word.as_bytes());
                             deps.iter().all(|&j| dep_v[j].as_ref().is_some_and(|(t, _)| find.find(t.as_bytes()).is_none()))
                         });
@@ -7619,8 +7718,9 @@ impl Session {
                     rep.crates.push((crates[i].name.clone(), BuildReport::default()));
                     continue;
                 }
-                if !self.opts.no_cache && !checking && !self.opts.opt && !wasm && !crates[i].lib
-                    && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024 && own.contains("print")
+                if !self.opts.no_cache && !checking && !wasm && !crates[i].lib
+                    && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024
+                    && own.contains(if self.opts.opt { "format" } else { "print" })
                     && messages::update(&op, own, &fp, Some(&fp2), |old| {
                         let prior = messages::previous_map(old, own, own_map);
                         self.precise_fp(&crates[i], old, &prior, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)

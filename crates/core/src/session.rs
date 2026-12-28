@@ -5025,7 +5025,9 @@ impl Session {
         if memchr::memmem::find(src0.as_bytes(), b"type_name").is_some() {
             let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
             reflection_paths(&mut prog, &src, &items[..user], &sums[..user], &marks);
-            prog.type_name_crate = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
+            // A dependency can have its own #![crate_name]. Its appended
+            // interface must not rename the local types or their cache keys.
+            prog.type_name_crate = Some(crate::macros::crate_name_attribute(own0).map(str::to_owned)
                 .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
         }
         if prog.panic_handler.is_some() && !self.ctx.map.files.is_empty() {
@@ -7645,16 +7647,18 @@ impl Session {
         });
         let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
-        #[cfg(feature = "build")]
-        if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
-            && self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() {
-            let end = crate::newlines::after_nth(src0.as_bytes(), self.ctx.own_lines as usize).unwrap_or(src0.len());
-            if end <= 256 * 1024 && src0[..end].contains("print") {
-                a.inl.messages = messages::candidates(&src0[..end]);
-            }
-        }
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
+        }
+        #[cfg(feature = "build")]
+        if !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
+            && self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() {
+            let end = crate::newlines::after_nth(src0.as_bytes(), self.ctx.own_lines as usize).unwrap_or(src0.len());
+            if self.opts.opt && !self.opts.no_cache && end <= 256 * 1024 && src0[..end].contains("format") {
+                a.inl.messages = messages::format_candidates(&src0[..end], &a.src);
+            } else if !self.opts.opt && end <= 256 * 1024 && src0[..end].contains("print") {
+                a.inl.messages = messages::candidates(&src0[..end]);
+            }
         }
         // (a check's: its codegen only checks, making no machine code (ZUSTC_CHECK_CODEGEN=1: it makes it too), and an
         // editor's records the types it finds (record_types). Set here, as its bodies are checked beside the full
@@ -14161,6 +14165,9 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
     });
     let marks = if hoisted { marks } else { &[] };
     let mut previous = (0, 0, 0);
+    let mut written_at = None;
+    let mut written = "";
+    let mut columns = FxMap::default();
     items.iter().map(|it| {
         if let Some(line) = crate::prep::hoisted_at(marks, it.line) {
             let text = &src[it.start..it.end];
@@ -14170,10 +14177,17 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
             if head.trim().is_empty() {
                 return 0;
             }
-            // (the head's first place in the line it was written on: memmem, as a long expanded line is searched for each
-            // item hoisted from it)
-            let written = original_lines.get(line.wrapping_sub(1)).unwrap_or("");
-            return memchr::memmem::find(written.as_bytes(), head.as_bytes()).map_or(0, |at| written[..at].chars().count() as u32);
+            // One expanded line can produce thousands of hoisted items.
+            // Keep the line and the first column of each distinct prefix
+            // only while items refer to that same original line.
+            if written_at != Some(line) {
+                written_at = Some(line);
+                written = original_lines.get(line.wrapping_sub(1)).unwrap_or("");
+                columns.clear();
+            }
+            let column = || memchr::memmem::find(written.as_bytes(), head.as_bytes())
+                .map_or(0, |at| written[..at].chars().count() as u32);
+            return if written.len() < 1024 { column() } else { *columns.entry(head).or_insert_with(column) };
         }
         // (most items start their line: no counting)
         let col = if it.start == 0 || src.as_bytes().get(it.start - 1) == Some(&b'\n') {
@@ -44382,6 +44396,24 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
             prog.type_name_owners.push((name.clone(), owner));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hoisted_columns_reuse_only_the_first_match_on_the_same_line() {
+    let padding = " ".repeat(2048);
+    let original = format!("λ fn tick() {{}} fn tick() {{}}{padding}\n{padding}fn tick() {{}}\n  fn tick() {{}}");
+    let source = concat!(
+        "/*zust:line=1*/fn tick() {}\n",
+        "/*zust:line=1*/fn tick() {}\n",
+        "/*zust:line=1*/fn missing() {}\n",
+        "/*zust:line=2*/fn tick() {}\n",
+        "/*zust:line=3*/fn tick() {}\n",
+        "/*zust:line=1*/fn tick() {}\n",
+    );
+    let items = crate::lexer::split(source).unwrap();
+    let marks = crate::prep::hoist_marks(source);
+    assert_eq!(item_columns(source, &LazyLines::new(&original), &items, &marks), [2, 2, 0, 2048, 2, 2]);
 }
 
 #[cfg(test)]

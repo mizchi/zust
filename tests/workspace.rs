@@ -33,6 +33,23 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn a_dependency_crate_name_does_not_rename_local_types() {
+    let dir = std::env::temp_dir().join(format!("zust_type_name_workspace_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace"), "lib other dep.rs\nbin app app.rs other\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "#![crate_name=\"other\"]\npub fn number() -> u32 { 5 }\n").unwrap();
+    for (attr, name) in [("", "app"), ("#![crate_name=\"renamed\"]", "renamed"), ("", "app")] {
+        let src = format!("{attr}\nstruct Flag;\nfn main() {{ println!(\"{{}} {{}}\", other::number(), std::any::type_name::<Flag>()); }}\n");
+        std::fs::write(dir.join("app.rs"), src).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "workspace", "-o", "target"]).current_dir(&dir).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(run(&dir.join("target/app"), &dir, 0), (format!("5 {name}::Flag\n"), String::new(), Some(0)));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn adding_a_line_before_another_file_preserves_the_files_line_numbers() {
     let dir = std::env::temp_dir().join(format!("zustc_splice_lines_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

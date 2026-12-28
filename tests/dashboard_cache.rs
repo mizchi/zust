@@ -21,6 +21,64 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn optimized_format_updates_only_its_own_fixed_width_prefix() {
+    let dir = scratch("format-prefix");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 1;").unwrap();
+    #[derive(Debug, PartialEq)]
+    enum Reuse { None, Format, Previous }
+    let build = |fmt: &str, extra: &str, reuse: Reuse, expected: &str| {
+        let source = format!(r#"fn main() {{
+    let label = std::format!("{fmt}", dep::N);
+    println!("{{}}", label);
+    {extra}
+}}
+"#);
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let result = cli(&dir, &["build", "ws.txt", "-O", "-o", "out", "--time", "-j", "1"]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        let used = match (trace.contains("updated message data"), trace.contains("fresh (previous source)")) {
+            (true, false) => Reuse::Format,
+            (false, true) => Reuse::Previous,
+            (false, false) => Reuse::None,
+            (true, true) => panic!("{trace}"),
+        };
+        assert_eq!(used, reuse, "{fmt}\n{trace}");
+        assert!(!trace.contains("updated message data before expansion"), "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    };
+    build("Count: {}", "", Reuse::None, "Count: 1\n");
+    build("Value: {}", "", Reuse::Format, "Value: 1\n");
+    build("Count: {}", "", Reuse::Previous, "Count: 1\n");
+    // Restoring an object must keep its format slots usable by a new edit.
+    build("Tally: {}", "", Reuse::Format, "Tally: 1\n");
+    fs::write(dir.join("out/app.messages"), "bad").unwrap();
+    build("Label: {}", "", Reuse::None, "Label: 1\n");
+    build("Value: {}", "", Reuse::Format, "Value: 1\n");
+    let obj = dir.join("out/app.o");
+    let mut data = fs::read(&obj).unwrap();
+    data.push(0);
+    fs::write(obj, data).unwrap();
+    build("Title: {}", "", Reuse::None, "Title: 1\n");
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 2;").unwrap();
+    build("Label: {}", "", Reuse::None, "Label: 2\n");
+    build("Value: {:02}", "", Reuse::None, "Value: 02\n");
+    build("Longer: {:02}", "", Reuse::None, "Longer: 02\n");
+    build("Longer: {:03}", "", Reuse::None, "Longer: 002\n");
+    // The same bytes in a separate literal must stay untouched.
+    let again = r#"println!("{}", "Count: ");"#;
+    build("Count: {}", again, Reuse::None, "Count: 2\nCount: \n");
+    build("Value: {}", again, Reuse::None, "Value: 2\nCount: \n");
+    let escaped = r#"println!("{}", "\x43ount: ");"#;
+    build("Count: {}", escaped, Reuse::None, "Count: 2\nCount: \n");
+    build("Value: {}", escaped, Reuse::None, "Value: 2\nCount: \n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn standalone_backend_override_is_checked_before_cache_lookup() {
     let dir = scratch("backend-override");
     fs::write(dir.join("main.rs"), "fn main() {}").unwrap();

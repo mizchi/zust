@@ -629,6 +629,96 @@ pub(crate) fn reusable_literals(
     rec.key == key && rec.pure_lines == scope_lines && mapped_literals(rec, src, spans).is_some_and(|r| r == *predicted)
 }
 
+// The expanded token stream can contain built-in formatting
+// invocations. Allow plain words before the first format field,
+// never the field itself or escapes. A decimal must be an ordinary
+// expression, not a field index, suffix, identifier or attribute.
+fn editable_literal(s: &[u8], tokens: &[(u8, usize, usize)], i: usize, value: &[u8]) -> bool {
+    let (kind, lo, hi) = tokens[i];
+    let word = |j: usize| tokens.get(j).map_or(&[][..], |&(_, a, b)| &s[a..b]);
+    if i < 3 { return false; }
+    // Only a body expression, outside macro inputs and attributes.
+    let mut frames = Vec::new();
+    for j in 0..i {
+        match word(j) {
+            b"{" | b"[" | b"(" => frames.push(j),
+            b"}" | b"]" | b")" => { frames.pop(); }
+            _ => {}
+        }
+    }
+    if !frames.iter().any(|&j| word(j) == b"{")
+        || frames.iter().any(|&j| j > 0 && (word(j - 1) == b"#" || word(j - 1) == b"!" && !(kind == 2 && j == i - 1)))
+    {
+        return false;
+    }
+    if kind == 1 && s[lo].is_ascii_digit() && value[0].is_ascii_digit() {
+        return matches!(word(i - 1), b"(" | b"," | b"=" | b"return" | b"|")
+            && matches!(word(i + 1), b")" | b"," | b";" | b"}")
+            && (word(i - 1) != b"|" || word(i - 2) == b"|");
+    }
+    if kind != 2 || s[lo] != b'"' || s[hi - 1] != b'"' || word(i - 1) != b"(" || word(i - 2) != b"!"
+        || !matches!(word(i - 3), b"format" | b"format_args" | b"print" | b"println" | b"eprint" | b"eprintln")
+    {
+        return false;
+    }
+    let text = &s[lo..hi];
+    // std_renames_edits decides whether to inspect paths and
+    // imports using substring probes, including inside literals.
+    // The quotes bound the search. Even a false positive could
+    // change which scopes it consults, so fall back on either side.
+    let affects_renames = |s: &[u8]| {
+        let has = |word: &str| memchr::memmem::find(s, word.as_bytes()).is_some();
+        ["mod", "as", "use ", "std", "core", "alloc"].into_iter().any(has)
+            || crate::lexer::STD_RENAMES.iter().any(|&(module, name, _)| has(module) || has(name))
+    };
+    if affects_renames(text) || affects_renames(value) { return false; }
+    let last = hi - lo - common_suffix(text, value);
+    last > 1 && text[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ')
+        && value[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ') && text[0] == value[0]
+}
+
+/// The leading text of a direct format! invocation in expanded code.
+/// Its first field ends the editable range. No escapes or substitutions
+/// in that range, and no changes to a field, delimiter or expression.
+pub fn format_prefixes(src: &str) -> Vec<(u32, &str)> {
+    let b = src.as_bytes();
+    let toks = crate::lexer::tokenize(b);
+    let mut found = Vec::new();
+    for w in toks.windows(4) {
+        let (kind, lo, hi) = w[3];
+        if kind != 2 || b[lo] != b'"' || b[hi - 1] != b'"' || hi <= lo + 1
+            || &b[w[0].1..w[0].2] != b"format" || &b[w[1].1..w[1].2] != b"!" || &b[w[2].1..w[2].2] != b"("
+        {
+            continue;
+        }
+        let literal = &src[lo + 1..hi - 1];
+        if let Some((prefix, rest)) = literal.split_once('{')
+            && !rest.starts_with('{') && (4..=56).contains(&prefix.len())
+            && prefix.bytes().all(|c| c.is_ascii_alphabetic() || b" .,:_-".contains(&c))
+        {
+            found.push(((lo + 1) as u32, prefix));
+        }
+    }
+    found
+}
+
+/// Resolve a changed byte to the same single, fixed-width literal
+/// accepted by the incremental preparation pass.
+pub fn format_edit<'a>(old: &'a str, new: &'a str) -> Option<(u32, &'a str, &'a str)> {
+    if old.len() != new.len() || old == new { return None; }
+    let i = common_prefix(old.as_bytes(), new.as_bytes());
+    let (at, a) = format_prefixes(old).into_iter()
+        .find(|&(at, text)| (at as usize..at as usize + text.len()).contains(&i))?;
+    let start = at as usize;
+    let end = start + a.len();
+    let b = new.get(start..end)?;
+    if old[end..] != new[end..] { return None; }
+    let tokens = crate::lexer::tokenize(old.as_bytes());
+    let k = tokens.partition_point(|&(_, _, hi)| hi <= i);
+    let &(_, lo, hi) = tokens.get(k)?;
+    editable_literal(old.as_bytes(), &tokens, k, &new.as_bytes()[lo..hi]).then_some((at, a, b))
+}
+
 /// Equal-width literals in already expanded code. A compact module
 /// has a map from prepared positions back to the source before path
 /// rewriting. Use it in both directions to require the exact same
@@ -644,51 +734,13 @@ fn mapped_literals(rec: &PrepRecord, src: &str, spans: Option<&MacroSpans>) -> O
     if old[end..] != new[end..] || scope.source.as_bytes().get(..end)? != &old[..end] {
         return None;
     }
-    // The expanded token stream can contain built-in formatting
-    // invocations. Allow plain words before the first format field,
-    // never the field itself or escapes. A decimal must be an ordinary
-    // expression, not a field index, suffix, identifier or attribute.
-    type Token = (u8, usize, usize);
-    fn literal(s: &[u8], tokens: &[Token], i: usize, value: &[u8]) -> bool {
-        let (kind, lo, hi) = tokens[i];
-        let word = |j: usize| tokens.get(j).map_or(&[][..], |&(_, a, b)| &s[a..b]);
-        if i < 3 { return false; }
-        // Only a body expression, outside macro inputs and attributes.
-        let mut frames = Vec::new();
-        for j in 0..i {
-            match word(j) {
-                b"{" | b"[" | b"(" => frames.push(j),
-                b"}" | b"]" | b")" => { frames.pop(); }
-                _ => {}
-            }
-        }
-        if !frames.iter().any(|&j| word(j) == b"{")
-            || frames.iter().any(|&j| j > 0 && (word(j - 1) == b"#" || word(j - 1) == b"!" && !(kind == 2 && j == i - 1)))
-        {
-            return false;
-        }
-        if kind == 1 && s[lo].is_ascii_digit() && value[0].is_ascii_digit() {
-            return matches!(word(i - 1), b"(" | b"," | b"=" | b"return" | b"|")
-                && matches!(word(i + 1), b")" | b"," | b";" | b"}")
-                && (word(i - 1) != b"|" || word(i - 2) == b"|");
-        }
-        if kind != 2 || s[lo] != b'"' || s[hi - 1] != b'"' || word(i - 1) != b"(" || word(i - 2) != b"!"
-            || !matches!(word(i - 3), b"format" | b"format_args" | b"print" | b"println" | b"eprint" | b"eprintln")
-        {
-            return false;
-        }
-        let text = &s[lo..hi];
-        let last = hi - lo - common_suffix(text, value);
-        last > 1 && text[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ')
-            && value[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ') && text[0] == value[0]
-    }
     let input = crate::lexer::tokenize(&old[..end]);
     let mut edits = Vec::new();
     let mut start = 0;
     for (i, &(_, lo, hi)) in input.iter().enumerate() {
         if old[lo..hi] == new[lo..hi] { continue; }
         // Bound the number of token-prefix walks on unrelated edits.
-        if edits.len() >= 8 || old[start..lo] != new[start..lo] || !literal(old, &input, i, &new[lo..hi]) { return None; }
+        if edits.len() >= 8 || old[start..lo] != new[start..lo] || !editable_literal(old, &input, i, &new[lo..hi]) { return None; }
         edits.push((lo, hi));
         start = hi;
     }
@@ -703,7 +755,7 @@ fn mapped_literals(rec: &PrepRecord, src: &str, spans: Option<&MacroSpans>) -> O
         if let Ok(j) = edits.binary_search_by_key(&lo, |e| e.0) {
             let hi = edits[j].1;
             if matched.len() != j || scope.original_offset(b - 1) != hi - 1
-                || output[a..b] != old[lo..hi] || !literal(output, &prepared, i, &new[lo..hi])
+                || output[a..b] != old[lo..hi] || !editable_literal(output, &prepared, i, &new[lo..hi])
             {
                 return None;
             }
@@ -2365,6 +2417,7 @@ mod tests {
             src.replace("Count", "Result"), src.replace("{0}", "{1}"), src.replace("| | 0", "| | a"),
             src.replace("input(0)", "input(20)"), src.replace("{ 0 }", "{ 4 }"), src.replace("Count", "Val\\n"),
             src.replace("ui::input", "ui::other"), src.replace("let id", "let ix"),
+            src.replace("Count", "Write"), src.replace("Count", "use x"), src.replace("Count", "a fmt"),
         ] {
             assert!(mapped_literals(&rec, &input, Some(&spans)).is_none(), "{input}");
         }
