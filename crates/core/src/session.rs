@@ -5297,29 +5297,10 @@ impl Session {
         // caller's source then contains only its alias. Resolve these through
         // the same lexical import graph as scalar extension methods.
         if own_lines != 0 && !prog.user_traits.is_empty() {
-            // Only inspect the public use trees. Check token boundaries
-            // so that strings and comments cannot nominate a trait.
-            let text = src0.as_bytes();
-            let start = dep_part_of().map_or(0, |dep| dep.at);
-            let mut aliases = FxSet::default();
-            for at in memchr::memmem::find_iter(&text[start..], b"use") {
-                let at = at + start;
-                if text.get(at + 3).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') { continue; }
-                let tokens = src0_all_toks();
-                let k = tokens.partition_point(|token| token.1 < at);
-                if k == 0 || tokens.get(k) != Some(&(0, at, at + 3)) { continue; }
-                let (_, a, b) = tokens[k - 1];
-                if &text[a..b] != b"pub" { continue; }
-                for pair in tokens[k + 1..].windows(2) {
-                    let (_, a, b) = pair[0];
-                    let (_, lo, hi) = pair[1];
-                    if &text[a..b] == b";" { break; }
-                    if &text[lo..hi] == b"as" { aliases.insert(&text[a..b]); }
-                }
-            }
+            let aliases = self.public_use_aliases(src0, &src0_all_toks, dep_part_of());
             if !aliases.is_empty() {
                 for tr in &prog.user_traits {
-                    if aliases.contains(crate::program::trait_short_name(tr).as_bytes())
+                    if aliases.contains(crate::program::trait_short_name(tr))
                         && let Some(decls) = prog.traits.get(tr)
                     {
                         let methods = decls.iter().filter_map(|&id| prog.names[id as usize].path_tail().map(str::to_owned)).collect();
@@ -7464,7 +7445,15 @@ impl Session {
         // (ライブラリ: 自分の総称でない関数は全部外に見せる (使う側のクレートが呼ぶ))
         if self.ctx.lib.is_some() {
             for id in 0..prog.names.len() {
-                if concrete(&prog, id) && prog.item_of[id].is_some_and(|ii| (ii as usize) < user && !ext_items[ii as usize]) {
+                if concrete(&prog, id) && let Some(ii) = prog.item_of[id].map(|ii| ii as usize)
+                    && ii < user && !ext_items[ii]
+                {
+                    // A generated constructor shim has no crate prefix. Only
+                    // this object takes its address, never another library.
+                    let it = &items[ii];
+                    if prog.names[id].starts_with("__zust_ctor_") && crate::ctors::is_address_shim(&src[it.start..it.end]) {
+                        continue;
+                    }
                     prog.sigs[id].export = true;
                 }
             }
@@ -26272,6 +26261,68 @@ impl Session {
             self.put(key, b);
         }
         scopes
+    }
+
+    /// Original names in `pub use ... as ...`. Only the candidates come
+    /// from the dependencies. The caller still resolves imports and looks
+    /// up trait methods against the current program on every edit.
+    fn public_use_aliases<'t>(
+        &mut self, src0: &str, src0_all_toks: impl Fn() -> &'t [(u8, usize, usize)], dep: Option<&DepPart>,
+    ) -> FxSet<String> {
+        let scan = || {
+            // Only inspect the public use trees. Check token boundaries
+            // so that strings and comments cannot nominate a trait.
+            let text = src0.as_bytes();
+            let start = dep.map_or(0, |dep| dep.at);
+            let mut aliases = FxSet::default();
+            for at in memchr::memmem::find_iter(&text[start..], b"use") {
+                let at = at + start;
+                if text.get(at + 3).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') { continue; }
+                let tokens = src0_all_toks();
+                let k = tokens.partition_point(|token| token.1 < at);
+                if k == 0 || tokens.get(k) != Some(&(0, at, at + 3)) { continue; }
+                let (_, a, b) = tokens[k - 1];
+                if &text[a..b] != b"pub" { continue; }
+                for pair in tokens[k + 1..].windows(2) {
+                    let (_, a, b) = pair[0];
+                    let (_, lo, hi) = pair[1];
+                    if &text[a..b] == b";" { break; }
+                    if &text[lo..hi] == b"as" { aliases.insert(src0[a..b].to_owned()); }
+                }
+            }
+            aliases
+        };
+        let Some(dep) = dep else { return scan() };
+        if !dep.whole.text.contains("use") {
+            return FxSet::default();
+        }
+        // Check the first dependency's pub token. A comment or string
+        // spanning the boundary can change how the suffix is tokenized.
+        let start = src0.len() - dep.whole.text.trim_start().len();
+        let tokens = src0_all_toks();
+        let first = tokens.partition_point(|t| t.1 < start);
+        if tokens.get(first) != Some(&(0, start, start + 3)) {
+            return scan();
+        }
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("dependency public use aliases");
+        h.add(&dep.whole.key);
+        let k = h.finish();
+        if let Some(data) = self.get_bytes(k) {
+            let mut r = crate::penc::PRd::new(data);
+            if let Some(aliases) = <FxSet<String> as crate::penc::PEnc>::pdec(&mut r).filter(|_| r.at_end()) {
+                if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && aliases != scan() {
+                    panic!("internal: cached public use aliases differ from the dependencies");
+                }
+                return aliases;
+            }
+        }
+        let aliases = scan();
+        let mut data = Vec::new();
+        crate::penc::PEnc::penc(&aliases, &mut data);
+        self.put(k, data);
+        aliases
     }
 
     /// lexer::root_traits_in of src0: the own part's, then the dependencies' part's (DepPart), kept by the part's key

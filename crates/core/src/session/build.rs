@@ -3386,6 +3386,56 @@ fn builtin_of(name: &str) -> Option<crate::macros::ReexportedBuiltinMacro> {
     })
 }
 
+/// The independent library build holds some of the host graph's job
+/// budget until it exits. Reap it before returning the slots, even if it
+/// failed. The final target build validates its outputs separately.
+struct WorkspaceSeed {
+    pid: i32,
+    jobs: usize,
+}
+
+impl WorkspaceSeed {
+    fn released(&mut self) -> usize {
+        if self.pid > 0 {
+            let mut status = 0;
+            // SAFETY: wait only for the seed child. WNOHANG never blocks.
+            if unsafe { c_waitpid(self.pid, &mut status, 1) } != self.pid {
+                return 0;
+            }
+            self.pid = 0;
+        }
+        self.jobs
+    }
+}
+
+impl Drop for WorkspaceSeed {
+    fn drop(&mut self) {
+        if self.pid > 0 { wait_child(self.pid); }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn library_seed_releases_its_jobs_only_after_exit() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    // This seed cannot exit before the parent closes its pipe. A failed
+    // speculative build also gives its full allocation back to the host.
+    let mut child = Command::new("sh").args(["-c", "read line; exit 1"])
+        .stdin(Stdio::piped()).spawn().unwrap();
+    let mut seed = WorkspaceSeed { pid: child.id() as i32, jobs: 3 };
+    let busy = seed.released();
+    drop(child.stdin.take());
+    assert_eq!(busy, 0);
+    let start = Instant::now();
+    while seed.released() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(seed.pid, 0);
+    assert_eq!(seed.released(), 3);
+}
+
 #[derive(Clone, Copy)]
 enum WorkspaceJob {
     Interface(usize), // index in crates
@@ -6137,13 +6187,6 @@ impl Session {
         if !single_threaded() {
             return self.build_workspace_tracking_errors(crates, out_dir, failed);
         }
-        struct Reap(i32);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                if self.0 > 0 { wait_child(self.0); }
-            }
-        }
-
         let pid = fork_counted();
         if pid == 0 {
             let _exit = ChildExit;
@@ -6162,8 +6205,8 @@ impl Session {
         }
         // Also join the child on error or unwind, before releasing the
         // profile lock. If fork failed the ordinary build does all the work.
-        let _reap = Reap(pid);
-        self.build_workspace_tracking_errors(crates, out_dir, failed)
+        let seed = WorkspaceSeed { pid, jobs: options.jobs };
+        self.build_workspace_tracking_seed(crates, out_dir, failed, Some(seed))
     }
 
     /// Builds a workspace: makes a .o per crate in out_dir (not written if unchanged),
@@ -6176,7 +6219,14 @@ impl Session {
     /// fails. In that case the caller can reuse the fallback decision
     /// while the inputs to the failed compilation are unchanged.
     pub fn build_workspace_tracking_errors(
-        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path, mut failed: Option<&mut Option<WorkspaceInputs>>,
+        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path, failed: Option<&mut Option<WorkspaceInputs>>,
+    ) -> R<WsReport> {
+        self.build_workspace_tracking_seed(crates, out_dir, failed, None)
+    }
+
+    fn build_workspace_tracking_seed(
+        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path,
+        mut failed: Option<&mut Option<WorkspaceInputs>>, seed: Option<WorkspaceSeed>,
     ) -> R<WsReport> {
         if let Some(out) = failed.as_deref_mut() { *out = None; }
         // (wasm32: a crate's object is the parts of the module (write_parts); a bin's "link" writes the module from its
@@ -6186,7 +6236,7 @@ impl Session {
             self.opts.module_writer = Some(write_parts);
         }
         let previous_ctx = std::mem::take(&mut self.ctx);
-        let r = self.build_workspace_in(crates, out_dir, module_writer, failed);
+        let r = self.build_workspace_in(crates, out_dir, module_writer, failed, seed);
         self.opts.module_writer = module_writer;
         // (the crate's context a failed build left: freed aside, or by the exit (drop_later), not before its error is
         // shown)
@@ -6228,7 +6278,10 @@ impl Session {
         std::mem::take(&mut self.ws_table)
     }
 
-    fn build_workspace_in(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path, module_writer: Option<ModuleWriter>, failure_inputs: Option<&mut Option<WorkspaceInputs>>) -> R<WsReport> {
+    fn build_workspace_in(
+        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path, module_writer: Option<ModuleWriter>,
+        failure_inputs: Option<&mut Option<WorkspaceInputs>>, mut seed: Option<WorkspaceSeed>,
+    ) -> R<WsReport> {
         let t0 = now_ns();
         // (a test crate is configured with `test`: in its fingerprint too)
         let with_test: Vec<CrateSpec>;
@@ -7929,13 +7982,18 @@ impl Session {
             // A proc-macro crate here is just a stub. Its worker has
             // already been built. Let the next crate use that slot as
             // soon as the stub finishes, even in a short second batch.
-            let refill = pipelined || stale.len() > par.saturating_mul(2)
+            let refill = pipelined || seed.is_some() || stale.len() > par.saturating_mul(2)
                 || stale.len() > par && stale.iter().any(|(i, _)| crates[*i].proc_macro.is_some());
             let mut builds = 0..stale.len();
             let mut kids = Vec::new();
             let mut failed = None;
             loop {
-                while kids.len() < par && failed.is_none() {
+                // A host build can outlast the speculative target libraries.
+                // Borrow their jobs at the next refill, leaving the session's
+                // own limits and the result order unchanged.
+                let released = seed.as_mut().map_or(0, WorkspaceSeed::released);
+                let limit = par.saturating_add(released / inner);
+                while kids.len() < limit && failed.is_none() {
                     let job = if pipelined {
                         let Some(at) = ready.iter().position(|(_, deps)| deps.iter().all(|&j| !pending[j])) else { break };
                         ready.remove(at).0

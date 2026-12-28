@@ -33,6 +33,30 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn constructor_addresses_are_local_to_each_workspace_library() {
+    let dir = std::env::temp_dir().join(format!("zust_ctor_workspace_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace"), "lib a a.rs\nlib b b.rs\nbin app app.rs a b\n").unwrap();
+    let src = r#"pub struct Pair(pub u32);
+pub fn call(n: u32) -> u32 {
+    let f: fn(u32) -> Pair = Pair;
+    let p = Pair as *const ();
+    assert!(f as *const () == p);
+    f(n).0
+}
+"#;
+    for file in ["a.rs", "b.rs"] { std::fs::write(dir.join(file), src).unwrap(); }
+    std::fs::write(dir.join("app.rs"), r#"fn main() { println!("{} {}", a::call(7), b::call(9)); }"#).unwrap();
+    for _ in 0..2 {
+        let output = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "workspace", "-o", "target"]).current_dir(&dir).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(run(&dir.join("target/app"), &dir, 0), ("7 9\n".to_owned(), String::new(), Some(0)));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_dependency_crate_name_does_not_rename_local_types() {
     let dir = std::env::temp_dir().join(format!("zust_type_name_workspace_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -803,6 +827,13 @@ pub use api::*;
     let error = build("mod other { use facade::Hint; }").unwrap_err();
     assert!(error.contains("no method named `explain`"), "{error}");
     build("use facade::Hint as _;").unwrap();
+    assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
+    // Changing the dependency must invalidate the alias candidates.
+    std::fs::write(dir.join("facade.rs"), "pub mod empty {} // pub use detail::Explain as Advice;\n").unwrap();
+    let error = build("use facade::*;").unwrap_err();
+    assert!(error.contains("no method named `explain`"), "{error}");
+    std::fs::write(dir.join("facade.rs"), "pub use detail::Explain as Advice;\n").unwrap();
+    build("use facade::Advice;").unwrap();
     assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
     let _ = std::fs::remove_dir_all(dir);
 }
