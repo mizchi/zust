@@ -4024,6 +4024,35 @@ fn callbacks_can_copy_fields_but_keep_borrows_of_the_cursor() {
 }
 
 #[test]
+fn owned_generic_results_keep_loans_inside_the_argument() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/owned_generic_result.rs");
+    let shared = source.replace("&mut ", "&");
+    for src in [source, shared.as_str()] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for call in ["take(p)", "let out = take(p); out"] {
+        let leak = "struct Out<T>(T);
+            fn take<T: Clone>(p: &mut T) -> Out<T> { Out(p.clone()) }
+            fn bad<'a>() -> Out<&'a str> {
+                let owner = String::from(\"ok\");
+                let p = &mut owner.as_str();
+                CALL
+            }
+            fn main() { println!(\"{}\", bad().0); }".replace("CALL", call);
+        for src in [&leak, &leak.replace("&mut ", "&")] {
+            let ds = check(src);
+            assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("owner")), "{ds:?}");
+        }
+    }
+    let ds = check("struct View<'a, T>(&'a T);
+        fn view<T>(p: &mut T) -> View<'_, T> { View(p) }
+        fn main() { let mut x = 5; let p = &mut x; let v = view(p); x = 9; println!(\"{}\", v.0); }");
+    assert!(ds.iter().any(|d| d.msg.contains("E0506")), "{ds:?}");
+}
+
+#[test]
 fn owned_method_results_preserve_referent_borrows() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     let source = include_str!("acg/owned_method_projection.rs");
