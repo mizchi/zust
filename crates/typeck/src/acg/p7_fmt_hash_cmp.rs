@@ -2429,7 +2429,18 @@ impl Cx<'_> {
         let (av, at) = self.operand(arg, Some(want), true)?;
         let Some(av) = av else { return Ok(Some((None, Ty::Never))) };
         let (aa, at2) = self.ord_addr(av, at);
-        if !matches!(at, Ty::Ref(..)) || at2 != rt {
+        // (a type parameter against what its bound names, `x.partial_cmp(&y)` with `T: PartialOrd<U>`)
+        let by_bound = || {
+            name == "partial_cmp"
+                && self.env_rigid
+                && match rt {
+                    Ty::Struct(s) if let Some(bounds) = self.prog.structs[s as usize].placeholder.as_deref() => {
+                        self.placeholder_order_rhs(bounds, Some(at2)).is_some()
+                    }
+                    _ => self.ph_cmp_bound(rt, at2, trait_name),
+                }
+        };
+        if !matches!(at, Ty::Ref(..)) || at2 != rt && !by_bound() {
             return err(
                 SP,
                 format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(at)),

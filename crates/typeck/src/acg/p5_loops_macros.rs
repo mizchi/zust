@@ -5007,7 +5007,7 @@ impl Cx<'_> {
             }
             for b in bs {
                 let head = b.split('<').next().unwrap_or(b).trim();
-                let key = self.prog.traits.keys().find(|k| *k == head || k.rsplit("__").next() == head.rsplit("::").next()).cloned();
+                let key = self.prog.traits.keys().find(|k| *k == head || crate::lexer::unhoisted(k).rsplit("__").next() == head.rsplit("::").next().map(crate::lexer::unhoisted)).cloned();
                 let Some(key) = key else { continue };
                 for ((t, a), abs) in &self.prog.assoc_bounds {
                     if *t == key && abs.iter().any(|ab| self.prog.bound_implies(ab, &[&tr], false, 0)) {
@@ -5030,7 +5030,8 @@ impl Cx<'_> {
         if name.starts_with("__") {
             return name;
         }
-        let tail = |n: &str| n.rsplit_once("__").map_or(n, |(_, t)| t).to_string();
+        let name = crate::lexer::unhoisted(&name).to_string();
+        let tail = |n: &str| crate::lexer::unhoisted(n).rsplit_once("__").map_or(n, |(_, t)| t).to_string();
         let short = tail(&name);
         let shared = short != name
             && self.prog.names[..(self.prog.prelude_from as usize).min(self.prog.names.len())]
@@ -5803,6 +5804,14 @@ impl Cx<'_> {
     }
 
     pub(crate) fn path_value(&mut self, e: &Expr, _expected: Option<Ty>) -> R<V> {
+        let _place = if self.prog.body_traits.is_empty() { None } else { self.call_place(super::borrowck::pos(e)) };
+        // (`let f = S::mk;` outside the block that declares the trait whose `mk` it is)
+        if _place.is_some() && let Expr::Path(None, path) = e && path.segs.len() == 2
+            && let Some(id) = self.prog.fn_by_p(&PPath::of(path), self.self_sid)
+            && let Some(message) = self.body_trait_out_of_scope(id, None, path.pos)
+        {
+            return err(path.pos, message);
+        }
         let Expr::Path(q, p) = e else { unreachable!() };
         if q.is_none() && matches!(p.segs.as_slice(), [.., _, member] if member.name == "from")
             && self.prog.disambiguate_numeric_from

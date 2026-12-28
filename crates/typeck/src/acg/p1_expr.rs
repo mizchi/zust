@@ -10924,6 +10924,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn call(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+        let _place = if self.prog.body_traits.is_empty() { None } else { self.call_place(super::borrowck::pos(c)) };
         if crate::acg::infer_fallback()
             && let Expr::Call(f, _) = c
         {
@@ -13881,7 +13882,9 @@ impl Cx<'_> {
             }
             let Some(trait_name) = sig.impl_trait.as_deref() else { return false };
             let trait_name = trait_name.split('<').next().unwrap_or(trait_name).trim();
-            if sig.generics.is_empty() && self.prog.user_traits.contains(trait_name) && self.prog.associated_trait_in_scope(trait_name) {
+            if sig.generics.is_empty() && self.prog.user_traits.contains(trait_name) && self.prog.associated_trait_in_scope(trait_name)
+                && !self.prog.body_method_hidden(id)
+            {
                 ambiguous |= first_trait.is_some_and(|first| first != trait_name);
                 first_trait = Some(trait_name);
             }

@@ -142,7 +142,8 @@ impl Cx<'_> {
                 }
                 let ctors = self.ctors(t);
                 let heads: Vec<usize> = rs.iter().filter_map(|r| if let N::Ctor(c, _) = &r[0] { Some(*c) } else { None }).collect();
-                let live = |cs: &Vec<(String, Vec<Ty>)>, c: usize| cs[c].1.iter().all(|&f| self.inhabited(f, 0));
+                // (through a reference, as in useful: `_` of a `&S` may match whatever S holds)
+                let live = |cs: &Vec<(String, Vec<Ty>)>, c: usize| matches!(t, Ty::Ref(..)) || cs[c].1.iter().all(|&f| self.inhabited(f, 0));
                 match &ctors {
                     Some(cs) if (0..cs.len()).all(|c| heads.contains(&c) || !live(cs, c)) => {
                         for (ci, (_, fts)) in cs.iter().enumerate() {
@@ -362,9 +363,10 @@ impl Cx<'_> {
         }
         match t {
             Ty::Never => false,
+            Ty::Array(element, count) => count == 0 || count >= crate::types::CONST_LEN_BASE || self.inhabited(*element, depth + 1),
             Ty::Struct(sid) => {
                 let sd = &self.prog.structs[sid as usize];
-                if sd.symbolic {
+                if sd.symbolic || self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
                     return true;
                 }
                 if sd.is_enum {

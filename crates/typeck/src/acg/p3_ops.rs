@@ -1998,7 +1998,7 @@ impl Cx<'_> {
 
     /// An explicit PartialOrd bound matching `want`, or a unique RHS type for inference.
     #[cold]
-    fn placeholder_order_rhs(&self, bounds: &[String], want: Option<Ty>) -> Option<Ty> {
+    pub(crate) fn placeholder_order_rhs(&self, bounds: &[String], want: Option<Ty>) -> Option<Ty> {
         let mut found = None;
         for bound in bounds {
             if let Some((name, args)) = crate::ast_summary::bound_args(bound)

@@ -770,14 +770,30 @@ pub fn display_ty(p: &Program, t: Ty) -> String {
     display_name(&out)
 }
 
-/// The name of an item hoisted out of a fn body as it is written, without the `__h<N>` of each block it was moved out of
-/// (`S__h0`: `S`)
-pub fn unhoisted(name: &str) -> &str {
-    let mut name = name;
-    while let Some((written, _)) = name.rsplit_once("__h").filter(|(w, n)| !w.is_empty() && !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) {
-        name = written;
+pub use crate::lexer::unhoisted;
+
+/// A message with the names of the items hoisted out of fn bodies as they are written (unhoisted), if it has any
+pub fn unhoisted_msg(msg: String) -> String {
+    if !msg.contains("__h") {
+        return msg;
     }
-    name
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg.as_str();
+    while let Some(i) = rest.find("__h") {
+        let digits = rest[i + 3..].bytes().take_while(u8::is_ascii_digit).count();
+        let mut end = i + 3 + digits;
+        // (`K__h0_`: a suffix the source has already is made longer, lexer::hoist_parts_at)
+        let more = rest[end..].bytes().take_while(|&c| c == b'_').count();
+        if digits > 0 && !rest[end + more..].starts_with(|c: char| c.is_alphanumeric()) {
+            end += more;
+        }
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let named = digits > 0 && rest[..i].ends_with(word) && (!rest[end..].starts_with(word) || rest[end..].starts_with("__"));
+        out.push_str(&rest[..if named { i } else { end }]);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A name without the module path zustc flattens it into (`a__b__Hidden`: `Hidden`) and its marks (`#`, `__u_`)

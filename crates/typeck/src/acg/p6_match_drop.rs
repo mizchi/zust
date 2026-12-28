@@ -1464,7 +1464,7 @@ impl Cx<'_> {
         let tail = |s: &str| -> String {
             let s = s.split('<').next().unwrap_or(s).trim();
             let s = s.rsplit("::").next().unwrap_or(s);
-            s.rsplit("__").next().unwrap_or(s).to_string()
+            crate::lexer::unhoisted(s).rsplit("__").next().unwrap_or(s).to_string()
         };
         let written = tail(&t.name);
         let depends = |c: u32| self.prog.const_generics.get(&c).is_some_and(|g| g.init_uses_params || g.value_ty.is_some());
@@ -2029,7 +2029,7 @@ impl Cx<'_> {
         // (a lowercase enum's variants the `use`s bring are known one by one (imported_variants): `use color::red as renamed;`
         // brings no `red`, so a `red` arm is still a binding)
         // (by the enum's own name, not a crate's flattened prefix: `cc__boundary__Boundary` is no lowercase enum)
-        let lower = name.rsplit("__").next().unwrap_or(name).starts_with(|c: char| c.is_ascii_lowercase());
+        let lower = crate::lexer::unhoisted(name).rsplit("__").next().unwrap_or(name).starts_with(|c: char| c.is_ascii_lowercase());
         // (a crate's enum under its flattened name, `cc__boundary__Boundary`, which a `use Boundary::*;` in a fn body
         // names by its own: convert_case's `Boundary::matches`)
         let named = |u: &String| u == name || name.strip_suffix(u.as_str()).is_some_and(|h| h.ends_with("__"));

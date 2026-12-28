@@ -435,7 +435,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
             return None;
         }
         let sn = impl_self(h)?;
-        if sn.contains("__") {
+        if crate::lexer::unhoisted(sn).contains("__") {
             return None;
         }
         // (the self type's dead_code level reaches its impls)
@@ -521,7 +521,7 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
         let name = word(k + 1);
         let a = attrs_of(ii);
         let public = (0..k).any(|j| item_of[j] == ii && word(j) == "pub");
-        if name.is_empty() || name.contains("__") || name.starts_with('_') || skip_attr(a) || public && kw != "struct" {
+        if name.is_empty() || crate::lexer::unhoisted(name).contains("__") || name.starts_with('_') || skip_attr(a) || public && kw != "struct" {
             continue;
         }
         let ds = derives(a);

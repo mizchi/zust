@@ -1307,8 +1307,9 @@ fn written_at(src: &str, src0: &str, l0: &[usize], it: &SrcItem, o: usize) -> Op
 }
 
 /// The first of the lints where it is denied, in the crate's own items: `line:col: message`. `own0`: the crate's own
-/// text as written, at `offset` in src0
-pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[SrcItem], own_lines: usize, edition: u16, spans: Option<&crate::macro_spans::MacroSpans>) -> Option<String> {
+/// text as written, at `offset` in src0. `fixes`: SrcMap::sorted_fixes, whose shifts the column has, as src's are
+#[allow(clippy::too_many_arguments)]
+pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[SrcItem], own_lines: usize, edition: u16, spans: Option<&crate::macro_spans::MacroSpans>, fixes: &[(u32, u32, i32)]) -> Option<String> {
     let scopes: Vec<Option<Scope>> = LINTS.iter().map(|&l| Scope::new(own0, offset, l)).collect();
     if scopes.iter().all(Option::is_none) {
         return None;
@@ -1327,7 +1328,8 @@ pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[S
         match written_at(src, src0, &l0, it, o) {
             Some(p) => {
                 let line = l0.partition_point(|&s| s <= p);
-                format!("{line}:{}: {msg}", src0[l0[line - 1]..p].chars().count() + 1)
+                let col = crate::srcmap::lowered_col(fixes, line as u32, src0[l0[line - 1]..p].chars().count() as u32);
+                format!("{line}:{}: {msg}", col + 1)
             }
             None => {
                 let abs = it.start + o;

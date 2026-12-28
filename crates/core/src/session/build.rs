@@ -582,9 +582,10 @@ impl Session {
         let mut mismatches = Vec::new();
         super::const_literal_errors(&a, src, &mut mismatches);
         if !mismatches.is_empty() { return Err(mismatches.join("\n")); }
-        let obj = self.compile_object(&a, src, &mut rep, Some(tm), editable).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
+        let obj = self.compile_object(&a, src, &mut rep, Some(tm), editable)
+            .map_err(|e| build_const_err(super::unhoist_err(&a, self.written_err(src, &a.src, e)), src, &a))?;
         if let Some(e) = &a.late_err {
-            return Err(super::unhoist_err(&a, e.clone()));
+            return Err(super::unhoist_err(&a, self.written_err(src, &a.src, e.clone())));
         }
         tm.lap("object", format!("{} bytes", obj.len()));
         rep.object_bytes = obj.len();
@@ -5820,7 +5821,7 @@ impl Session {
             if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
                 eprintln!("crate `{name}`: checked again with every dependency body");
                 for d in diags.iter().take(5) {
-                    eprintln!("  {}", self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
+                    eprintln!("  {}", self.ctx.map.relocate_written_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
                 }
             }
             // (the bodies left out near those diagnostics, by the left-out text's lines: kept by the next checks if the
@@ -5857,7 +5858,7 @@ impl Session {
         self.disk_check = crate::build_cache::BuildCache::empty();
         // (a program's type renamed against the prelude's: its own name, as zustc shows it; in the message only, not
         // in the file's path)
-        let out = diags.iter().map(|d| self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")), &src)).collect();
+        let out = diags.iter().map(|d| self.ctx.map.relocate_written_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")), &src)).collect();
         // (its types at their files' places, as its errors are put)
         if self.record_types {
             let map = &self.ctx.map;

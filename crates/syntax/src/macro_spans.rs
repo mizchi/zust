@@ -281,13 +281,16 @@ fn rewrite_locations(locations: &mut Locations, edits: &[(usize, usize, usize)])
     *locations = rewritten_locations(locations, edits);
 }
 
-/// rewrite_locations, into a new list
+/// rewrite_locations, into a new list. Text put in the place of a token (a name changed) is at the token's place
 fn rewritten_locations(locations: &[(usize, u32, u32)], edits: &[(usize, usize, usize)]) -> Locations {
     let mut out = Vec::with_capacity(locations.len());
     let (mut index, mut old, mut new) = (0, 0, 0);
     for &(start, end, len) in edits {
         let stop = index + locations[index..].partition_point(|&(at, _, _)| at < start);
         out.extend(locations[index..stop].iter().map(|&(at, line, col)| (new + at - old, line, col)));
+        if len > 0 && start < end && let Some(&(_, line, col)) = locations.get(stop).filter(|l| l.0 == start) {
+            out.push((new + start - old, line, col));
+        }
         index = stop + locations[stop..].partition_point(|&(at, _, _)| at < end);
         new += start - old + len;
         old = end;

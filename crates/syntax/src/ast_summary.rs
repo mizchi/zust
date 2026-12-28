@@ -1762,9 +1762,10 @@ fn may_hide_lifetimes(t: &PTy) -> bool {
             // (a module's item flattened with its path, `parse__Cursor`: its own name decides. A name of the program's
             //  own with `__` in it, `Foo__bar`, is not one: the part after `__` of a flattened type is its name, which
             //  starts with a capital letter)
-            let base = match s.name.rsplit_once("__") {
+            let written = crate::lexer::unhoisted(&s.name);
+            let base = match written.rsplit_once("__") {
                 Some((_, n)) if n.starts_with(|c: char| c.is_ascii_uppercase()) => n,
-                _ => s.name.as_str(),
+                _ => written,
             };
             let std = matches!(base, "String" | "Vec" | "Box" | "Option" | "Result" | "Rc" | "Arc" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "str" | "Self")
                 || base.chars().next().is_some_and(|c| c.is_ascii_lowercase());

@@ -1112,7 +1112,10 @@ impl Cx<'_> {
         let pm = std::mem::replace(&mut self.bk.place_mut, false);
         let took0 = self.rg.last_took.take();
         let kept0 = self.keep.len();
+        let around = std::mem::replace(&mut self.method_at, if self.prog.body_traits.is_empty() { SP } else { super::borrowck::pos(e) });
+        let _place = self.call_place(self.method_at);
         let r = self.method_call_inner(e, expected);
+        self.method_at = around;
         self.bk.place_mut = pm;
         // (lowered as another method call (`(&*x).m()`): its tree is this one's)
         self.rg_alias_lowered(e, took0, kept0, r.as_ref().ok().map(|v| v.1));
@@ -2129,8 +2132,8 @@ impl Cx<'_> {
             };
             let tr = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim());
             // (not an impl whose bounds surely fail of the receiver, `impl<T: Clone> A for W<T>` at a `W<N>`: rustc's
-            // probe passes over it, and B's method of the name is the only one)
-            if self.prog.impl_bounds_surely_fail(c, base) {
+            // probe passes over it, and B's method of the name is the only one. Nor one of a trait of another block)
+            if self.prog.impl_bounds_surely_fail(c, base) || self.prog.body_method_hidden(c) {
                 continue;
             }
             explicit.extend(tr);
@@ -2140,7 +2143,7 @@ impl Cx<'_> {
             add(&mut st, i, tr);
         }
         for (tr, ds) in &self.prog.traits {
-            if explicit.contains(&tr.as_str()) {
+            if explicit.contains(&tr.as_str()) || !self.prog.body_traits.is_empty() && self.prog.body_trait_hidden(tr, None) {
                 continue;
             }
             let Some(d) = ds.iter().copied().find(|&d| {
@@ -6015,9 +6018,9 @@ impl Cx<'_> {
                 Some(Ty::Struct(sid)) => self.prog.self_method(sid, method).is_some(),
                 Some(t @ Ty::Fn(_)) => self.prog.prim_method(t, method).is_some_and(|id| id != bid),
                 _ => false,
-            } || matches!(pt, Some(Ty::Ref(_, i)) if (prim(*i) || *i == Ty::Str) && self.prog.index.contains_key(&format!("{}::__ref_{method}", self.prog.tn(*i))))
+            } || matches!(pt, Some(Ty::Ref(_, i)) if (prim(*i) || *i == Ty::Str) && self.prog.indexed(&format!("{}::__ref_{method}", self.prog.tn(*i))).is_some())
                 // (and a number's own impl, `impl MaybeIntoWasmAbi for u32` beside `impl<T: OptionIntoWasmAbi> .. for T`)
-                || pt.is_some_and(|t| prim(t) && self.prog.index.get(&format!("{}::{method}", self.prog.tn(t))).is_some_and(|&i| i != bid));
+                || pt.is_some_and(|t| prim(t) && self.prog.indexed(&format!("{}::{method}", self.prog.tn(t))).is_some_and(|i| i != bid));
             // (`()`, and what is behind a reference (a `Box` too: Self is the box, before the deref to what it
             // holds), when the impl's bounds hold of it: `impl<T: ?Sized> FutureExt for T where T: Future` is not
             // `()`'s)
@@ -11719,7 +11722,7 @@ impl Cx<'_> {
         let lookup = |pre: &str| -> Option<u32> {
             match x {
                 Ty::Struct(sid) => self.prog.method(sid, &format!("{pre}{method}")),
-                it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => self.prog.index.get(&format!("{}::{pre}{method}", self.prog.tn(it))).copied(),
+                it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => self.prog.indexed(&format!("{}::{pre}{method}", self.prog.tn(it))),
                 _ => None,
             }
         };
@@ -12068,10 +12071,10 @@ impl Cx<'_> {
             };
             if !overridden && (named.is_some() || !self.own_method_at(*inner, t, method)) {
                 let visible = |tr: &str| {
-                    let short = tr.rsplit("__").next();
+                    let short = crate::lexer::unhoisted(tr).rsplit("__").next();
                     self.traits_in_scope().is_none_or(|scope| {
                         scope.iter().any(|name| name == tr)
-                            || !scope.iter().any(|name| name.rsplit("__").next() == short)
+                            || !scope.iter().any(|name| crate::lexer::unhoisted(name).rsplit("__").next() == short)
                     })
                         && !self.prog.ref_trait_hidden(tr)
                 };
@@ -12124,7 +12127,7 @@ impl Cx<'_> {
                 match **inner2 {
                     Ty::Struct(sid) => self.prog.method(sid, &format!("{pre}{method}")),
                     it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => {
-                        self.prog.index.get(&format!("{}::{pre}{method}", self.prog.tn(it))).copied()
+                        self.prog.indexed(&format!("{}::{pre}{method}", self.prog.tn(it)))
                     }
                     _ => None,
                 }
@@ -12245,12 +12248,12 @@ impl Cx<'_> {
                 Ty::Struct(sid) => self.prog.method(sid, &format!("__ref_{method}")).map(|id| self.prog.names[id as usize].clone()),
                 it if it.is_int() || it.is_float() || matches!(it, Ty::Bool | Ty::Char | Ty::Str) => {
                     let f = format!("{}::__ref_{method}", self.prog.tn(it));
-                    self.prog.index.contains_key(&f).then_some(f)
+                    self.prog.indexed(&f).map(|_| f)
                 }
                 _ => None,
             };
             if let Some(f) = f {
-                if let Some(&id0) = self.prog.index.get(&f) {
+                if let Some(id0) = self.prog.indexed(&f) {
                     // (a named trait's impl among the overloads: `impl Other for &X` and `impl PartialEq for &X`)
                     // (that trait's impl for this receiver: `impl PartialEq for &TX<u8>` and `.. for &TX<u16>` share the
                     // group)
@@ -12273,7 +12276,8 @@ impl Cx<'_> {
                         _ if let Some(visible) = self.traits_in_scope()
                             && let Some(group) = self.prog.overloads.get(&f) => {
                             let mut applicable = group.iter().copied().filter(|&id| {
-                                fits(id) && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| visible.iter().any(|t| t == tr))
+                                fits(id) && !self.prog.body_method_hidden(id)
+                                    && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| visible.iter().any(|t| t == tr))
                             });
                             match (applicable.next(), applicable.next()) {
                                 (Some(id), None) => id,
@@ -16526,6 +16530,14 @@ impl Cx<'_> {
         } else {
             cands
         };
+        // (nor a method of a trait declared in a block that the call is not in: rustc has it in scope in the block only)
+        let of_block: Vec<u32>;
+        let cands = if self.explicit_trait.is_none() && !self.prog.body_traits.is_empty() && cands.iter().any(|&c| self.prog.body_method_hidden(c)) {
+            of_block = cands.iter().copied().filter(|&c| !self.prog.body_method_hidden(c)).collect();
+            if of_block.is_empty() { cands } else { &of_block }
+        } else {
+            cands
+        };
         // (in the prelude's code not the methods of the program's own of the name, which self_method_at passed over)
         let seen: Vec<u32>;
         let cands = if !self.user_code && cands.iter().any(|&c| self.prog.unseen_in_prelude(c)) {
@@ -17288,8 +17300,8 @@ impl Cx<'_> {
     /// of its `impl<T: WasmPrimitive> WasmAbi for T`, beside futures-core's two `Sealed` in js-sys's program)
     pub(crate) fn scope_shows(scope: &[String], tr: &str) -> bool {
         scope.iter().any(|name| name == tr) || {
-            let short = tr.rsplit("__").next();
-            !scope.iter().any(|name| name.rsplit("__").next() == short)
+            let short = crate::lexer::unhoisted(tr).rsplit("__").next();
+            !scope.iter().any(|name| crate::lexer::unhoisted(name).rsplit("__").next() == short)
         }
     }
 
@@ -17901,6 +17913,50 @@ impl Cx<'_> {
         Some(self.at(written_start(arg), format!("type mismatch resolving `<{} as IntoIterator>::Item == {}` (E0271)", shown(at), shown(want))))
     }
 
+    /// Program::call_place_guard for a call at `at`, where the program declares traits in blocks
+    #[inline]
+    pub(crate) fn call_place(&self, at: Sp) -> Option<crate::program::CallPlaceGuard> {
+        (!self.prog.body_traits.is_empty() && self.user_code && at.line != 0).then(|| {
+            let (line, column) = self.origin.scope_pos(at);
+            self.prog.call_place_guard(line, column.saturating_sub(1))
+        })
+    }
+
+    /// The E0599 of a call of fn id, of a trait that the program declares in a fn's body or another block
+    /// (Program::body_traits), at a place outside the block: rustc has the trait in scope in it only, whatever its impls
+    /// are for
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn body_trait_out_of_scope(&self, id: u32, recv: Option<Ty>, span: Sp) -> Option<String> {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let tr = sig.impl_trait.as_deref().or(sig.trait_of.as_deref())?;
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        if !prog.body_traits.contains_key(tr) {
+            return None;
+        }
+        // (a call with no place: whether the item it is in has the trait's block)
+        let at = (span.line != 0).then(|| {
+            let (line, column) = self.origin.scope_pos(span);
+            prog.trait_import_position(line, column.saturating_sub(1))
+        });
+        if !prog.body_trait_hidden(tr, at) {
+            return None;
+        }
+        let name = prog.names[id as usize].path_tail().unwrap_or("").split('#').next().unwrap_or("");
+        let ty = recv.map(|t| self.strip_refs(t)).or(sig.self_ty);
+        let kind = match ty {
+            Some(Ty::Struct(sid)) if prog.structs[sid as usize].is_enum => "enum",
+            Some(Ty::Struct(_) | Ty::Box(_)) => "struct",
+            Some(Ty::Array(..)) => "array",
+            Some(Ty::Slice(_)) => "slice",
+            _ => "type",
+        };
+        let what = if recv.is_some() { "method" } else { "associated function or constant" };
+        let of = ty.map(|t| format!(" for {kind} `{}`", prog.tn(t))).unwrap_or_default();
+        Some(format!("no {what} named `{name}` found{of} in the current scope (E0599)"))
+    }
+
     fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: Option<(StackSlot, &[(Value, Ty)])>, moved_field: Option<StackSlot>, inferred: Option<Box<crate::ast_infer::OpaqueCallTypes>>, alias_owner: Option<(Ty, usize)>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
@@ -17933,6 +17989,12 @@ impl Cx<'_> {
         {
             let n = self.prog.names[id as usize].path_tail().unwrap_or("").split('#').next().unwrap_or("");
             return err(span, format!("call to unsafe function `{n}` is unsafe and requires unsafe block (E0133)"));
+        }
+        if self.user_code && !self.prog.body_traits.is_empty() {
+            let at = [span, rg_sp].into_iter().find(|sp| sp.line != 0).unwrap_or(if recv.is_some() { self.method_at } else { SP });
+            if let Some(message) = self.body_trait_out_of_scope(id, recv.map(|r| r.1), at) {
+                return err(span, message);
+            }
         }
         // (a callee with a where clause no region proves (`where for<'b> &'b (): 'a`, SigSyn::hr_outlives))
         if !self.prog.hr_outlives.is_empty() && self.user_code {
@@ -22298,6 +22360,8 @@ impl Cx<'_> {
         }
         let candidates = prog.blanket_all.get(method).map_or(std::slice::from_ref(&first), Vec::as_slice);
         let visible = self.traits_in_scope();
+        let (line, column) = self.origin.scope_pos(pos);
+        let at = prog.trait_import_position(line, column.saturating_sub(1));
         // (in a generic fn's instance, a receiver of a parameter's type whose bound names one of the traits: that
         // trait's, as rustc's probe takes a where clause's method before a blanket impl's of another trait in scope,
         // lzma-rust2's `reader.read_u8()` of `R: Read + ByteReader` beside `impl<T: Read> RangeReader for T`)
@@ -22321,7 +22385,7 @@ impl Cx<'_> {
                 let Some(owner) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { continue };
                 let tr = owner.split('<').next().unwrap_or(owner).trim();
                 if !named.map_or_else(
-                    || prog.associated_trait_in_scope(tr)
+                    || !prog.body_trait_hidden(tr, Some(at))
                         && !prog.dyn_blanket_trait_hidden(tr)
                         && visible.is_none_or(|scope| scope.iter().any(|name| name == tr)
                             || !prog.trait_scopes.iter().any(|(_, _, names)| names.iter().any(|name| name == tr))),
@@ -22860,8 +22924,8 @@ impl Cx<'_> {
         let visible = |tr: &str| {
             scope.is_none_or(|names| {
                 names.iter().any(|name| name == tr) || {
-                    let short = tr.rsplit("__").next();
-                    !names.iter().any(|name| name.rsplit("__").next() == short)
+                    let short = crate::lexer::unhoisted(tr).rsplit("__").next();
+                    !names.iter().any(|name| crate::lexer::unhoisted(name).rsplit("__").next() == short)
                 }
             }) && (!slice || !self.prog.ref_trait_hidden(tr))
         };

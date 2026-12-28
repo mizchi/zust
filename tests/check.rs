@@ -28206,3 +28206,105 @@ fn an_import_of_a_std_trait_is_not_one_of_another_trait_of_its_name() {
     let errors = check(both);
     assert!(errors.iter().any(|e| e.line == 8 && e.msg.contains("(E0034)")), "{errors:?}");
 }
+
+
+/// The type errors of the items written in the bodies of fns: each at rustc's line and column, as `zustc check` and the
+/// build give it
+#[test]
+fn the_items_of_a_fn_body_are_checked_where_they_are_written() {
+    let programs = [
+        ("fn main() {\n    fn inner() -> u8 { \"a\" }\n    inner();\n}\n", 2, 24, "mismatched types"),
+        ("fn main() { fn inner() { let x = String::new(); drop(x); drop(x); } inner(); }\n", 1, 63, "use of moved value: `x`"),
+        ("fn main() {\n    struct P { v: u8 }\n    impl P { fn get(&self) -> u8 { self.w } }\n    P { v: 1 }.get();\n}\n", 3, 41, "no field `w`"),
+        ("fn main() {\n    trait T { fn t(&self) -> u8; }\n    impl T for u8 { fn t(&self) -> u8 { let r: &str = *self; 1 } }\n    1u8.t();\n}\n", 3, 55, "mismatched types"),
+        ("fn main() {\n    {\n        const N: u8 = \"a\";\n        N;\n    }\n}\n", 3, 23, "mismatched types"),
+        ("struct A;\nfn main() {\n    let f = || { fn g(a: &A) { let b = *a; } g(&A) };\n    f();\n}\n", 3, 40, "cannot move out of `*a`"),
+        ("mod m {\n    pub fn f() {\n        fn g(n: u8) -> u8 { n }\n        g();\n    }\n}\nfn main() { m::f(); }\n", 4, 9, "takes 1 argument"),
+    ];
+    for (source, line, column, message) in programs {
+        let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+        let first = errors.first().unwrap_or_else(|| panic!("{source}"));
+        assert!((first.line, first.col) == (line, column) && first.msg.contains(message), "{source}{errors:?}");
+        assert!(!first.msg.contains("__h"), "{errors:?}");
+    }
+}
+
+/// An item of a block is in scope in the block only: rustc's error where it is used outside
+#[test]
+fn an_item_of_a_block_is_out_of_scope_outside_it() {
+    let items = [
+        ("const IT: u8 = 1;", "IT", "cannot find value `IT`"),
+        ("static IT: u8 = 1;", "IT", "cannot find value `IT`"),
+        ("fn it() -> u8 { 1 }", "it()", "cannot find value `it`"),
+        ("struct It(u8);", "It(1).0", "`It`"),
+        ("enum It { A }", "It::A as u8", "`It::A`"),
+        ("trait It { fn it(&self) -> u8 { 1 } } impl It for u8 {}", "1u8.it()", "no method `it`"),
+        ("trait It { fn it() -> u8 { 1 } } impl It for S {}", "S::it()", "`S::it`"),
+        ("impl It for S { fn it(&self) -> u8 { 1 } } trait It { fn it(&self) -> u8; }", "S.it()", "named `it`"),
+    ];
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (item, used, message) in items {
+        let inside = format!("#![allow(unused)]\nstruct S;\nfn main() {{\n    {{\n        {item}\n        {used};\n    }}\n}}\n");
+        let errors = check(&inside);
+        assert!(errors.is_empty(), "{inside}{errors:?}");
+        for outside in [
+            format!("#![allow(unused)]\nstruct S;\nfn main() {{\n    {{\n        {item}\n    }}\n    {used};\n}}\n"),
+            format!("#![allow(unused)]\nstruct S;\nfn f() {{\n    {item}\n}}\nfn main() {{\n    {used};\n}}\n"),
+        ] {
+            let errors = check(&outside);
+            assert!(errors.iter().any(|e| e.line == 7 && e.msg.contains(message)), "{outside}{errors:?}");
+        }
+    }
+}
+
+/// Of two blocks' traits that give a type a method of one name, a call's is its own block's: neither E0034 nor the
+/// other's method; with both blocks around it, and with none, rustc's error
+#[test]
+fn a_call_takes_the_trait_of_its_own_block() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = |last: &str| format!("#![allow(unused)]\nstruct S;\nfn main() {{\n    {{ trait A {{ fn t(&self) -> u8; }} impl A for S {{ fn t(&self) -> u8 {{ 1 }} }} let v: u8 = S.t(); }}\n    {{ trait B {{ fn t(&self) -> i32; }} impl B for S {{ fn t(&self) -> i32 {{ 1 }} }} let v: i32 = S.t(); {last} }}\n}}\n");
+    let errors = check(&source(""));
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source("let v: u8 = S.t();"));
+    assert!(errors.iter().any(|e| e.line == 5 && e.msg.contains("expected `u8`, found `i32`")), "{errors:?}");
+    let nested = "#![allow(unused)]\nstruct S;\nfn main() {\n    trait A { fn t(&self) -> u8; }\n    impl A for S { fn t(&self) -> u8 { 1 } }\n    {\n        trait B { fn t(&self) -> u8; }\n        impl B for S { fn t(&self) -> u8 { 1 } }\n        S.t();\n    }\n    S.t();\n}\n";
+    let errors = check(nested);
+    assert!(errors.iter().any(|e| e.line == 9 && e.msg.contains("(E0034)")), "{errors:?}");
+    assert!(!errors.iter().any(|e| e.line == 11), "{errors:?}");
+}
+
+/// A binding that has the name of a `static` of its block (E0530), and the lints of a `static mut`
+#[test]
+fn a_static_of_a_fn_body_is_the_static_its_name_is() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let errors = check("fn main() {\n    static T: i32 = 0;\n    let T = 5;\n    println!(\"{}\", T);\n}\n");
+    assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("(E0530)")), "{errors:?}");
+    // (the name of another block's is a binding's)
+    let errors = check("#![deny(warnings)]\nfn main() {\n    let r = { let t = 5; t };\n    {\n        #[allow(non_upper_case_globals)]\n        static t: i32 = 1;\n        println!(\"{}\", t + r);\n    }\n    let t = 9;\n    println!(\"{}\", t);\n}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check("#![deny(warnings)]\nfn main() {\n    static mut CNT: u8 = 0;\n    unsafe { CNT += 1; }\n}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// An error in what a macro writes with the items of a fn in it is where rustc has it
+#[test]
+fn an_error_beside_the_items_of_an_expansion_keeps_its_place() {
+    let source = "struct A;\nmacro_rules! aaa {\n    ($c:ident) => {{\n        let a = $c;\n    }}\n}\nmacro_rules! sss {\n    () => {\n        fn fff() {\n            static D: A = A;\n            aaa!(D);\n        }\n    };\n}\nsss!();\nfn main() { fff(); }\n";
+    let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(errors.iter().any(|e| (e.line, e.col) == (4, 17) && e.msg.contains("(E0507)")), "{errors:?}");
+}
+
+/// `partial_cmp` of a type parameter takes what its bound names, and nothing else
+#[test]
+fn a_partial_cmp_takes_what_the_bound_names() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = |bound: &str, call: &str| format!("#![allow(unused)]\nfn f<T: PartialOrd{bound}, U, V>(x: T, y: U) {{\n    {call};\n}}\nfn main() {{}}\n");
+    for call in ["x.partial_cmp(&y)", "PartialOrd::partial_cmp(&x, &y)"] {
+        let errors = check(&source("<U>", call));
+        assert!(errors.is_empty(), "{call} {errors:?}");
+        for bound in ["", "<V>"] {
+            let errors = check(&source(bound, call));
+            assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("mismatched types")), "{bound} {call} {errors:?}");
+        }
+    }
+}
