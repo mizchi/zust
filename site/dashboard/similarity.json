@@ -1,6 +1,6 @@
 {
   "date": "2026-12-28",
-  "commit": "142661e6f390aff9884d2cdb954993c56f853f29",
+  "commit": "4067d52d0466ff415e986a230dae6eccf9887bff",
   "env": "Ryzen 7 7700 · Rust 1.101.0 · PGO zago",
   "revision": "8fa7879ac88e80f2c98c00e331f8ad19aa1a33bc",
   "jobs": 4,
@@ -8,187 +8,211 @@
   "runs": [
     {
       "tool": "cargo",
-      "cold": 14966.633732,
+      "cold": 14422.109898,
+      "post_cold": 83.624652,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        80.86783,
-        84.840469,
-        78.493798
+        79.350419,
+        82.533058,
+        78.699767
       ],
-      "noop": 80.86783,
-      "message": 403.639327,
-      "threshold": 504.785533,
-      "undo": 450.966681
+      "noop": 79.350419,
+      "message": 431.983313,
+      "threshold": 436.912182,
+      "undo": 409.538435
     },
     {
       "tool": "zago",
-      "cold": 14811.930573,
+      "cold": 14046.430116,
       "build_scripts": 25,
       "proc_macros": 8,
+      "post_cold": 21.739832,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        21.559047,
-        21.693395,
-        20.297882
+        20.821966,
+        19.913688,
+        21.468166
       ],
-      "noop": 21.559047,
-      "message": 91.782585,
-      "threshold": 359.536257,
-      "undo": 77.615187
+      "noop": 20.821966,
+      "message": 90.912039,
+      "threshold": 373.186346,
+      "undo": 81.731398
     },
     {
       "tool": "zago",
-      "cold": 14705.314959,
+      "cold": 13848.84651,
       "build_scripts": 25,
       "proc_macros": 8,
+      "post_cold": 22.470255,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        21.052163,
-        20.800332,
-        19.976923
+        20.796359,
+        20.044687,
+        20.984592
       ],
-      "noop": 20.800332,
-      "message": 87.556943,
-      "threshold": 366.550056,
-      "undo": 74.738399
+      "noop": 20.796359,
+      "message": 144.16135,
+      "threshold": 373.715738,
+      "undo": 74.775
     },
     {
       "tool": "cargo",
-      "cold": 14137.740547,
+      "cold": 14506.259178,
+      "post_cold": 81.382645,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        77.908041,
-        78.249496,
-        78.798919
+        79.869192,
+        81.294661,
+        82.699337
       ],
-      "noop": 78.249496,
-      "message": 397.265835,
-      "threshold": 401.316103,
-      "undo": 408.444658
+      "noop": 81.294661,
+      "message": 417.757468,
+      "threshold": 437.94544,
+      "undo": 423.41433
     },
     {
       "tool": "cargo",
-      "cold": 14046.197268,
+      "cold": 14350.723432,
+      "post_cold": 80.073989,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        76.071381,
-        75.72561,
-        76.850358
+        78.874409,
+        78.071952,
+        79.97316
       ],
-      "noop": 76.071381,
-      "message": 410.259324,
-      "threshold": 408.865713,
-      "undo": 405.59419
+      "noop": 78.874409,
+      "message": 434.897339,
+      "threshold": 417.843143,
+      "undo": 423.328982
     },
     {
       "tool": "zago",
-      "cold": 14186.612429,
+      "cold": 13951.384648,
       "build_scripts": 25,
       "proc_macros": 8,
+      "post_cold": 20.52259,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        20.581397,
-        20.798904,
-        20.306058
+        20.842548,
+        20.089497,
+        21.216887
       ],
-      "noop": 20.581397,
-      "message": 92.421797,
-      "threshold": 359.080522,
-      "undo": 78.913084
+      "noop": 20.842548,
+      "message": 93.01958,
+      "threshold": 349.670185,
+      "undo": 74.5586
     },
     {
       "tool": "zago",
-      "cold": 14113.900791,
+      "cold": 13770.095035,
       "build_scripts": 25,
       "proc_macros": 8,
+      "post_cold": 20.634032,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        22.099675,
-        21.865208,
-        20.743602
+        20.6086,
+        20.21822,
+        20.411051
       ],
-      "noop": 21.865208,
-      "message": 91.627055,
-      "threshold": 363.088934,
-      "undo": 273.459006
+      "noop": 20.411051,
+      "message": 87.63142,
+      "threshold": 458.524629,
+      "undo": 87.593174
     },
     {
       "tool": "cargo",
-      "cold": 14128.160367,
+      "cold": 14512.411596,
+      "post_cold": 83.452084,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        84.277845,
-        84.864272,
-        78.043511
+        78.982759,
+        79.265688,
+        79.320443
       ],
-      "noop": 84.277845,
-      "message": 414.72781,
-      "threshold": 408.621812,
-      "undo": 421.209159
+      "noop": 79.265688,
+      "message": 415.414809,
+      "threshold": 414.31756,
+      "undo": 413.073793
     },
     {
       "tool": "cargo",
-      "cold": 13996.080994,
+      "cold": 14306.317176,
+      "post_cold": 79.28309,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        80.600435,
-        79.073637,
-        80.238676
+        78.685494,
+        80.231682,
+        79.332081
       ],
-      "noop": 80.238676,
-      "message": 419.918832,
-      "threshold": 412.27624,
-      "undo": 402.352429
+      "noop": 79.332081,
+      "message": 419.118907,
+      "threshold": 426.91942,
+      "undo": 415.335274
     },
     {
       "tool": "zago",
-      "cold": 14019.494253,
+      "cold": 13987.770347,
       "build_scripts": 25,
       "proc_macros": 8,
+      "post_cold": 21.20456,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        21.411574,
-        21.685175,
-        21.562077
+        20.412082,
+        20.950986,
+        20.807116
       ],
-      "noop": 21.562077,
-      "message": 285.881328,
-      "threshold": 360.46995,
-      "undo": 74.627586
+      "noop": 20.807116,
+      "message": 87.894466,
+      "threshold": 363.500911,
+      "undo": 78.069856
     },
     {
       "tool": "zago",
-      "cold": 13989.330577,
+      "cold": 13794.207942,
       "build_scripts": 25,
       "proc_macros": 8,
+      "post_cold": 21.49807,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        20.613759,
-        20.088612,
-        20.096041
+        20.431781,
+        20.369488,
+        20.634503
       ],
-      "noop": 20.096041,
-      "message": 556.069393,
-      "threshold": 358.475965,
-      "undo": 108.019297
+      "noop": 20.431781,
+      "message": 87.116789,
+      "threshold": 377.761899,
+      "undo": 83.496818
     },
     {
       "tool": "cargo",
-      "cold": 14073.267527,
+      "cold": 14493.226479,
+      "post_cold": 80.317197,
+      "post_cold_rebuilt": false,
       "noop_samples": [
-        82.411464,
-        78.661733,
-        79.785587
+        78.501258,
+        79.427143,
+        78.988439
       ],
-      "noop": 79.785587,
-      "message": 416.561683,
-      "threshold": 414.549159,
-      "undo": 408.211236
+      "noop": 78.988439,
+      "message": 419.590438,
+      "threshold": 427.243846,
+      "undo": 429.975476
     }
   ],
   "medians": {
     "cargo": {
-      "cold": 14100.713947,
-      "noop": 80.01213150000001,
-      "message": 412.493567,
-      "threshold": 410.57097650000003,
-      "undo": 408.327947
+      "cold": 14457.6681885,
+      "noop": 79.2988845,
+      "message": 419.3546725,
+      "threshold": 427.081633,
+      "undo": 419.332128
     },
     "zago": {
-      "cold": 14150.25661,
-      "noop": 21.179689500000002,
-      "message": 92.102191,
-      "threshold": 360.00310349999995,
-      "undo": 78.26413550000001
+      "cold": 13900.115579,
+      "noop": 20.8017375,
+      "message": 89.4032525,
+      "threshold": 373.45104200000003,
+      "undo": 79.900627
     }
   }
 }
