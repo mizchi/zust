@@ -10492,10 +10492,13 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                 self.env.insert(n, None);
             }
         }
-        // (what a loop over an array written out gives: `[mk()]`, `&[mk()]`, `[mk()].iter()`)
+        // (what a loop over an array written out gives: `[mk()]`, `&[mk()]`, `[mk()].iter()`; `[mk()].into_iter()`
+        // borrows before the edition 2021)
         fn element(&self, e: &Expr) -> Option<K> {
             let (array, by_ref) = match e {
-                Expr::MethodCall(x, m, _, a, _) if a.is_empty() && matches!(m.as_str(), "iter" | "into_iter") => (&**x, m == "iter"),
+                Expr::MethodCall(x, m, _, a, _) if a.is_empty() && matches!(m.as_str(), "iter" | "into_iter") => {
+                    (&**x, m == "iter" || self.prog.edition_of_fn(self.me) < 2021)
+                }
                 Expr::Ref(false, x) => (&**x, true),
                 e => (e, false),
             };

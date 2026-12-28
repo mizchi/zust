@@ -28470,6 +28470,7 @@ fn a_from_bound_between_two_std_types_is_std_s() {
         ("Arc<[u8]>", "Vec<u8>"), ("Rc<u8>", "Box<u8>"), ("Vec<u8>", "&'static str"), ("Vec<u8>", "[u8; 2]"), ("Vec<u8>", "BinaryHeap<u8>"),
         ("VecDeque<u8>", "Vec<u8>"), ("BTreeMap<u8, u8>", "[(u8, u8); 2]"), ("Option<u8>", "u8"), ("std::cell::RefCell<String>", "String"),
         ("usize", "NonZero<usize>"), ("u32", "std::net::Ipv4Addr"), ("(u8, u8)", "[u8; 2]"), ("[u8; 2]", "(u8, u8)"), ("u64", "u32"),
+        ("String", "&'static String"), ("String", "&'static mut str"), ("[u8; 12]", "(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)"),
     ] {
         let errors = check(to, from);
         assert!(errors.is_empty(), "{to}: From<{from}> {errors:?}");
@@ -28477,7 +28478,8 @@ fn a_from_bound_between_two_std_types_is_std_s() {
     for (to, from) in [
         ("usize", "std::ffi::OsString"), ("usize", "String"), ("bool", "&'static str"), ("String", "Vec<u8>"), ("String", "u8"), ("PathBuf", "char"),
         ("Box<str>", "char"), ("Rc<str>", "Vec<u8>"), ("Vec<String>", "&'static str"), ("Vec<String>", "[u8; 2]"), ("VecDeque<u8>", "&'static [u8]"),
-        ("BTreeMap<u8, u8>", "Vec<(u8, u8)>"), ("Option<u8>", "String"), ("NonZero<u8>", "String"),
+        ("BTreeMap<u8, u8>", "Vec<(u8, u8)>"), ("Option<u8>", "String"), ("NonZero<u8>", "String"), ("String", "&'static mut String"),
+        ("[u8; 13]", "(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)"), ("(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)", "[u8; 13]"),
     ] {
         let errors = check(to, from);
         assert!(errors.iter().any(|e| e.msg.contains("(E0277)") || e.msg.contains("is not satisfied")), "{to}: From<{from}> {errors:?}");
@@ -28527,4 +28529,31 @@ fn a_reborrow_of_a_mutable_slice_is_a_borrow_of_it() {
         let errors = check(body);
         assert!(errors.iter().any(|e| e.msg.contains("borrow")), "{body} {errors:?}");
     }
+}
+
+/// The probe of a method of an impl for a reference: a trait out of scope decides no literal's type, and a `&mut self`
+/// receiver behind a Box stays borrowed while the arguments are evaluated
+#[test]
+fn receivers_of_reference_impls_by_scope_and_behind_a_box() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    let hidden = "mod hidden { pub trait B { fn foo(self) -> u8; } impl B for &u8 { fn foo(self) -> u8 { 1 } } }\n\
+        trait A { fn foo(&self) -> u16; }\nimpl A for u16 { fn foo(&self) -> u16 { 7 } }\nfn main() { let x = 1; let _: u16 = x.foo(); }\n";
+    let errors = check(2021, hidden);
+    assert!(errors.is_empty(), "{errors:?}");
+    let advance = |call: &str| check(2021, &format!(
+        "trait Adv {{ fn advance(&mut self, n: usize); fn left(&self) -> usize; }}\n\
+         impl Adv for &[u8] {{ fn advance(&mut self, n: usize) {{ *self = &self[n..]; }} fn left(&self) -> usize {{ self.len() }} }}\n\
+         fn main() {{ let mut b: Box<&[u8]> = Box::new(&[1, 2, 3]); {call} }}\n"));
+    for call in ["b.advance(1); b.advance(b.left() - 1);", "b.advance({ let n = b.left(); n - 1 }); drop(b);"] {
+        let errors = advance(call);
+        assert!(errors.is_empty(), "{call} {errors:?}");
+    }
+    let errors = advance("b.advance({ drop(b); 0 });");
+    assert!(errors.len() == 1 && errors[0].line == 3 && errors[0].msg.contains("cannot move out of `b` because it is borrowed"), "{errors:?}");
+    // (`[x].into_iter()` borrows before the edition 2021: x is a reference, which is Clone)
+    let array = "fn number() -> impl std::fmt::Debug { 1u8 }\nfn main() { for x in [number()].into_iter() { let _ = x.clone(); } }\n";
+    let errors = check(2018, array);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(2021, array);
+    assert!(errors.len() == 1 && errors[0].msg.contains("no method named `clone`"), "{errors:?}");
 }

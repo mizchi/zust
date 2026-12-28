@@ -22703,7 +22703,7 @@ impl Cx<'_> {
             self.bk.src(borrowck::Src::Local(copied));
             Some(start)
         } else if self.bk_on() {
-            let own = autoref == Some(true) && derefs == 0 && !args.is_empty();
+            let own = (autoref == Some(true) || autoref.is_none() && matches!(t, Some(Ty::Ref(true, _)))) && !args.is_empty();
             Some(self.ref_impl_recv_loans(f, vt, recv_mark, autoref.is_some(), own.then_some(recv)))
         } else {
             None
@@ -22735,7 +22735,7 @@ impl Cx<'_> {
 
     /// The loans of the reference ref_impl_call_at passes for self (type vt), which are what the frame got since
     /// recv_mark: held while the arguments are evaluated (`s.k(&mut v[0])`), and not in the result where it borrows
-    /// nothing of self. A `&mut` one is reserved until the call instead (`own`: the place it is of), as rustc's
+    /// nothing of self. A `&mut` one is reserved until the call instead (`own`: the receiver it is of), as rustc's
     /// two-phase borrow (`buf.advance(buf.remaining())` of `impl Buf for &[u8]`). Gives the call temporaries' start
     fn ref_impl_recv_loans(&mut self, f: u32, vt: Ty, recv_mark: (usize, usize), autoref: bool, own: Option<&Expr>) -> usize {
         let start = self.bk.call_temps.len();

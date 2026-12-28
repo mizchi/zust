@@ -24135,12 +24135,13 @@ impl Program {
 
     /// The types of the impls of the program's traits that declare a method m taking self by value, for a reference
     /// (`&[u8]` and `&str`), with their type parameters, for the inference of a receiver with an open part. None where
-    /// one of the traits has an impl for a type that is no reference, or type parameters
+    /// one of the traits has an impl for a type that is no reference, or type parameters. Not those of a trait that is
+    /// not in scope
     pub fn ref_self_impls(&self, m: &str) -> Option<Vec<Ty>> {
         let numbers = [
             Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize, Ty::F32, Ty::F64,
         ];
-        let traits: Vec<&str> = self.ref_self_traits(m)?.iter().filter(|t| t.own && t.by_ref.is_none()).map(|t| t.name.as_str()).collect();
+        let traits: Vec<&str> = self.ref_self_traits(m)?.iter().filter(|t| t.own && t.by_ref.is_none() && !self.ref_self_trait_hidden(&t.name)).map(|t| t.name.as_str()).collect();
         let of_values = traits.iter().any(|tr| {
             numbers.iter().any(|&t| self.trait_fn_for(tr, m, t).is_some()) || self.slice_impl_pats.iter().any(|p| p.1 == *tr)
         });
@@ -24149,6 +24150,11 @@ impl Program {
         }
         Some(self.ref_impls.iter().filter(|(_, tr)| traits.contains(&tr.as_str())).map(|(t, _)| *t)
             .chain(self.ref_impl_pats.iter().filter(|p| traits.contains(&p.1.as_str())).map(|p| p.0)).collect())
+    }
+
+    /// Whether the program's trait tr is not in scope in the body being checked
+    fn ref_self_trait_hidden(&self, tr: &str) -> bool {
+        self.body_trait_hidden(tr, None) || self.ref_trait_hidden(tr) || self.colliding_trait_hidden(tr)
     }
 
     /// Every trait that declares a method m taking self, how it takes it and whether it is the program's. None where
@@ -24218,8 +24224,7 @@ impl Program {
             return None;
         }
         let traits = self.ref_self_traits(m)?;
-        let hidden = |tr: &str| self.body_trait_hidden(tr, None) || self.ref_trait_hidden(tr) || self.colliding_trait_hidden(tr);
-        let seen: Vec<&RefSelfTrait> = traits.iter().filter(|t| !t.own || bound.is_some() || !hidden(&t.name)).collect();
+        let seen: Vec<&RefSelfTrait> = traits.iter().filter(|t| !t.own || bound.is_some() || !self.ref_self_trait_hidden(&t.name)).collect();
         // (the type's own method whose receiver is r)
         let own_at = |r: Ty| {
             let (of, by_ref) = match r {
@@ -26818,8 +26823,9 @@ impl Program {
                 if from == "PathBuf" || to(&["PathBuf", "Path"]) || matches!(source, Ty::Ref(false, Ty::Ref(..))) {
                     return None;
                 }
+                // (`impl From<&String>`, not `From<&mut String>`)
                 if text || from == "char" || matches!(source, Ty::Box(Ty::Str)) || to(&["String"]) {
-                    return Some(true);
+                    return Some(!matches!(source, Ty::Ref(true, _)) || text);
                 }
                 (scalar || holder || list || matches!(from, "Rc" | "Arc") || to_value || to(&["Vec", "[]", "[;]"])).then_some(false)
             }
@@ -26894,13 +26900,13 @@ impl Program {
                 (Ty::Box(_), _) => (self.types_apart(first(target)?, source, exact, 0) && self.types_apart(target, source, exact, 0)).then_some(false),
                 _ => None,
             },
-            // (`From<[T; N]>` for the tuple of N Ts, and back)
+            // (`From<[T; N]>` for the tuple of N Ts, 12 at most, and back)
             (Some("(,)"), _) => match source {
-                Ty::Array(x, n) if args(target).len() == n as usize && args(target).iter().all(|a| a == x) => Some(true),
+                Ty::Array(x, n) if args(target).len() == n as usize && n <= 12 && args(target).iter().all(|a| a == x) => Some(true),
                 _ => self.types_apart(target, source, exact, 0).then_some(false).filter(|_| exact || from != "[;]" || args(target).len() > 12),
             },
             (Some("[;]"), Ty::Array(e, n)) => match from {
-                "(,)" if args(source).len() == n as usize && args(source).iter().all(|a| a == e) => Some(true),
+                "(,)" if args(source).len() == n as usize && n <= 12 && args(source).iter().all(|a| a == e) => Some(true),
                 "(,)" | "[;]" if !exact => None,
                 _ => self.types_apart(target, source, exact, 0).then_some(false),
             },
@@ -26978,7 +26984,9 @@ impl Program {
         }
         source != target && !self.impl_targs.get("From").into_iter().flatten().any(|(owner, args, generics)| {
             let mut solved = vec![None; *generics];
-            self.may_match(*owner, target, &mut solved) && args.first().is_none_or(|&arg| self.may_match(arg, source, &mut solved))
+            // (a `&mut String` is no `&String`)
+            let of_reference = |&arg: &Ty| !matches!((arg, source), (Ty::Ref(a, _), Ty::Ref(b, _)) if a != b);
+            self.may_match(*owner, target, &mut solved) && args.first().is_none_or(|arg| of_reference(arg) && self.may_match(*arg, source, &mut solved))
         })
     }
 
