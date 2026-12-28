@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798440682871,
+  "lastUpdate": 1798440694848,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -662737,6 +662737,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/724893ce17a7673d3ff86cef38ef7b8f27c918bb"
         },
         "date": 1798439240376,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9aba79462d191f8ead34a5e992c796cf361add0e",
+          "message": "Start larger proc macro build jobs while target libraries compile (#3158)",
+          "timestamp": "2026-12-28T15:27:31+09:00",
+          "tree_id": "972d1ac5049a0db161a8cfa9dd39b2e85a86d848",
+          "url": "https://github.com/mizchi/zust/commit/9aba79462d191f8ead34a5e992c796cf361add0e"
+        },
+        "date": 1798440692951,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
