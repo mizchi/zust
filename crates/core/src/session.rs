@@ -241,6 +241,9 @@ pub struct Analysis {
     /// does not take the lock used by closed crates and checks with different inline locations.
     group_keys: std::sync::OnceLock<Vec<[std::sync::OnceLock<Option<Key>>; 2]>>,
     scoped_group_keys: Mutex<FxMap<(u32, u64), Key>>,
+    /// The same inlinable function can be reached through many groups.
+    /// Its lexical context is local to this analysis, independent of the caller.
+    nested_inline_keys: std::sync::OnceLock<FxMap<u32, std::sync::OnceLock<Key>>>,
     /// 関数ごとの、名前で現れる struct と const / static (キャッシュのキー用)
     pub srefs: Vec<Vec<u32>>,
     pub crefs: Vec<Vec<u32>>,
@@ -7634,7 +7637,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), nested_inline_keys: Default::default(), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
@@ -25096,6 +25099,43 @@ impl Session {
             member_parts(ii, &mut h, &|_| true);
             const_member_parts(id, &mut h, &|_| true);
         }
+        let lexical = scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty();
+        let imports = lexical || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty();
+        // The second level of inlining contributes member names, macro spans
+        // and visible imports. Visit the sorted callees once and share the
+        // contribution of each function across all the groups that reach it.
+        // Caller-specific body and line keys stay in the outer hash.
+        let nested = |r: u32, h: &mut KeyHasher| {
+            if !any_member && a.macro_spans_key == 0 && !imports { return; }
+            let keys = a.nested_inline_keys.get_or_init(|| {
+                a.inl.user_origins.keys().map(|&id| (id, Default::default())).collect()
+            });
+            for callee in a.ref_fns(r as usize) {
+                let Some(key) = keys.get(&callee) else { continue };
+                let Some(ri) = a.prog.item_of[callee as usize] else { continue };
+                h.add(key.get_or_init(|| {
+                    let item = ri as usize;
+                    let mut k = KeyHasher::new();
+                    if any_member {
+                        member_parts(item, &mut k, &|_| true);
+                    }
+                    if a.macro_spans_key != 0 {
+                        k.add(&spans_of(item));
+                    }
+                    if imports {
+                        hash_item_imports(callee as usize, &mut k);
+                        if lexical { hash_lexical_imports(item, &mut k); }
+                        if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(item) {
+                            k.add(&mask);
+                        }
+                        if let Some(vis) = a.prog.traits_at_item(ri) {
+                            k.add(&vis.join(","));
+                        }
+                    }
+                    k.finish()
+                }));
+            }
+        };
         let each = |r: u32, h: &mut KeyHasher, check: bool| -> bool {
             if closed && a.prog.item_of[r as usize].is_some_and(|ri| (ri as usize) < pf) {
                 return false;
@@ -25109,53 +25149,21 @@ impl Session {
                         h.add(&origin.line_base);
                     }
                     hash_item_imports(r as usize, h);
-                    // (and the member names the inlined body writes, and those of the user fns inlined into it)
                     if any_member {
                         member_parts(ri as usize, h, &|_| true);
                         const_member_parts(r as usize, h, &|_| true);
-                        for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
-                                member_parts(ri2 as usize, h, &|_| true);
-                            }
-                        }
                     }
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
-                        hash_lexical_imports(ri as usize, h);
-                    }
-                    // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
-                    // reads them, an edition among them, as the caller's own (item_spans))
+                    if lexical { hash_lexical_imports(ri as usize, h); }
                     if a.macro_spans_key != 0 {
                         h.add(&spans_of(ri as usize));
-                        for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
-                                h.add(&spans_of(ri2 as usize));
-                            }
-                        }
                     }
                     if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri as usize) {
                         h.add(&mask);
                     }
-                    // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
-                    // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() || !a.prog.fmt_write_scopes.is_empty() {
-                        if let Some(vis) = a.prog.traits_at_item(ri) {
-                            h.add(&vis.join(","));
-                        }
-                        for r2 in a.ref_fns(r as usize) {
-                            if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
-                                hash_item_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
-                                    hash_lexical_imports(ri2 as usize, h);
-                                }
-                                if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
-                                    h.add(&mask);
-                                }
-                                if let Some(vis) = a.prog.traits_at_item(ri2) {
-                                    h.add(&vis.join(","));
-                                }
-                            }
-                        }
+                    if imports && let Some(vis) = a.prog.traits_at_item(ri) {
+                        h.add(&vis.join(","));
                     }
+                    nested(r, h);
                 }
             }
             true
