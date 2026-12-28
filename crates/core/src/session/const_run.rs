@@ -43,6 +43,8 @@ impl Session {
         let values = self.run_constants(src0, runs, &before);
         self.const_run = None;
         self.prog_path = prog_path;
+        // (no value is assumed for what this thread analyzes next, where these were not found)
+        ConstRuns::default().set();
         ConstRuns { known: values?, ..ConstRuns::default() }.set();
         self.set_front_state(before);
         let again = self.analyze_once(src0, fields);

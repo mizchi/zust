@@ -2141,6 +2141,8 @@ impl Session {
         if !self.deferred.is_empty() {
             drop_aside(std::mem::take(&mut self.deferred));
         }
+        // (the constants an earlier analysis on this thread had no value for are not this one's)
+        crate::program::ConstRuns::default().set();
         let Some(path) = self.spec_path.take() else {
             let before = self.front_state();
             let mut r = self.analyze_once(src0, fields.as_deref_mut());
