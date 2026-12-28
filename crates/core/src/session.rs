@@ -32209,6 +32209,7 @@ impl Session {
                 keep
             });
             self.type_table = rec.table(&a);
+            rec.fix_columns(&self.ctx.map, &mut self.type_table);
         }
         self.chk_took = n_memo > 0;
         errs.extend(std::mem::take(&mut a.item_region_errors));
@@ -34876,16 +34877,14 @@ struct RecState {
     merged: FxMap<String, (std::sync::Arc<str>, std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>)>,
     /// The top-level fns whose bodies' records changed since `merged` was made
     dirty: FxSet<String>,
-    /// (a check_workspace) By top-level fn: its entries with the columns of its file, where the combined source's
-    /// differ on some of its lines (SrcMap::colfix): the merged entries they were made of, and those lines' fixes
-    /// (from the part's first line). Made again only when either changed
-    #[cfg_attr(not(feature = "build"), allow(dead_code))]
+    /// By top-level fn: its entries with the columns of its file, where the combined source's differ on some of its
+    /// lines (SrcMap::colfix): the merged entries they were made of, and those lines' fixes (from the part's first
+    /// line). Made again only when either changed
     fixed: FxMap<std::sync::Arc<str>, ColFixed>,
 }
 
 /// RecState::fixed's entry: (the merged entries, the column fixes (line from the part's first, column, shift), the
 /// entries so fixed)
-#[cfg_attr(not(feature = "build"), allow(dead_code))]
 type ColFixed = (std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>, Vec<(u32, u32, i32)>, std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>);
 
 impl RecState {
@@ -34928,6 +34927,34 @@ impl RecState {
         }
         seg_sort(&mut out);
         out
+    }
+
+    /// The entries of the table's parts at the columns as written, where the combined source's differ from them
+    /// (SrcMap::colfix: a moved item's name, a module's), kept for the next check
+    fn fix_columns(&mut self, map: &crate::srcmap::SrcMap, table: &mut [TypeSeg]) {
+        let colfix = map.sorted_fixes();
+        let mut seen: FxSet<std::sync::Arc<str>> = FxSet::default();
+        for s in table {
+            let (lo, hi) = (colfix.partition_point(|x| x.0 < s.start), colfix.partition_point(|x| x.0 <= s.end));
+            if lo == hi {
+                continue;
+            }
+            let fixes: Vec<(u32, u32, i32)> = colfix[lo..hi].iter().map(|&(l, c, cum)| (l - s.start, c, cum)).collect();
+            seen.insert(s.root.clone());
+            let hit = self.fixed.get(&s.root).filter(|e| std::sync::Arc::ptr_eq(&e.0, &s.ents) && e.1 == fixes).map(|e| e.2.clone());
+            s.ents = hit.unwrap_or_else(|| {
+                // (the combined source's column of an entry of the item's first line counts from the line's start;
+                // kept from the item's start, as TypeSeg's are)
+                let e: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>> = std::sync::Arc::new(s.ents.iter().map(|(l, c, ty)| {
+                    let sh = if *l == 1 { s.col0 } else { 0 };
+                    let line = (*l as i64 + s.off) as u32 - s.start;
+                    (*l, crate::srcmap::written_col(&fixes, line, c + sh).saturating_sub(sh), ty.clone())
+                }).collect());
+                self.fixed.insert(s.root.clone(), (s.ents.clone(), fixes, e.clone()));
+                e
+            });
+        }
+        self.fixed.retain(|r, _| seen.contains(r));
     }
 }
 
