@@ -1190,7 +1190,13 @@ impl Cx<'_> {
                 let read = (std::mem::take(&mut self.index_read) == e as *const Expr as usize || !self.bk.place_mut) && self.prog.std_method(sid, "index").is_some();
                 let m = if self.prog.std_method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
                 let e = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(b.clone())), m.to_string(), vec![], vec![(**k).clone()], *span));
-                self.keep_to_std(e, Ty::Struct(sid));
+                // Brackets select the operator trait even in a module
+                // without a use of Index or IndexMut. A namesake on an
+                // unrelated type can enable the method-syntax probe.
+                if self.prog.own_call_name(m) {
+                    let tr = if m == "index" { "Index" } else { "IndexMut" };
+                    self.explicit_traits.insert(e as *const Expr as usize, tr.to_string());
+                }
                 // (index_mut is used for reads too: the borrow checker sees a shared borrow; a write is checked on the
                 // place itself)
                 self.bk.shared_recv = e as *const Expr as usize;
