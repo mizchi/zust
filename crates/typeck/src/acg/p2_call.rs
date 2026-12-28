@@ -5260,6 +5260,15 @@ impl Cx<'_> {
             && self.peek(arg).is_some_and(|source| source != target)
         {
             let mut path = p.clone();
+            // Keep the trait in the path when inserting the inferred
+            // owner. Rewriting to T::try_from could select T's own fn.
+            if self.inherent_try_from(target) {
+                path.segs = vec![tr.clone(), conversion.clone()];
+                let ty = PTy::Path(None, path_of(&self.prog.tn(target)));
+                let call = Expr::Call(Box::new(Expr::Path(Some(Box::new(ty)), path)), args.clone());
+                let ne = self.keep_expr(mcall(call, method, margs.clone()));
+                return self.method_call(ne, expected);
+            }
             let mut owner = tr.clone();
             owner.name = self.prog.tn(target);
             owner.text = owner.name.clone();
