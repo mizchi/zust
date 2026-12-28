@@ -1607,8 +1607,11 @@ pub fn value(_: TokenStream) -> TokenStream {{
     format!("{{n}}u32").parse().unwrap()
 }}
 "#);
-    let shared = "base = { path = \"../base\" }";
-    let nested = "left = { path = \"../left\" }\nright = { path = \"../right\" }";
+    // Both waves depend on base 0.1. Only the inner workers also
+    // use another library named base, from a different package.
+    let left = "common = { path = \"../common\" }\nbase = { path = \"../base\" }";
+    let right = "common = { path = \"../common\" }\nlegacy = { path = \"../legacy\" }";
+    let nested = "left = { path = \"../left\" }\nright = { path = \"../right\" }\nbase = { path = \"../base\" }";
     sc.write(&[
         ("Cargo.toml", r#"[package]
 name = "app"
@@ -1622,12 +1625,16 @@ second = { path = "second" }
         ("src/main.rs", r#"fn main() { println!("{} {}", first::value!(), second::value!()); }"#),
         ("base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
         ("base/src/lib.rs", "pub fn number() -> u32 { 7 }"),
-        ("left/Cargo.toml", &worker("left", shared)),
-        ("left/src/lib.rs", &code("base::number()")),
-        ("right/Cargo.toml", &worker("right", shared)),
-        ("right/src/lib.rs", &code("base::number() + 1")),
+        ("legacy/Cargo.toml", "[package]\nname = \"legacy\"\nversion = \"0.2.0\"\nedition = \"2024\"\n[lib]\nname = \"base\"\n"),
+        ("legacy/src/lib.rs", "pub fn number() -> u32 { 8 }"),
+        ("common/Cargo.toml", "[package]\nname = \"common\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("common/src/lib.rs", "pub fn id(n: u32) -> u32 { n }"),
+        ("left/Cargo.toml", &worker("left", left)),
+        ("left/src/lib.rs", &code("common::id(base::number())")),
+        ("right/Cargo.toml", &worker("right", right)),
+        ("right/src/lib.rs", &code("common::id(base::number())")),
         ("first/Cargo.toml", &worker("first", nested)),
-        ("first/src/lib.rs", &code("left::value!() + right::value!()")),
+        ("first/src/lib.rs", &code("left::value!() + right::value!() + base::number()")),
         ("second/Cargo.toml", &worker("second", nested)),
         ("second/src/lib.rs", &code("left::value!() * right::value!()")),
     ]);
@@ -1637,16 +1644,25 @@ second = { path = "second" }
     let run = || zago_no_server(&args, &manifest, &target);
     let (ok, got, log) = run();
     assert!(ok, "{log}");
-    assert_eq!(got, "15 56\n");
+    assert_eq!(got, "22 56\n");
     assert_eq!(log.matches("shared host graph").count(), 4, "{log}");
     assert_eq!(log.matches("built 2 proc-macro workers together").count(), 2, "{log}");
+    let workers = target.join("zust/debug/proc-macro-workers");
+    assert!(workers.join("shared/base_v0_2_0.o").is_file(), "{log}");
+    for group in ["shared", "shared-1"] {
+        assert!(workers.join(group).join("base.o").is_file(), "{group}: {log}");
+    }
     let (ok, got, log) = run();
     assert!(ok && !log.contains("built by zustc"), "{log}");
-    assert_eq!(got, "15 56\n");
+    assert_eq!(got, "22 56\n");
     sc.write(&[("left/src/lib.rs", &code("base::number() + 2"))]);
     let (ok, got, log) = run();
     assert!(ok, "{log}");
-    assert_eq!(got, "17 72\n", "{log}");
+    assert_eq!(got, "24 72\n", "{log}");
+    sc.write(&[("base/src/lib.rs", "pub fn number() -> u32 { 8 }")]);
+    let (ok, got, log) = run();
+    assert!(ok, "{log}");
+    assert_eq!(got, "26 80\n", "{log}");
 }
 
 #[test]

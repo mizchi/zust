@@ -592,7 +592,7 @@ fn prebuild_workers(
         if groups.len() < 2 { break; }
         let before = built.len();
         let early = if wave == 0 { libraries } else { &[] };
-        prebuild_worker_wave(bs, o, deps, built, groups, early, wave)?;
+        prebuild_worker_wave(bs, o, deps, built, groups, early, wave, &rest)?;
         if built.len() == before || rest.is_empty() { break; }
         pending = rest;
     }
@@ -601,7 +601,7 @@ fn prebuild_workers(
 
 fn prebuild_worker_wave(
     bs: &Runner<'_>, o: &BuildOpts, deps: &Store, built: &mut BTreeMap<Node, Artifact>,
-    mut groups: Vec<WorkerPlan>, libraries: &[CrateSpec], wave: usize,
+    mut groups: Vec<WorkerPlan>, libraries: &[CrateSpec], wave: usize, rest: &[WorkerPlan],
 ) -> R<()> {
     let parent = bs.out.join("proc-macro-workers");
     let mut nodes = BTreeSet::new();
@@ -640,7 +640,21 @@ fn prebuild_worker_wave(
     let started = std::time::Instant::now();
     let loaded_at = std::time::SystemTime::now();
     let opts = worker_options(o, Some(deps));
-    let (names, _) = library_names(bs.g, nodes.iter().chain(groups.iter().map(|g| &g.1)));
+    let (mut names, _) = library_names(bs.g, nodes.iter().chain(groups.iter().map(|g| &g.1)));
+    // When only one version is needed in later waves, give it its
+    // public name here too. A different name misses the object store
+    // and nested macro expansions can refer to the public name.
+    // library_names reserves all public names before adding suffixes.
+    let (later, _) = library_names(bs.g, rest.iter().flat_map(|(_, pm, _, inputs)| {
+        inputs.iter().map(|(node, _)| node).chain(std::iter::once(pm))
+    }));
+    for (id, name) in later {
+        if let Some(current) = names.get_mut(&id)
+            && bs.g.pkgs[id].m.lib.as_ref().is_some_and(|lib| lib.name == name)
+        {
+            *current = name;
+        }
+    }
     if names.values().any(|name| name == "proc_macro") {
         return Ok(());
     }
