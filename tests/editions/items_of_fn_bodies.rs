@@ -440,6 +440,32 @@ mod p_s2 {
     }
     pub fn main() { println!("{:?}", S::a()); }
 }
+mod p_s3 {
+    // (`Self(..)` beside const arguments in braces: of the impl in the fn, and of the impl around the fn)
+    #[derive(Debug)]
+    struct S(i32);
+    #[derive(Debug)]
+    struct Q(i32);
+    trait Made<const N: usize> { fn made() -> Self; }
+    trait Two<const A: usize, const B: usize> { fn two() -> i32; }
+    impl S {
+        fn a() -> (S, Q, Q, Q, Q) {
+            fn b() -> (S, Q, Q, Q, Q) {
+                impl Made<{ 0 }> for Q { fn made() -> Self { Self(10) } }
+                impl Made<{ 1 << 2 }> for Q where [u8; { 3 }]: Sized { fn made() -> Self { Self(20) } }
+                impl From<fn(i32) -> i32> for Q { fn from(f: fn(i32) -> i32) -> Self { Self(f(3)) } }
+                impl From<Vec<Vec<i32>>> for Q { fn from(v: Vec<Vec<i32>>) -> Self { Self(v.len() as i32) } }
+                fn double(x: i32) -> i32 { x * 2 }
+                let zero = <Q as Made<0>>::made();
+                (Self(1), zero, <Q as Made<4>>::made(), Q::from(double as fn(i32) -> i32), Q::from(vec![vec![1], vec![2]]))
+            }
+            b()
+        }
+    }
+    impl Made<{ 2 }> for S { fn made() -> Self { fn b() -> S { Self(4) } b() } }
+    impl Two<{ 2 }, { 1 + { 3 } }> for S { fn two() -> i32 { fn b() -> S { Self(5) } b().0 } }
+    pub fn main() { println!("{:?} {:?} {}", S::a(), <S as Made<2>>::made(), <S as Two<2, 4>>::two()); }
+}
 fn main() {
     p_closure_param::main();
     p_field::main();
@@ -495,4 +521,5 @@ fn main() {
     p_s1::main();
     p_q1::main();
     p_s2::main();
+    p_s3::main();
 }

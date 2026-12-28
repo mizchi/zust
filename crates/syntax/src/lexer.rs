@@ -7570,7 +7570,16 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
         match tok(k) {
             // (`impl` begins an item after another one, an attribute or `unsafe`: elsewhere it is a type, `-> impl Tr`)
             word @ (b"impl" | b"trait") if word == b"trait" || [b"{", b"}", b";", b"]"].iter().any(|c| sym(k - 1, *c)) || tok(k - 1) == b"unsafe" => {
-                while k < item.1 && !sym(k, b"{") {
+                // (to its body's `{`, past those of const arguments, `impl Tr<{ 0 }> for S {`)
+                let mut depth = 0i32;
+                while k < item.1 && !(depth == 0 && sym(k, b"{")) {
+                    match tok(k)[0] {
+                        b'<' | b'(' | b'[' => depth += 1,
+                        b'>' if !sym(k - 1, b"-") => depth -= 1,
+                        b')' | b']' => depth -= 1,
+                        b'{' => k = brace_close(s, toks, k),
+                        _ => {}
+                    }
                     k += 1;
                 }
                 k = brace_close(s, toks, k);
@@ -7607,7 +7616,14 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
         }
         let mut head = open.checked_sub(1)?;
         while tok(head) != b"impl" {
-            if sym(head, b"{") || sym(head, b"}") || sym(head, b";") {
+            // (past a const argument, `impl Tr<{ 0 }> for S {`)
+            if sym(head, b"}") && (sym(head + 1, b">") || sym(head + 1, b",")) {
+                let mut inner = 1;
+                while inner > 0 {
+                    head = head.checked_sub(1)?;
+                    inner += i32::from(sym(head, b"}")) - i32::from(sym(head, b"{"));
+                }
+            } else if sym(head, b"{") || sym(head, b"}") || sym(head, b";") {
                 return None;
             }
             head = head.checked_sub(1)?;
