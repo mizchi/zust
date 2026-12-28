@@ -1,0 +1,8 @@
+clone 2
+clone 3
+length 2
+first 2
+clone 3
+length 1
+first 3
+length 0
