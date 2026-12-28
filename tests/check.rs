@@ -2417,6 +2417,28 @@ fn main() {}
 }
 
 #[test]
+fn repeated_trait_where_bounds_still_check_each_callers_requirements() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+trait Marker {}
+trait ViewWithReferenceBound where for<'a> &'a Self: Marker {}
+trait ViewWithReferenceBoundExtra {}
+fn unrelated<T: ViewWithReferenceBoundExtra>() {}
+fn first<T: ViewWithReferenceBound>() where for<'a> &'a T: Marker {}
+fn second<U: ViewWithReferenceBound>() {}
+fn main() {}
+"#;
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains("U: Marker")), "{errors:?}");
+    let complete = src.replace("fn second<U: ViewWithReferenceBound>()", "fn second<U: ViewWithReferenceBound>() where for<'a> &'a U: Marker");
+    let errors = check(&complete);
+    assert!(errors.is_empty(), "{errors:?}");
+    let generic = src.replace("trait Marker {}", "trait Marker {} impl<T: ?Sized> Marker for &T {}");
+    let errors = check(&generic);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn trait_where_self_outlives_bounds_apply_to_generic_callers() {
     let source = r#"
 trait Layer<S> where Self: 'static {}

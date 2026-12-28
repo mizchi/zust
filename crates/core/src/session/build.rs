@@ -4263,14 +4263,15 @@ fn reach_file_name(name: &str, trait_fns: bool) -> String {
     format!("{name}.{}", if trait_fns { "check-reach" } else { "reach" })
 }
 
-/// Keep a native development binary's full dependency layout stable
+/// Keep a native application binary's full dependency layout stable
 /// across source edits. It can then reuse the same reach, program,
 /// item offsets and caller keys even when the body record changes.
 /// For a single dependency pruning bodies has no cross-crate layout
 /// fanout, so retain the usual body pruning and retry behavior.
 fn stable_binary(c: &CrateSpec, deps: &[usize], opts: &Options) -> bool {
-    !c.lib && !c.test && !c.shared && !opts.opt && !opts.no_cache && opts.module_writer.is_none()
+    !c.lib && !c.test && !c.shared && !opts.no_cache && opts.module_writer.is_none()
         && deps.len() > 1 && opts.target == crate::target::Target::X86_64Linux
+        && (!opts.opt || !opts.test && !c.cap_lints && !opts.prefer_minclif)
 }
 
 /// A crate's reach (reach_by_name): (crate, item, the item's hash) of every item reached when every body is read,
@@ -5950,7 +5951,7 @@ impl Session {
             .then(|| out_dir.join(format!("{}.build-error", c.name)));
         let mut diag = diag_path.as_deref().and_then(failed_literal::Previous::read);
         let mut verify = None;
-        let workspace = stable_binary(c, deps, &self.opts) && !self.opts.test && !c.cap_lints && diag.is_none()
+        let workspace = !self.opts.opt && stable_binary(c, deps, &self.opts) && !self.opts.test && !c.cap_lints && diag.is_none()
             && std::env::var_os("ZUSTC_NO_STAMP").is_none()
             && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none()
             && std::env::var_os("ZUSTC_NO_WORKSPACE_IMAGE").is_none();
