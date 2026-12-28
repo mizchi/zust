@@ -38629,6 +38629,10 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 || sm.impl_generics.iter().any(|g| !g.0.starts_with('\''))
         })
     };
+    // A dependency can contribute a long, qualified trait name. Build
+    // each substring searcher once for the whole workspace analysis.
+    let names: Vec<_> = clauses.iter().map(|c| memchr::memmem::Finder::new(c.0.as_bytes())).collect();
+    let mut has_generic = FxMap::default();
     for (it, sm) in user_items.iter().zip(sums) {
         let fn_or_impl = sm.fns.first().is_some() || sm.impl_self.is_some();
         if !fn_or_impl || sm.trait_decl.is_some() {
@@ -38636,7 +38640,7 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         }
         let text = src.get(it.start..it.end).unwrap_or("");
         let head = text.split('{').next().unwrap_or(text);
-        if !clauses.iter().any(|c| head.contains(c.0.as_str())) {
+        if !names.iter().any(|name| name.find(head.as_bytes()).is_some()) {
             continue;
         }
         let Ok(file) = crate::parse::parse_file(&format!("{}\n{{}}", head.trim_end().trim_end_matches(';'))) else { continue };
@@ -38654,7 +38658,7 @@ fn trait_where_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 let Bound::Trait(_, bp) = b else { continue };
                 let Some(last) = bp.segs.last() else { continue };
                 for (_, ct, cb, tparams) in clauses.iter().filter(|c| c.0 == last.name) {
-                    if generic_impl(cb) {
+                    if *has_generic.entry(cb.as_str()).or_insert_with(|| generic_impl(cb)) {
                         continue;
                     }
                     // (`Self` the parameter, the trait's parameters the bound's arguments: `T: Foo<u8>` asks `(T, u8):
