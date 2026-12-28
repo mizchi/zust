@@ -6638,6 +6638,20 @@ impl Cx<'_> {
         (0..sig.generics.len().min(64) as u8).any(|k| holds(self.prog, pt, k, 0) && names(self.prog, sig.ret, k, 0))
     }
 
+    // A free function taking &T or &mut T can return a value containing
+    // T without carrying this borrow of the argument. Keep loans held
+    // by the T itself. Reference results and hidden views still need
+    // their ordinary argument loans.
+    pub(crate) fn bk_returns_parameter_contents(&self, id: u32, index: usize) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        let Some(Ty::Ref(_, Ty::Param(k))) = sig.params.get(index) else { return false };
+        !sig.has_self && sig.regions.is_none() && sig.ret_from == 1 << 63
+            && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
+            && self.prog.ret_names_param(id, *k)
+            && super::regionck::count(self.prog, sig.ret, 0) == Some(0)
+            && !contains_view(self.prog, sig.ret, 0)
+    }
+
     /// A `&self` / `&mut self` method whose result names none of the region of the reference self is, only lifetimes
     /// of what it points to (`fn data(&self, d: R) -> Result<&'data [u8]>` of `Member<'data>`, `fn next(&mut self) ->
     /// Result<Option<(u8, BindOperation<'data>)>>`): the result holds what the referent holds, not the reference's
