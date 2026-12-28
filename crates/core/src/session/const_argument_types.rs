@@ -133,6 +133,7 @@ impl Checker<'_> {
                 [Stmt::Expr(value, false)] => self.value(value, expected),
                 _ => None,
             },
+            Expr::Ref(..) => Some((parse::expr_pos(value), crate::program::reference_argument(&format!("`{}`", self.prog.tn(expected))))),
             Expr::Unary(op, value, _) if op == "-" && matches!(value.as_ref(), Expr::Lit(..)) => self.value(value, expected),
             Expr::Cast(_, target) => {
                 let ParsedTy::Path(None, path) = target.as_ref() else { return None };

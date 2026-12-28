@@ -1,0 +1,1 @@
+4:20: mismatched types: expected an integer, `bool` or `char`, found a reference (E0308)

@@ -2510,6 +2510,7 @@ impl Cx<'_> {
                 r
             }
             Expr::Match(..) => self.match_(e, expected),
+            Expr::Path(None, p) if self.local_with_arguments(p).is_err() => self.path_value(e, expected),
             // A const embeds the expression itself
             Expr::Path(..) if self.const_of(e).is_some() => {
                 let ci = self.const_of(e).unwrap();
@@ -10895,6 +10896,9 @@ impl Cx<'_> {
             && let Expr::Call(f, _) = c
         {
             self.fallback_never_use(f)?;
+        }
+        if let Expr::Call(f, _) = c && let Expr::Path(None, p) = &**f {
+            self.local_with_arguments(p)?;
         }
         // (`T::A::f(..)` of a placeholder T: as the qualified `<T as Tr>::A::f(..)`, of the trait Tr of T's bounds that
         // declares A, which the placeholder's path reading does not find (crypto-primes' `T::MontyForm::one(&params)`,

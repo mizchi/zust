@@ -126,11 +126,15 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
         {
             const_path_text(p, 0, true)?
         }
-        Expr::Path(Some(q), p) if p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()) => {
+        Expr::Path(Some(q), p) if p.segs.last().is_some_and(|s| s.args.is_empty() && s.fn_args.is_none()) => {
             let owner = const_ty_text(q, 0)?;
             match p.segs.as_slice() {
                 [member] => format!("<{owner}>::{}", member.name),
-                [tr, member] => format!("<{owner} as {}>::{}", tr.name, member.name),
+                // (with the trait's arguments, which tell its impls for one type apart, `<S as Len<i32>>::SIZE`)
+                [tr, member] => {
+                    let tr = const_path_text(&Path { segs: vec![tr.clone()], ..p.clone() }, 0, false)?;
+                    format!("<{owner} as {tr}>::{}", member.name)
+                }
                 _ => return None,
             }
         }
@@ -457,7 +461,9 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                 }
                 // (`[u8; <Foo as Bar>::SIZE]`: the impl's associated const, `Foo as Bar::SIZE` when an inherent
                 // `Foo::SIZE` took the plain name, else `Foo::SIZE`)
-                Expr::Path(Some(q), p) if p.segs.len() == 2 && matches!(&**q, PTy::Path(None, qp) if qp.segs.len() == 1 && qp.segs[0].args.is_empty()) => {
+                Expr::Path(Some(q), p) if p.segs.len() == 2 && p.segs[0].args.is_empty()
+                    && matches!(&**q, PTy::Path(None, qp) if qp.segs.len() == 1 && qp.segs[0].args.is_empty()) =>
+                {
                     let PTy::Path(None, qp) = &**q else { unreachable!() };
                     ArrLen::Const(format!("{} as {}::{}", self_name(&qp.segs[0].name, self_ty), p.segs[0].name, p.segs[1].name))
                 }
@@ -470,7 +476,7 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     // (at the length, its line in the item's text: tysyn's only error with a position)
                     _ => match const_expr_text(x) {
                         // (`Self::N` in a struct's own field type: the struct's const)
-                        Some(t) if t.contains("Self::") => ArrLen::Const(self_in_text(&t, self_ty)),
+                        Some(t) if t.contains("Self::") || t.contains("<Self as ") => ArrLen::Const(self_in_text(&t, self_ty)),
                         Some(t) => ArrLen::Const(t),
                         None => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                     },

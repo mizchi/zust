@@ -1,0 +1,1 @@
+3:35: mismatched types: expected fn pointer `fn() -> u16`, found fn item `fn() -> impl Sized {small}` (E0308)

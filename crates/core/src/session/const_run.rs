@@ -50,46 +50,74 @@ impl Session {
         Some(again)
     }
 
+    /// The values, by the functions run in programs built with 1 for what is not known, and once more from 0: a constant
+    /// that needs itself (`const A: isize = Foo::B as isize; enum Foo { B = A }`, E0391) gives what is assumed for it
     fn run_constants(&mut self, src0: &str, mut runs: Vec<ConstRun>, before: &FrontState) -> Option<Vec<(ConstRun, u128)>> {
         let (mut known, mut failed) = (vec![], vec![]);
         for _ in 0..ROUNDS {
-            self.const_run = Some(functions(&runs));
-            ConstRuns { known: known.clone(), assume: true, failed: failed.clone(), ..ConstRuns::default() }.set();
-            self.set_front_state(before.clone());
-            let a = match self.analyze_once(src0, None) {
-                Ok(a) => a?,
-                Err(error) => {
-                    log("the program", || error);
-                    return None;
-                }
-            };
-            let mut values = vec![];
             let n = failed.len();
-            for (k, run) in runs.iter().enumerate() {
-                ConstRuns::set_running(Some(run.clone()));
-                match value_of(&a, &format!("{PREFIX}{k}")) {
-                    Ok(value) => {
-                        log(&run.0, || value.to_string());
-                        values.push((run.clone(), value));
-                    }
-                    Err(error) => {
-                        log(&run.0, || error);
-                        failed.push(run.clone());
-                    }
-                }
-            }
-            let missing = ConstRuns::default().set().missing;
+            let (values, missing) = self.run_with(src0, &runs, 1, &known, &mut failed, before)?;
             // (one alone has no other's value to depend on; those of more stand once they give themselves again, and
             // none that did not run, or that was not known yet, had a value assumed)
             let new: Vec<ConstRun> = missing.into_iter().filter(|m| !runs.contains(m) && !failed.contains(m)).collect();
             if new.is_empty() && failed.len() == n && (runs.len() + n == 1 || values == known) {
-                return (!values.is_empty()).then_some(values);
+                return (!values.is_empty() && self.settles_from_zero(src0, &runs, &values, &failed, before)).then_some(values);
             }
             runs.retain(|run| !failed.contains(run));
             runs.extend(new);
             known = values;
         }
         None
+    }
+
+    /// (each round gives those that need only what is right already: as many as the constants give all)
+    fn settles_from_zero(
+        &mut self, src0: &str, runs: &[ConstRun], values: &[(ConstRun, u128)], failed: &[ConstRun], before: &FrontState,
+    ) -> bool {
+        let mut known = vec![];
+        for _ in runs {
+            let mut failed = failed.to_vec();
+            // (a program that 0 does not fit tells nothing)
+            match self.run_with(src0, runs, 0, &known, &mut failed, before) {
+                Some((again, _)) if again == values => return true,
+                Some((again, _)) if again.len() == values.len() => known = again,
+                _ => return true,
+            }
+        }
+        log("the program", || "a constant needs its own value".into());
+        false
+    }
+
+    /// The values the functions of `runs` give in the program built with those known, and `assumed` for the others, and
+    /// the constants it had no value for
+    fn run_with(
+        &mut self, src0: &str, runs: &[ConstRun], assumed: u128, known: &[(ConstRun, u128)], failed: &mut Vec<ConstRun>, before: &FrontState,
+    ) -> Option<(Vec<(ConstRun, u128)>, Vec<ConstRun>)> {
+        self.const_run = Some(functions(runs));
+        ConstRuns { known: known.to_vec(), assume: Some(assumed), failed: failed.clone(), ..ConstRuns::default() }.set();
+        self.set_front_state(before.clone());
+        let a = match self.analyze_once(src0, None) {
+            Ok(a) => a?,
+            Err(error) => {
+                log("the program", || error);
+                return None;
+            }
+        };
+        let mut values = vec![];
+        for (k, run) in runs.iter().enumerate() {
+            ConstRuns::set_running(Some(run.clone()));
+            match value_of(&a, &format!("{PREFIX}{k}")) {
+                Ok(value) => {
+                    log(&run.0, || value.to_string());
+                    values.push((run.clone(), value));
+                }
+                Err(error) => {
+                    log(&run.0, || error);
+                    failed.push(run.clone());
+                }
+            }
+        }
+        Some((values, ConstRuns::default().set().missing))
     }
 }
 

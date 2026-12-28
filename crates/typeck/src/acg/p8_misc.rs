@@ -1408,10 +1408,74 @@ impl Cx<'_> {
         {
             return err(path.pos, "multiple applicable items in scope (E0034)");
         }
+        if self.user_code && let Expr::Path(q, path) = p && (q.is_some() || path.segs.len() >= 2) && self.undecided_const_impl(q.as_deref(), path) {
+            return err(path.pos, "type annotations needed: more impls than one of the trait give the constant (E0283)");
+        }
         let saved = std::mem::replace(&mut self.const_initializer, true);
         let r = self.const_value_in(p, ci, hint);
         self.const_initializer = saved;
         r
+    }
+
+    /// Whether impls of a trait for other trait arguments (`impl Len<()> for u16`, `impl Len<i32> for u16`) give the type
+    /// a path names one constant each, and the path does not say which (`u16::SIZE`, `<u16 as Len<_>>::SIZE`). Not where
+    /// the constant's type names the arguments: the type expected chooses (pick_const). Nor of an alias of a projection,
+    /// whose bounds name the impl (`type Bits: Select<(Self, A)>`, pick_const_of_path)
+    fn undecided_const_impl(&self, q: Option<&crate::parse::Ty>, path: &crate::parse::Path) -> bool {
+        let (Some(member), tr) = (path.segs.last(), path.segs.len().checked_sub(2).map(|k| &path.segs[k]).filter(|_| q.is_some())) else { return false };
+        // (the trait's arguments the path writes: none where it names no trait)
+        let written = match tr {
+            None => vec![],
+            Some(tr) if tr.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(crate::parse::Ty::Infer))) => {
+                tr.args.iter().filter(|a| !matches!(a, crate::parse::GArg::Lifetime(_) | crate::parse::GArg::Bind(..))).map(|a| match a {
+                    crate::parse::GArg::Ty(crate::parse::Ty::Infer) => None,
+                    crate::parse::GArg::Ty(t) => self.parse_ty(t).ok(),
+                    _ => None,
+                }).collect()
+            }
+            Some(_) => return false,
+        };
+        let candidates = self.prog.const_by_last.get(&member.name).map_or(&[][..], Vec::as_slice);
+        let mut traits = candidates.iter().filter_map(|&ci| {
+            let constant = &self.prog.consts[ci as usize];
+            let (owner, _) = constant.name.rsplit_once("::")?;
+            // (the trait's declaration of it, or those of its impls for one type, whose types are one)
+            let name = if self.prog.impl_targs.contains_key(owner) { owner } else {
+                let group = &self.prog.const_groups[*self.prog.const_group.get(&ci)? as usize];
+                self.prog.trait_of_const_impl(ci).filter(|_| group.iter().all(|&c| self.prog.consts[c as usize].ty == constant.ty))?
+            };
+            let several = self.prog.impl_targs.get(name).is_some_and(|impls| impls.len() > 1);
+            (several && tr.is_none_or(|tr| tr.name == name) && !self.prog.has_param(constant.ty)).then_some(name)
+        }).peekable();
+        if traits.peek().is_none() {
+            return false;
+        }
+        let owner = match q {
+            Some(q) => self.parse_ty(q).ok(),
+            None if self.alias_projection_bounds(&path.segs[0]).is_some() => None,
+            None if path.segs[0].name == "Self" || self.env.params.iter().any(|(name, _)| *name == path.segs[0].name) => None,
+            None => self.prog.path_self(path, &self.env),
+        };
+        let Some(owner) = owner.filter(|&t| !self.prog.has_param(t)) else { return false };
+        // (a constant of the type's own goes first)
+        let own = self.prog.const_index.get(&format!("{}::{}", self.ty_key(owner), member.name)).copied();
+        traits.any(|name| {
+            let of_trait = |ci: u32| self.prog.trait_of_const_impl(ci) == Some(name)
+                || self.prog.const_index.get(&format!("{} as {name}::{}", self.ty_key(owner), member.name)) == Some(&ci);
+            if tr.is_none() && (own.is_some_and(|ci| !of_trait(ci)) || self.prog.prim_assoc_const(owner, &member.name).is_some()
+                || Self::float_inherent_const(owner, &member.name).is_some())
+            {
+                return false;
+            }
+            let bounds = self.prog.impl_targ_bounds.get(name);
+            let fitting = self.prog.impl_targs[name].iter().enumerate().filter(|(k, (subject, arguments, n))| {
+                let mut solved = vec![None; *n];
+                crate::traits::mtch(self.prog, *subject, owner, &mut solved, false, 0)
+                    && bounds.and_then(|b| b.get(*k)).is_some_and(|b| b.iter().all(Vec::is_empty))
+                    && written.iter().zip(arguments).all(|(w, &a)| w.is_none_or(|w| crate::traits::mtch(self.prog, a, w, &mut solved, false, 0)))
+            });
+            fitting.count() > 1
+        })
     }
 
     /// A generic associated constant's instance at a use: the self type the use names (`Holder::<u8>::C`, or the one

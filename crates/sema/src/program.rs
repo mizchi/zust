@@ -435,8 +435,8 @@ pub type ConstRun = (String, bool);
 #[derive(Default)]
 pub struct ConstRuns {
     pub known: Vec<(ConstRun, u128)>,
-    /// Takes 1 for those that are not known, but not for those that did not run (failed)
-    pub assume: bool,
+    /// The value taken for those that are not known, but not for those that did not run (failed)
+    pub assume: Option<u128>,
     pub failed: Vec<ConstRun>,
     /// Those that were not known
     pub missing: Vec<ConstRun>,
@@ -458,6 +458,11 @@ impl ConstRuns {
 /// Whether the error is the evaluator's of an expression it does not read, not one of the constant's own
 pub fn unread_const(error: &str) -> bool {
     error.contains("unsupported ") || error.contains("not an integer constant")
+}
+
+/// A const argument written as a reference, `{ &2 }`
+pub fn reference_argument(expected: &str) -> String {
+    format!("mismatched types: expected {expected}, found a reference (E0308)")
 }
 
 /// The aliases inside one another whose names are not kept: the chains programs write end well before it, so they pay
@@ -5952,6 +5957,12 @@ impl Program {
         // (the impl headers and traits of the trait impls' consts of each name so far: two traits' for one self type
         // are ambiguous whichever impl came first, `impl C for S<u16>` before `impl A for S<u8>` and `impl B for S<u8>`)
         let mut trait_consts: FxMap<String, Vec<(u32, String)>> = FxMap::default();
+        // (the traits whose parameters have defaults, `trait Unit<T = u8>`: `impl Unit for S` is of Unit<u8>)
+        let defaulted_traits: std::cell::OnceCell<FxMap<&str, &Summary>> = std::cell::OnceCell::new();
+        let defaulted_trait = |tr: &String| {
+            defaulted_traits.get_or_init(|| sums.iter().filter(|sm| !sm.adt_defaults.is_empty())
+                .filter_map(|sm| Some((sm.trait_decl.as_deref()?, sm))).collect()).get(tr.as_str()).copied()
+        };
         for (ii, sm) in sums.iter().enumerate() {
             let cs = sm
                 .consts
@@ -6123,10 +6134,17 @@ impl Program {
                 // (an integer type is known already, before the layouts that evaluate constants (`[u8; N]`); the other
                 // types are resolved below)
                 let early = p.early_prim_ty(t).filter(|t| t.is_int()).unwrap_or(Ty::Unit);
-                if stat.is_none() && early != Ty::Unit && !p.const_unit_fns.is_empty()
+                if stat.is_none()
                     && let Some(owner) = header(ii).map(|index| &sums[index as usize])
                     && let (Some(trait_name), Some(self_ty)) = (&owner.impl_trait, &owner.impl_self_ty)
+                    && let declared = defaulted_trait(trait_name)
+                    && (early != Ty::Unit && !p.const_unit_fns.is_empty() || !owner.impl_trait_args.is_empty() || declared.is_some())
                 {
+                    if let Some(sm) = declared && !p.trait_type_defaults.contains_key(trait_name) {
+                        let params = sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect();
+                        p.trait_type_defaults.insert(trait_name.clone(), (p.edition, sm.adt_defaults.clone()));
+                        p.trait_params.insert(trait_name.clone(), params);
+                    }
                     p.early_trait_consts.insert(p.consts.len() as u32, EarlyTraitConst {
                         owner: self_ty.clone(), trait_name: trait_name.clone(),
                         arguments: owner.impl_trait_args.clone(), generics: owner.impl_generics.clone(),
@@ -15993,11 +16011,11 @@ impl Program {
             if let Some(&value) = self.const_values.get(&run) {
                 return Ok(value);
             }
-            let assumed = runs.assume && !runs.failed.contains(&run);
+            let assumed = runs.assume.filter(|_| !runs.failed.contains(&run));
             if !runs.missing.contains(&run) {
                 runs.missing.push(run);
             }
-            if assumed { Ok(1) } else { Err(error) }
+            assumed.ok_or(error)
         })
     }
 
@@ -16009,6 +16027,17 @@ impl Program {
         // (`<Foo as Bar>::SIZE`: the trait's under its qualified name, else the only `Foo::SIZE`; an expression with a
         // cast in it, `(1 as usize) + Foo::SIZE`, is not one)
         let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if self.const_index.get(name).is_some_and(|&index| !name.contains(' ') && self.undecided_const(index)) {
+            return Err(format!("type annotations needed: more impls than one of the trait give `{name}` (E0283)"));
+        }
+        // (`<S as Unit>::N` of `trait Unit<T = u8>`)
+        if let Some((base, (tr, last))) = name.split_once(" as ").and_then(|(base, rest)| Some((base, rest.split_once("::")?)))
+            && word(base) && word(tr) && word(last) && self.has_trait_type_defaults(tr)
+        {
+            let (value, ty) = self.eval_t(&crate::parse::parse_expr(&format!("<{base} as {tr}>::{last}"))?, 1, None).map_err(unplaced)?;
+            usize_typed(ty)?;
+            return u64::try_from(value).map_err(|_| format!("constant `{name}` is negative"));
+        }
         if let Some((base, rest)) = name.split_once(" as ").filter(|(b, r)| word(b) && r.split("::").all(word) && r.contains("::")) {
             if !self.const_index.contains_key(name) {
                 // (`type Alias = Foo;`: the impl's under `Foo`)
@@ -16171,6 +16200,17 @@ impl Program {
             return Ok(value as u128);
         }
         let expression = crate::parse::parse_expr(text)?;
+        // (`{ &2 }`: the evaluator reads a reference as what it refers to)
+        let mut value = &expression;
+        loop {
+            value = match value {
+                crate::parse::Expr::Paren(inner) => inner,
+                crate::parse::Expr::Block(None, _, block) | crate::parse::Expr::Const(block)
+                    if let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice() => tail,
+                crate::parse::Expr::Ref(..) => return Err(reference_argument("an integer, `bool` or `char`")),
+                _ => break,
+            };
+        }
         let value = self.eval_t(&expression, 1, None).map(|(value, _)| value as u128);
         value.map_err(unplaced).or_else(|error| self.ran_const(text, false, error))
     }
@@ -18689,6 +18729,75 @@ impl Program {
         Some(self.const_int_t(&constant.name, depth))
     }
 
+    /// The constant `member` of `<ty as tr<args>>`, where impls of the trait for other arguments give ty one of their own
+    /// (`impl Len<()> for S`, `impl Len<i32> for S`): Some(None) when the impl leaves it to the trait's default. None
+    /// where a generic impl may be the one
+    pub fn const_of_trait_arguments(&self, ty: Ty, tr: &str, args: &[Ty], member: &str) -> Option<Option<u32>> {
+        let mut args = args.to_vec();
+        self.fill_trait_type_defaults(tr, ty, &mut args).ok()?;
+        let mut others = false;
+        for &index in self.const_by_last.get(member)? {
+            let Some(declaration) = self.early_trait_consts.get(&index).filter(|d| d.trait_name == tr) else { continue };
+            let names: Vec<&str> = declaration.generics.iter().map(|(name, _)| name.as_str()).collect();
+            let mut solution = vec![None; names.len()];
+            if !self.resolve_g(&declaration.owner, &names).is_ok_and(|owner| self.match_ty_exact(owner, ty, &mut solution)) {
+                continue;
+            }
+            let mut arguments = declaration.arguments.iter().map(|a| self.resolve_g(a, &names).ok()).collect::<Option<Vec<Ty>>>()?;
+            self.fill_trait_type_defaults(tr, ty, &mut arguments).ok()?;
+            if arguments.len() == args.len() && arguments.iter().zip(&args).all(|(&a, &b)| self.match_ty_exact(a, b, &mut solution)) {
+                return names.is_empty().then_some(Some(index));
+            }
+            others = true;
+        }
+        others.then_some(None)
+    }
+
+    /// The arguments of the trait whose default method env is of
+    pub fn trait_arguments_in(&self, tr: &str, env: &TyEnv) -> Option<Vec<Ty>> {
+        self.trait_params.get(tr)?.iter().map(|name| env.params.iter().find(|(n, _)| n == name).map(|p| p.1)).collect()
+    }
+
+    /// The trait of an impl's constant, where the trait has arguments or impls for one type give it more than once
+    pub fn trait_of_const_impl(&self, index: u32) -> Option<&str> {
+        self.const_impls.get(&index).and_then(|im| im.trait_name.as_deref())
+            .or_else(|| self.early_trait_consts.get(&index).map(|d| d.trait_name.as_str()))
+    }
+
+    pub fn const_has_trait_arguments(&self, index: u32) -> bool {
+        self.early_trait_consts.get(&index).is_some_and(|d| !d.arguments.is_empty())
+    }
+
+    /// (const_of_trait_arguments of a path as written, `<S as Len<i32>>::SIZE`: its value)
+    fn eval_trait_arguments_const(
+        &self, owner: &crate::parse::Ty, tr: &crate::parse::Seg, member: &str, depth: u32, env: Option<&TyEnv>,
+    ) -> Option<R<(i128, Option<It>)>> {
+        let none = TyEnv::default();
+        let resolve = |ty: &crate::parse::Ty| self.resolve_env(&crate::ast_types::tysyn(ty, None).ok()?, env.unwrap_or(&none)).ok();
+        let ty = resolve(owner)?;
+        let args = tr.args.iter().filter(|a| !matches!(a, crate::parse::GArg::Lifetime(_))).map(|a| match a {
+            crate::parse::GArg::Ty(ty) if !crate::ast_summary::has_infer(ty) => resolve(ty),
+            _ => None,
+        }).collect::<Option<Vec<Ty>>>()?;
+        match self.const_of_trait_arguments(ty, &tr.name, &args, member)? {
+            Some(index) => Some(self.const_int_t(&self.consts[index as usize].name, depth)),
+            None => {
+                let &index = self.const_index.get(&format!("{}::{member}", tr.name))?;
+                Some(self.default_with_self(index, &tr.name, ty, depth))
+            }
+        }
+    }
+
+    /// Whether impls of one trait for other arguments of it give a type the constant (`impl ToInt<i8> for Z0`, `impl
+    /// ToInt<i16> for Z0`), which its bare name (`Z0::INT`) does not tell apart
+    fn undecided_const(&self, index: u32) -> bool {
+        let group = self.const_group.get(&index).map_or(&[][..], |&group| self.const_groups[group as usize].as_slice());
+        let Some(one) = self.early_trait_consts.get(&index).filter(|d| d.generics.is_empty()) else { return false };
+        group.iter().any(|other| *other != index && self.early_trait_consts.get(other).is_some_and(|d| {
+            d.generics.is_empty() && d.owner == one.owner && d.trait_name == one.trait_name
+        }) && self.consts[*other as usize].ty == self.consts[index as usize].ty)
+    }
+
     /// Array lengths outside the concrete range of Ty::Array can still
     /// be used by expressions that never materialize the array.
     pub fn wide_array_len(&self, length: &crate::parse::Expr) -> Option<u64> {
@@ -20015,6 +20124,9 @@ impl Program {
                 && let Some(ty) = crate::ast_types::tysyn(owner, None).ok()
                     .and_then(|syn| self.resolve_env(&syn, env.unwrap_or(&TyEnv::default())).ok())
                 && let Some(value) = self.eval_assoc_int(ty, None, &p.segs[0].name, depth) => value,
+            Expr::Path(Some(q), p) if let [tr, member] = p.segs.as_slice()
+                && (!tr.args.is_empty() || self.has_trait_type_defaults(&tr.name))
+                && let Some(value) = self.eval_trait_arguments_const(q, tr, &member.name, depth, env) => value,
             // `<u64 as Integer>::MAX_STR_LEN`
             Expr::Path(Some(q), p) if matches!(&**q, crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1) && !p.segs.is_empty() => {
                 let crate::parse::Ty::Path(None, tp) = &**q else { unreachable!() };
@@ -20105,7 +20217,10 @@ impl Program {
                 }
                 // (an impl's associated const: `i128::MAX_STR_LEN`)
                 let full = format!("{}::{}", p.segs[0].name, p.segs[1].name);
-                if self.const_index.contains_key(&full) {
+                if let Some(&index) = self.const_index.get(&full) {
+                    if self.undecided_const(index) {
+                        return Err(format!("type annotations needed: more impls than one of the trait give `{full}` (E0283)"));
+                    }
                     return self.const_int_t(&full, depth);
                 }
                 // (`Foo::Bar as usize`: a unit variant's discriminant)

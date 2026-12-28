@@ -10542,6 +10542,23 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                         if self.found.is_some() {
                             return;
                         }
+                        // (`width::<u16>(hi)` for `fn width<T>(f: fn() -> T)`: the pointer's result is the type written)
+                        let written: Vec<&crate::parse::GArg> = p.segs.iter().flat_map(|s| &s.args)
+                            .filter(|a| !matches!(a, crate::parse::GArg::Lifetime(_))).collect();
+                        let result_of = |t: &P| -> Option<P> {
+                            let P::Fn(ps, r, x) = t else { return None };
+                            let P::Path(None, q) = &**r else { return None };
+                            let [s] = q.segs.as_slice() else { return None };
+                            let k = tps.iter().position(|n| *n == s.name).filter(|_| s.args.is_empty())?;
+                            match written.get(k)? {
+                                crate::parse::GArg::Ty(t) if written.len() == tps.len() => Some(P::Fn(ps.clone(), Box::new(t.clone()), *x)),
+                                _ => None,
+                            }
+                        };
+                        if turbofish && let Some((a, m)) = args.iter().zip(&f.sig.params).find_map(|(a, (_, pt))| Some((a, self.fn_item_as_pointer(a, &result_of(pt)?)?))) {
+                            self.report(a, m);
+                            return;
+                        }
                         for (a, (_, pt)) in args.iter().zip(&f.sig.params) {
                             let text = crate::parse::ty_text(pt);
                             if !turbofish && tps.contains(&text.as_str()) {
@@ -10589,16 +10606,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
             sigs_of.entry(ii).or_default().push(id as u32);
         }
     }
-    let mut order: Vec<(u32, Vec<u32>)> = sigs_of.into_iter().collect();
-    order.sort_unstable_by_key(|(_, ids)| ids[0]);
-    for (ii, ids) in order {
-        let Some(it) = items.get(ii as usize).filter(|_| own(ii as usize)) else { continue };
-        // (only a body that names one of the results or writes `async`)
-        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|word| result_names.contains(word))) && !writes_async(it) {
-            continue;
-        }
-        let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
-        let id = ids.iter().copied().find(|&j| prog.names[j as usize].rsplit("::").next() == Some(f.sig.name.as_str())).unwrap_or(ids[0]) as usize;
+    // (the check of one body: that of the fn me, or a constant's initializer)
+    let mut check = |it: &SrcItem, me: u32, f: &ItemFn| -> Option<String> {
         let tps: Vec<&str> = f.sig.generics.params.iter().filter_map(|g| match g {
             GParam::Ty(n, ..) | GParam::Const(n, ..) => Some(n.as_str()),
             GParam::Lifetime(_) => None,
@@ -10610,8 +10619,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
             let words: Vec<&str> = t.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
             !words.iter().any(|w| matches!(*w, "impl" | "Self" | "_" | "__AsyncFut") || tps.contains(w))
         });
-        let shadow = ops.keys().copied().filter(|n| pattern_shadows(&f, n)).collect();
-        let mut w = W { prog, src, items, ops: &ops, methods: &methods, me: id as u32, f: &f, shadow, env: FxMap::default(), ret, found: None, user: user_text, extern_crates, moved: None };
+        let shadow = ops.keys().copied().filter(|n| pattern_shadows(f, n)).collect();
+        let mut w = W { prog, src, items, ops: &ops, methods: &methods, me, f, shadow, env: FxMap::default(), ret, found: None, user: user_text, extern_crates, moved: None };
         w.block(&f.block, true, 0);
         // (an item hoisted out of a fn body: at the line it was written on)
         let at = |p: crate::parse::Pos, m: String| {
@@ -10623,6 +10632,46 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
         }
         if moved.is_none() && let Some((p, m)) = w.moved {
             *moved = Some(at(p, m));
+        }
+        None
+    };
+    let mut order: Vec<(u32, Vec<u32>)> = sigs_of.into_iter().collect();
+    order.sort_unstable_by_key(|(_, ids)| ids[0]);
+    for (ii, ids) in order {
+        // (not the fns that check the constants, which are looked at below)
+        let Some(it) = items.get(ii as usize).filter(|it| own(ii as usize) && it.line / CONST_CHECK_LINE != 1) else { continue };
+        // (only a body that names one of the results or writes `async`)
+        if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|word| result_names.contains(word))) && !writes_async(it) {
+            continue;
+        }
+        let Some(f) = parse_fn(src, it).ok().flatten() else { continue };
+        let id = ids.iter().copied().find(|&j| prog.names[j as usize].rsplit("::").next() == Some(f.sig.name.as_str())).unwrap_or(ids[0]);
+        if let Some(error) = check(it, id, &f) {
+            return Some(error);
+        }
+    }
+    // (a constant's initializer, `const W: usize = width::<u16>(hi);`: as the body of a fn of the constant's type)
+    let constants = if result_names.is_empty() { 0 } else { prog.prelude_from as usize };
+    for (ii, it) in items.iter().take(constants).enumerate() {
+        use crate::lexer::ItemKind::{ImplMember, Normal, TraitMember};
+        if !matches!(it.kind, Normal | ImplMember(_) | TraitMember(_)) || !own(ii)
+            || !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|word| result_names.contains(word)))
+        {
+            continue;
+        }
+        use crate::parse::ItemKind::{Const, Fn, Static};
+        let Some(item) = crate::parse::parse_file(&src[it.start..it.end]).ok().and_then(|f| f.items.into_iter().next()) else { continue };
+        let (ty, value) = match item.kind {
+            Const(_, ty, Some(value)) => (ty, value),
+            Static(_, _, ty, value) => (Some(ty), value),
+            _ => continue,
+        };
+        let shell = crate::parse::parse_file("fn constant() {}").ok().and_then(|f| f.items.into_iter().next());
+        let Some(Fn(mut sig, Some(mut block))) = shell.map(|item| item.kind) else { continue };
+        sig.ret = ty;
+        block.stmts = vec![Stmt::Expr(value, false)];
+        if let Some(error) = check(it, u32::MAX, &ItemFn { attrs: vec![], sig, block, declaration: Default::default() }) {
+            return Some(error);
         }
     }
     None
