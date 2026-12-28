@@ -8171,6 +8171,32 @@ fn here() {}
 }
 
 #[test]
+fn trait_imports_recheck_aliases_before_and_after_fixed_prefixes() {
+    let source = "\
+pub mod source { pub mod inner { pub trait Ext {} } }
+pub mod facade { pub use crate::source as exported; }
+pub mod other { pub trait Ext {} }
+pub mod consumer {
+    use crate::source::inner as other;
+    use other::Ext;
+    fn local_alias() {}
+}
+pub mod client {
+    use crate::facade::exported::inner::Ext;
+    fn through_reexport() {}
+}
+";
+    let scopes = selected_trait_scopes(source, None, None, &[], &["source__inner__Ext", "other__Ext"]);
+    for line in [7, 11] {
+        let position = (line, 4);
+        let (_, _, visible) = scopes.iter().rev()
+            .find(|(start, end, _)| *start <= position && position <= *end)
+            .unwrap();
+        assert_eq!(visible, &["source__inner__Ext"], "line {line}");
+    }
+}
+
+#[test]
 fn private_dependency_module_cannot_shadow_the_crate_import() {
     let source = "\
 pub mod dep {
@@ -8410,6 +8436,8 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
         name: Vec<u8>,
         binding: Vec<u8>,
         public: bool,
+        direct: Option<usize>,
+        prefixes: Vec<(usize, usize)>,
     }
     let mut uses = Vec::new();
     let mut blocks = Vec::<(usize, usize, usize)>::new(); // open, close, parent slot
@@ -8458,15 +8486,26 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
             let mut items = vec![];
             use_walk(toks, s, k + 1, end, vec![], &mut items);
             let public = !LEXICAL || pub_before(toks, s, k);
-            for (path, binding) in items {
-                let (path, name) = if binding == b"*" {
-                    (path, b"*".to_vec())
-                } else if let Some((name, parent)) = path.split_last() {
-                    (parent.to_vec(), name.clone())
+            for (mut path, binding) in items {
+                let name = if binding == b"*" {
+                    b"*".to_vec()
+                } else if let Some(name) = path.pop() {
+                    name
                 } else {
                     continue;
                 };
-                uses.push(Import { scope, module, path, name, binding, public });
+                // Module declarations and crate roots are fixed across passes.
+                // Only aliases and the walk after a resolved prefix can change.
+                let direct = resolve(module, &path);
+                let mut prefixes = Vec::new();
+                if LEXICAL && direct.is_none() {
+                    for len in (1..path.len()).rev() {
+                        if let Some(target) = resolve(module, &path[..len]) {
+                            prefixes.push((len, target));
+                        }
+                    }
+                }
+                uses.push(Import { scope, module, path, name, binding, public, direct, prefixes });
             }
             from = end + 1;
         }
@@ -8519,9 +8558,14 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     }
     // (a module path's child modules: the modules one name longer)
     let mut children_of: LMap<&[Vec<u8>], Vec<usize>> = LMap::default();
+    let mut child_by_name: LMap<(&[Vec<u8>], &[u8]), usize> = LMap::default();
     for (target, (path, ..)) in mods.iter().enumerate() {
-        if let Some((_, parent)) = path.split_last() {
+        if let Some((name, parent)) = path.split_last() {
             children_of.entry(parent).or_default().push(target);
+            if LEXICAL {
+                // Like mod_of_path, prefer the first declaration of a path.
+                child_by_name.entry((parent, name.as_slice())).or_insert(target);
+            }
         }
     }
     // (a pass's: its aliases, type imports and imported traits by scope and name)
@@ -8565,9 +8609,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     };
     let module_path = |module: usize| mods.get(module).map_or(&[][..], |m| m.0.as_slice());
     let child_module = |module, name: &[u8]| {
-        let mut path = module_path(module).to_vec();
-        path.push(name.to_vec());
-        mod_of_path(&path)
+        child_by_name.get(&(module_path(module), name)).copied()
     };
     let module_binding = |aliases: &[ModuleAlias], ix: &Ix, from, module, name: &[u8]| {
         child_module(module, name)
@@ -8590,12 +8632,8 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
                 scope = blocks[scope - root_slot - 1].2;
             }
         }
-        resolve(import.module, &import.path).or_else(|| {
-            (1..import.path.len()).rev().find_map(|prefix_len| {
-                let (prefix, rest) = import.path.split_at(prefix_len);
-                let module = resolve(import.module, prefix)?;
-                walk(module, rest)
-            })
+        import.direct.or_else(|| {
+            import.prefixes.iter().find_map(|&(len, module)| walk(module, &import.path[len..]))
         })
     };
     // (a name a scope defines or imports by name shadows the same name from a glob: `use a::*; use b::M;` is b's M)
@@ -8656,7 +8694,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
                 add(import, name, "std::borrow::Borrow".to_owned(), glob);
                 continue;
             }
-            let Some(m) = (if LEXICAL { imported_module(&aliases, &ix, import) } else { resolve(import.module, &import.path) }) else { continue };
+            let Some(m) = (if LEXICAL { imported_module(&aliases, &ix, import) } else { import.direct }) else { continue };
             if LEXICAL && glob {
                 let parent = module_path(m);
                 next_aliases.extend(children_of.get(parent).map_or(&[][..], Vec::as_slice).iter().filter_map(|&target| {
