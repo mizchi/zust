@@ -1180,6 +1180,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macro_namespace_tokens_across_quoted_and_sparse_markers() {
+        let gap = "let free = 0; ".repeat(512);
+        let src = format!(r##"#![allow(test)]#[a(b!())]first!(); {gap}
+            // #[ignored] !
+            let s = "! #"; stringify!(nested!([inside]))last!(); plain; #[unfinished"##);
+        let toks = tokenize_text(src.as_bytes());
+        let protected = macro_ns_toks(&toks, src.as_bytes());
+        let names: Vec<_> = toks.iter().zip(protected).filter_map(|(&(kind, a, b), marked)| {
+            (marked && kind == 0).then(|| &src[a..b])
+        }).collect();
+        assert_eq!(names, ["allow", "test", "a", "b", "first", "stringify", "nested", "inside", "last", "unfinished"]);
+    }
+
+    #[test]
     fn block_tokens_match_scalar_at_every_alignment() {
         fn check(s: &[u8]) {
             let mut expected = Vec::new();
@@ -13838,16 +13852,23 @@ fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
     let mut out = vec![false; toks.len()];
     // (from the text's `#` and `!`, the tokens that begin an attribute or a macro's call, found by their places:
     // the tokens before one are passed as they are, and those of a protected one's brackets skipped)
-    let (mut next, mut from) = (0usize, 0usize);
+    let mut from = 0;
     for at in memchr::memchr2_iter(b'#', b'!', s) {
-        let j = from + toks[from..].partition_point(|t| t.1 < at);
-        from = j;
+        // Markers are usually close together in expanded code. Walk the
+        // tokens in order, but avoid reading a long run with no markers.
+        if from >= toks.len() { break; }
+        if toks[from].1 + 4096 < at {
+            from += gallop_partition(&toks[from..], |t| t.1 < at);
+        } else {
+            while from < toks.len() && toks[from].1 < at { from += 1; }
+        }
+        let j = from;
         if j >= toks.len() || toks[j].1 != at || toks[j].0 != 1 || toks[j].2 != at + 1 {
             continue;
         }
         let hash = s[at] == b'#';
         let Some(k) = (if hash { Some(j) } else { j.checked_sub(1) }) else { continue };
-        if k < next || k + 2 >= toks.len() {
+        if k + 2 >= toks.len() {
             continue;
         }
         let protected = if hash {
@@ -13874,7 +13895,7 @@ fn macro_ns_toks(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
                 e += 1;
             }
             out[open..e.min(toks.len())].fill(true);
-            next = e + 1;
+            from = e + 1;
         }
     }
     out
