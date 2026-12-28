@@ -18,7 +18,7 @@ patterns check	0.407	0.5	e69c2e92
 patterns edit	0.665	0.5	e69c2e92
 rw errors no-op	0.951	2	e69c2e92
 rw errors edit-app	35.924	0.5	26990e63
-rw errors edit-type	39.009	0.5	26990e63
+rw errors edit-type	38.771	0.5	45be638c
 rw derive no-op	0.963	2	e69c2e92
 rw derive edit-app	186.218	0.5	26990e63
 rw derive edit-type	94.874	0.5	edc1b6f1
