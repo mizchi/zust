@@ -1547,6 +1547,21 @@ pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     })
 }
 
+/// std's Cows in t, whose lifetime count does not see: the prelude declares them without one
+pub fn cows(prog: &Program, t: Ty, depth: u32) -> usize {
+    let go = |t: Ty| cows(prog, t, depth + 1);
+    match t {
+        _ if depth > 24 => 0,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => go(*i),
+        Ty::Struct(sid) => {
+            let (sd, base, _) = adt(prog, sid);
+            if prog.closure_of_struct.contains_key(&base) { 0 } else { usize::from(prog.is_cow_type(t)) + sd.args.iter().map(|&a| go(a)).sum::<usize>() }
+        }
+        Ty::Fn(ft) => go(ft.ret) + ft.params.iter().map(|&p| go(p)).sum::<usize>(),
+        _ => 0,
+    }
+}
+
 /// The trait objects count sees in t whose text writes no lifetime (`Box<dyn Error>`)
 pub fn default_dyns(prog: &Program, t: Ty, depth: u32) -> usize {
     let go = |t: Ty| default_dyns(prog, t, depth + 1);

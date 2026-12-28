@@ -6680,8 +6680,11 @@ impl Cx<'_> {
         }
         // (a path written without its lifetimes, R_ELIDED_ADT: in the result only of a type that has none, so that each
         // region of the result is one it names; in the parameter, fresh ones)
+        // (std's Cow writes one that count, by the prelude's declaration, does not see: `Vec<Cow<'i, str>>`)
         let rc_named = rc.iter().filter(|&&c| c <= R_STATIC).count();
-        if !rc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT) || super::regionck::count(self.prog, sig.ret, 0) != Some(rc_named) {
+        if !rc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT)
+            || super::regionck::count(self.prog, sig.ret, 0).is_none_or(|n| n != rc_named && n + super::regionck::cows(self.prog, sig.ret, 0) != rc_named)
+        {
             return false;
         }
         if !pc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED || c == R_ELIDED_ADT) {

@@ -22533,10 +22533,25 @@ impl Cx<'_> {
                 let tr = tr.trim();
                 self.prog.ref_impls_of.get(tr).is_some_and(|impls| impls.iter().any(|(m, _)| *m)) && declares(tr).is_some()
             }));
+        // (a trait of the program's whose impls for t its arguments tell apart, a blanket one among them)
+        let impls_by_args = |bound: &str, t: Option<Ty>| {
+            let Some((tr, _)) = bound.split_once('<') else { return false };
+            let tr = tr.trim();
+            self.prog.user_traits.contains(tr) && self.prog.impl_targs.get(tr).is_some_and(|impls| {
+                impls.iter().any(|e| matches!(e.0, Ty::Param(_)))
+                    && impls.iter().filter(|e| t.is_none_or(|t| self.prog.match_ty(e.0, t, &mut vec![None; e.2]))).nth(1).is_some()
+            })
+        };
         let declared_param = || -> Option<String> {
+            // (or one of a trait whose impls its arguments tell apart, quick-xml's `self.reader.read_text(buf)` of `R:
+            // XmlSource<'i, B>`, at `&[u8]` by the impl of `XmlSource<'a, ()>` for it or by the blanket one of
+            // `XmlSource<'b, &'b mut Vec<u8>>`)
+            let by_args = || !self.prog.impl_targs.is_empty() && self.prog.sigs[self.root as usize].generics.iter().any(|(_, bounds)| {
+                bounds.iter().any(|bound| impls_by_args(bound, None) && declares(bound.split('<').next().unwrap_or(bound).trim()).is_some())
+            });
             // (also a name two traits declare, a field's or a dereference's receiver, `self.0.m()` of `T: Foo + Bar`)
             if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) && !self.prog.multi_trait_methods.contains(method)
-                && !forwards_mut() { return None; }
+                && !forwards_mut() && !by_args() { return None; }
             let mut g = self.gen_ty(recv, 0)?;
             while let Ty::Ref(_, i) = g {
                 g = *i;
@@ -22634,6 +22649,7 @@ impl Cx<'_> {
                         b.contains('<')
                             && self.prog.impl_targs.get(b.split('<').next().unwrap_or(b).trim())
                                 .is_some_and(|es| es.iter().filter(|e| matches!(e.0, Ty::Param(_))).nth(1).is_some())
+                            || impls_by_args(b, Some(t))
                     })
             })
         });
