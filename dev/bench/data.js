@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798422073854,
+  "lastUpdate": 1798422085164,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -544487,6 +544487,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9e754464ed0b4532484d4d1ad6db660665bf6df7"
         },
         "date": 1798420728418,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.927,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 89.286,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 78.125,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 72.727,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 82.353,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.742,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f413fc1f22776f51122d38d99f0abf61d7ed3a09",
+          "message": "Refresh the KPI snapshots and add Dioxus build times to the dashboard (#3129)",
+          "timestamp": "2026-12-28T10:14:37+09:00",
+          "tree_id": "b8504ccaf7e8b0260469081953c1f35bc9b3f9e5",
+          "url": "https://github.com/mizchi/zust/commit/f413fc1f22776f51122d38d99f0abf61d7ed3a09"
+        },
+        "date": 1798422083378,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
