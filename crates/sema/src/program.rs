@@ -15679,7 +15679,7 @@ impl Program {
                 }
                 let bt = r(self_ty)?;
                 let args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
-                if let Some(value) = self.unique_assoc_of_targs(bt, tr, &args, member).or_else(|| self.own_impl_assoc(bt, tr, &args, member)) {
+                if let Some(value) = self.declared_assoc_of_targs(bt, tr, &args, member) {
                     return Ok(value);
                 }
                 let tuple = r(base)?;
@@ -25843,7 +25843,13 @@ impl Program {
         self.assoc_of_targs_matching(t, tr, args, name, false)
     }
 
-    /// Resolve a projection used as an inference constraint only when one impl matches.
+    /// A projection in a generic body can refer to the impl in its
+    /// original parameters. Matching that impl against itself does not
+    /// necessarily bind the parameters, even though its value is known.
+    pub fn declared_assoc_of_targs(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        self.unique_assoc_of_targs(t, tr, args, name).or_else(|| self.own_impl_assoc(t, tr, args, name))
+    }
+
     /// The associated type of the impl whose self type and trait arguments are these very types, in its own
     /// parameters: `Self::Response` in the items of `impl<C> Service<u32> for Mk<C>`, which matching `Mk<C>` against
     /// itself leaves C unbound for (tonic's `type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>`)
@@ -25856,6 +25862,7 @@ impl Program {
         own.all(|a| a.value == value).then_some(value)
     }
 
+    /// Resolve a projection used as an inference constraint only when one impl matches.
     pub fn unique_assoc_of_targs(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
         self.assoc_of_targs_matching(t, tr, args, name, true)
     }

@@ -22032,7 +22032,24 @@ impl Cx<'_> {
                 {
                     sid = *pointee;
                 }
-                self.written_field_ty(sid, f)
+                // A field reached through Deref is still written in terms
+                // of the caller's parameters. Keep them for pattern bindings,
+                // e.g. Some(ref r) = wrapper.reader where Target = Unit<R>.
+                for _ in 0..8 {
+                    if let Some(field) = self.written_field_ty(sid, f) {
+                        return Some(field);
+                    }
+                    if !self.prog.has_deref(sid)
+                        || self.prog.structs[self.prog.base_of(sid) as usize].fields.iter().any(|x| x.0 == *f)
+                    {
+                        return None;
+                    }
+                    let target = self.prog.declared_assoc_of_targs(Ty::Struct(sid), "Deref", &[], "Target")?;
+                    let Ty::Struct(next) = self.strip_refs(target) else { return None };
+                    if next == sid { return None; }
+                    sid = next;
+                }
+                None
             }
             _ => None,
         }
