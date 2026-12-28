@@ -672,6 +672,10 @@ fn direct_temps_in(prog: &Program, e: &Expr, in_let: bool, out: &mut Vec<usize>)
             if made_temp(prog, r) || method == "drain" {
                 out.push(&**r as *const Expr as usize);
             }
+            // (and one the receiver is an explicit reference to, `(&mk(1)).get()`: an argument like the others)
+            if matches!(strip(r), Expr::Ref(..)) {
+                collect_refs(prog, r, out, true);
+            }
             a
         }
         _ => return,
@@ -4612,9 +4616,27 @@ impl Cx<'_> {
                 }
                 // (a `Drop` of a type that holds no reference sees no loan: `Token` in `(Cell<Option<&i32>>, Token)`,
                 // whose drop needs nothing the cell borrows alive, as rustc's drop check requires only its parameters)
-                (prog.impls.contains(&(base, "Drop".to_string())) && has_refs(prog, t, 0))
-                    || sd.fields.iter().any(|f| self.dropck(f.1, depth + 1))
-                    || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.dropck(f.1, depth + 1)))
+                // (nor does a field declared to own a trait object with no lifetime, `Option<Box<dyn Fn(u8) + Send>>`: the
+                // object is 'static there, whatever the struct's parameters borrow (zune-jpeg's `JpegDecoder<T>`). Not
+                // `Box<dyn Read + 'a>`, which names a region of the struct's)
+                let declared = &prog.structs[base as usize];
+                let regions = prog.adt_regions.get(&base);
+                // (index: the field's place among all variants' fields)
+                let owned = |f: Option<&(String, Ty, u32)>, index: usize| {
+                    f.is_some_and(|f| super::owned_param(prog, f.1, 0))
+                        && regions.and_then(|r| r.fields.get(index)).is_none_or(|slots| slots.iter().all(|&slot| slot >= crate::types::R_STATIC))
+                };
+                if prog.impls.contains(&(base, "Drop".to_string())) && has_refs(prog, t, 0)
+                    || sd.fields.iter().enumerate().any(|(i, f)| self.dropck(f.1, depth + 1) && !owned(declared.fields.get(i), i))
+                {
+                    return true;
+                }
+                let mut index = 0;
+                sd.variants.iter().enumerate().any(|(k, v)| v.fields.iter().enumerate().any(|(i, f)| {
+                    let at = index;
+                    index += 1;
+                    self.dropck(f.1, depth + 1) && !owned(declared.variants.get(k).and_then(|v| v.fields.get(i)), at)
+                }))
             }
             Ty::Box(i) | Ty::Array(i, _) => self.dropck(*i, depth + 1),
             // (a trait object's drop is not known: it may use all it borrows (`Box<dyn FnMut()>` of a closure that

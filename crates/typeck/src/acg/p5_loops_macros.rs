@@ -5247,13 +5247,16 @@ impl Cx<'_> {
             let ty = Ty::Struct(sid);
             return Ok((Some(self.temp(ty)), ty));
         }
-        let expected = expected.or_else(|| {
-            if !self.prog.sigs[id as usize].is_generic() {
-                return None;
-            }
+        // (what inference found, also where the bound of the parameter it is passed for leaves its result open: `mk(Vec::new,
+        // &mut lists)` of `fn mk<T, F: FnOnce() -> T>(f: F, to: &mut Vec<T>)`)
+        let open = expected.is_none_or(|ty| matches!(ty, Ty::Fn(_)) && self.prog.has_param(ty));
+        let recorded = if open && self.prog.sigs[id as usize].is_generic() {
             self.lets.get(&(e as *const Expr as usize)).copied()
                 .filter(|&ty| matches!(ty, Ty::Fn(_)) && !self.prog.has_param(ty))
-        });
+        } else {
+            None
+        };
+        let expected = recorded.or(expected);
         self.fn_value_with_owner(e, id, expected, None)
     }
 

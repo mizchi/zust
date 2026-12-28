@@ -2118,6 +2118,18 @@ mod dep {
         assert!(out.contains("let e = d__a__E { x: 1 };"), "{out}");
     }
 
+    /// A type with type arguments at a path's head in a value's place, `let v = V::<u8>::new();`: a struct with fields
+    /// is no value, and the block's import of it is found among types (rav1e's `ArrayVec::<_, N>::from_iter(..)`)
+    #[test]
+    fn a_path_head_with_type_arguments_takes_a_block_import_of_the_type() {
+        let src = "mod d {\n    pub mod a { pub struct V<T> { pub x: Option<T> } impl<T> V<T> { pub fn new() -> Self { V { x: None } } } }\n    \
+                   pub struct H<T> { v: T }\n    \
+                   pub fn run() { use crate::a::V; let e = V::<u8>::new(); let h = H { v: V::<u8>::new() }; let _ = (e.x, h.v); }\n}\nfn main() {}\n";
+        let out = rename_module_collisions_in(src, &["d".to_string()]).unwrap();
+        assert!(out.contains("let e = d__a__V::<u8>::new();"), "{out}");
+        assert!(out.contains("v: d__a__V::<u8>::new()"), "{out}");
+    }
+
     /// A source that starts with `(` (`(u8)` beside a renamed `fn u8`): the walk back of a call's argument stops at the
     /// first token (#254 review)
     #[test]
@@ -11941,7 +11953,12 @@ fn rename_module_collisions_pass(
             && !variant_tok[block_of[start - 2] - 1]
             && record_expression_open(&toks, s, block_of[start - 2], true)
             && is_shorthand_field(&toks, s, start - 2, j, true);
-        let want = if call || field_value {
+        // (what type arguments and one more `::` follow, `ArrayVec::<_, N>::new()`, is a type wherever it stands)
+        let typed_head = j + 3 < toks.len() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && is_sym(j + 3, b'<')
+            && turbofish_end(&toks, s, j + 3).is_some_and(|end| end + 2 < toks.len() && is_sym(end + 1, b':') && is_sym(end + 2, b':'));
+        let want = if typed_head {
+            NS_TYPE
+        } else if call || field_value {
             NS_VALUE
         } else if type_place_before(&toks, s, start)
             || (start > 0 && is_sym(start - 1, b'<') && after < toks.len() && is_id(after, b"as")

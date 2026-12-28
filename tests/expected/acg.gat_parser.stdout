@@ -1,0 +1,12 @@
+Ok(("x", [1, 2, 3]))
+Ok(("x", "123"))
+Ok(("x", "12"))
+Ok(("x", [2, 3]))
+Ok(("x", "-12")) Ok(("", "3")) Err(Error(Er { input: "x", code: 3 }))
+Ok(("a", 1)) Err(Error(Error("a")))
+false
+true
+Ok(("a", Some('1')))
+Ok(("a", 1)) Err(Error(Error("a")))
+Ok(("", 1)) Err(Error(Error("1a")))
+true

@@ -188,6 +188,14 @@ pub struct Solver<'p> {
     /// `[(); N]` once the length is known (a const argument's form). The length the shape has is the callee's own
     /// mark, which means nothing in the caller: a later use gives it (`Slim { teddy, masks }`, aho-corasick)
     pub len_vars: crate::fxhash::FxMap<u32, u32>,
+    /// In an instance of a generic fn, the arguments of a generic associated type whose value drops them (`T` of `<Check
+    /// as Mode>::Output<T>`, `type Output<T> = ();`), by the value's variable. rustc infers the generic body, where two
+    /// such projections of one receiver that meet have the same arguments: nom's `OM::Output::bind(Vec::new)`, whose T
+    /// the fn's `(I, <OM::Output as Mode>::Output<Vec<O>>)` gives
+    pub(crate) gat_args: crate::fxhash::FxMap<u32, Vec<u32>>,
+    pub(crate) keep_gat_args: bool,
+    /// The own arguments of the projection that gat_var has just left open, of a type parameter's
+    open_gat: Option<Vec<u32>>,
 }
 
 pub(crate) struct DeferredOpaque {
@@ -197,6 +205,10 @@ pub(crate) struct DeferredOpaque {
     pub factory_args: Vec<Option<u32>>,
     pub trait_name: String,
     pub trait_args: Vec<u32>,
+    /// the bound's associated types (`impl Parser<I, Output = O, Error = E>`)
+    pub bindings: Vec<(String, u32)>,
+    /// what the bound takes and returns, of a callable one (`impl FnMut(I) -> IResult<I, char, E>`)
+    pub signature: Option<(Vec<u32>, u32)>,
 }
 
 impl<'p> Solver<'p> {
@@ -251,6 +263,9 @@ impl<'p> Solver<'p> {
             gen_fns: vec![],
             intrinsic_vals: vec![],
             len_vars: Default::default(),
+            gat_args: Default::default(),
+            keep_gat_args: false,
+            open_gat: None,
         }
     }
 }
@@ -360,7 +375,23 @@ impl<'p> Solver<'p> {
         self.parent[from as usize] = to;
         self.int_lit[to as usize] |= self.int_lit[from as usize];
         self.float_lit[to as usize] |= self.float_lit[from as usize];
+        if !self.gat_args.is_empty() {
+            self.join_gat_args(from, to);
+        }
     }
+
+    /// The arguments kept for a generic associated type's projection (gat_args), of two variables that are one now: both
+    /// projections' arguments are equal
+    #[cold]
+    #[inline(never)]
+    fn join_gat_args(&mut self, from: u32, to: u32) {
+        let Some(from) = self.gat_args.remove(&from) else { return };
+        match self.gat_args.get(&to).cloned() {
+            Some(to) => from.into_iter().zip(to).for_each(|(x, y)| self.unify(x, y)),
+            None => _ = self.gat_args.insert(to, from),
+        }
+    }
+
     /// `==` の両辺: Vec と配列 (`PartialEq<[U; N]> for Vec<T>`) なら要素の型どうし、それ以外は普通に単一化する
     pub fn seq_unify(&mut self, a: u32, b: u32) {
         let (fa, fb) = (self.find(a), self.find(b));
@@ -1011,7 +1042,9 @@ impl<'p> Solver<'p> {
                 }
                 self.link(a, b);
             }
-            (Some(Shape::Known(x)), Some(Shape::Known(y))) if x == y => self.link(a, b),
+            (Some(Shape::Known(x)), Some(Shape::Known(y))) if x == y => {
+                self.link(a, b);
+            }
             // A generic callback used before a later assignment can still
             // acquire its signature from the concrete destination.
             (Some(Shape::Known(Ty::Dyn(x))), Some(Shape::Known(Ty::Dyn(y))))
@@ -1429,6 +1462,13 @@ impl<'p> Solver<'p> {
                     let r = self.known_g(r0, &mut pv);
                     return Some((ps, r));
                 }
+                None if self.deferred_opaque.is_some() => {
+                    if !self.gen_fns.is_empty() && let Some(signature) = self.gen_fn_sig(r, n) {
+                        return Some(signature);
+                    }
+                    let signature = self.opaque_witness(r)?.signature.clone()?;
+                    return (signature.0.len() == n).then_some(signature);
+                }
                 None if !self.gen_fns.is_empty() => return self.gen_fn_sig(r, n),
                 _ => return None,
             }
@@ -1531,6 +1571,29 @@ impl<'p> Solver<'p> {
         let p = self.prog;
         let (source, arg, member, None) = p.tdb.forwarded_reference(tr, args, name)? else { return None };
         self.callback_future_projection(base, start, source, &[arg], member)
+    }
+
+    /// The member of tr a callable has by the trait's blanket impl for them while its types are still open: the error
+    /// of nom's `char('-').parse(input)`, `<F as Parser<I>>::Error` of an `impl FnMut(I) -> IResult<I, char, E>`, is
+    /// that E
+    #[cold]
+    fn callable_projection(&mut self, receiver: u32, tr: &str, args: &[u32], member: &str) -> Option<u32> {
+        let prog = self.prog;
+        let (signature, formals, value) = prog.tdb.callable_member(tr, args.len(), member)?;
+        let root = self.find(receiver);
+        match self.shape[root as usize] {
+            None | Some(Shape::Clo(..) | Shape::Fnp(..)) => {}
+            Some(Shape::Adt(base, ..)) if prog.is_closure(base) => {}
+            _ => return None,
+        }
+        let (inputs, output) = self.callable(receiver, signature.params.len())?;
+        let mut vars = vec![];
+        let formals = formals.iter().chain(&signature.params).chain([&signature.ret]);
+        for (&formal, actual) in formals.zip(args.iter().copied().chain(inputs).chain([output])) {
+            let formal = self.known_g(formal, &mut vars);
+            self.unify(formal, actual);
+        }
+        Some(self.known_g(value, &mut vars))
     }
 
     // For an unambiguous impl of the form Trait<A> for Wrapper<B>, the
@@ -1813,6 +1876,51 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// `<S as Tr>::X<T>` of a generic associated type while its own arguments may be open: the value of the one impl the
+    /// receiver and the trait's arguments select, over the arguments' variables (`Emit`'s `type Output<T> = T;`)
+    fn gat_var(&mut self, v: u32, name: &str) -> Option<u32> {
+        let (name, tr) = crate::ast_types::split_trait_assoc(name);
+        let (member, count) = crate::ast_types::gat_name(name)?;
+        let prog = self.prog;
+        let root = self.find(v);
+        let base = match self.shape[root as usize]? {
+            Shape::Adt(base, ..) => base,
+            Shape::Known(Ty::Struct(sid)) if self.keep_gat_args => prog.base_of(sid),
+            _ => return None,
+        };
+        if !prog.is_tuple(base) {
+            return None;
+        }
+        let vars = self.adt_view(root, base);
+        let (&receiver, args) = vars.split_first()?;
+        if args.len() < count || !self.known_in_full(receiver, 0) {
+            return None;
+        }
+        let (trait_args, own) = args.split_at(count);
+        let receiver = self.resolve(receiver)?;
+        let trait_args: Vec<Ty> = trait_args.iter().map(|&x| if self.known_in_full(x, 0) { self.resolve(x) } else { None }).collect::<Option<_>>()?;
+        let mut defs = prog.gat_defs(receiver, member, tr, &trait_args, own.len());
+        let Some((def, args)) = defs.next() else {
+            // (a type parameter's in the generic fn's own check, `M::Output<T>`: a projection of its own, equal to
+            // another only with equal arguments)
+            if self.keep_gat_args && matches!(receiver, Ty::Struct(sid) if prog.is_placeholder(sid)) {
+                self.open_gat = Some(own.to_vec());
+            }
+            return None;
+        };
+        if defs.next().is_some() {
+            return None;
+        }
+        let mut pv: Vec<Option<u32>> = args.into_iter().map(|t| Some(self.known(t))).collect();
+        pv.push(None); // the GAT marker
+        pv.extend(own.iter().map(|&x| Some(x)));
+        let value = self.known_g(def.value, &mut pv);
+        if self.keep_gat_args && prog.gat_dropped(def) && matches!(self.shape[value as usize], Some(Shape::Known(_))) {
+            self.gat_args.insert(value, own.to_vec());
+        }
+        Some(value)
+    }
+
     fn assoc_var_at(&mut self, v: u32, name: &str, depth: u8) -> Option<u32> {
         if depth >= 16 {
             return None;
@@ -1850,6 +1958,14 @@ impl<'p> Solver<'p> {
                     let vars = self.adt_vars_of(st, l);
                     let (&receiver, args) = vars.split_first()?;
                     let member = member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member);
+                    if self.deferred_opaque.is_some() && let Some(bound) = self.opaque_binding(receiver, Some(tr), member) {
+                        return Some(bound);
+                    }
+                    if prog.tdb.has_callable_signatures() && !self.known_in_full(receiver, 0)
+                        && let Some(value) = self.callable_projection(receiver, tr, args, member)
+                    {
+                        return Some(value);
+                    }
                     let Some(args) = args.iter().map(|&arg| {
                         if !self.known_in_full(arg, 0) { return None; }
                         self.resolve(arg)
@@ -1921,10 +2037,28 @@ impl<'p> Solver<'p> {
                     let value = prog.assoc_of(receiver, qualified)?;
                     return Some(self.known(value));
                 }
+                // (of generic impls for several instances of the type, the one the type fits: exr's `IntoNonRecursive for
+                // Recursive<NoneMore, A>`, `for Recursive<Recursive<NoneMore, A>, B>`, .. of a list of three)
+                let several = def.ngen != 0 && defs.clone().any(|other| other.trait_name == def.trait_name && other.self_ty != def.self_ty);
+                let def = if several {
+                    let mut fitting = std::iter::once(def).chain(defs.clone())
+                        .filter(|other| other.trait_name == def.trait_name && self.fits(v, other.self_ty, 0));
+                    let first = fitting.next()?;
+                    if fitting.any(|other| other.self_ty != first.self_ty) {
+                        return None;
+                    }
+                    first
+                } else {
+                    def
+                };
                 let Ty::Struct(ssid) = def.self_ty else { return None };
                 let sargs = prog.structs[ssid as usize].args.clone();
                 let vars = self.adt_vars_of(st, l);
                 let mut pv: Vec<Option<u32>> = vec![None; def.ngen];
+                // (an impl's parameter within an argument, `A` of `Recursive<NoneMore, A>`'s list one deeper)
+                if sargs.iter().any(|&a| !matches!(a, Ty::Param(_)) && prog.has_param(a)) {
+                    self.unify_pat(v, def.self_ty, &mut pv, 0);
+                }
                 for (a, &vv) in sargs.iter().zip(&vars) {
                     if let Ty::Param(i) = a {
                         if let Some(slot) = pv.get_mut(*i as usize) {
@@ -2059,6 +2193,11 @@ impl<'p> Solver<'p> {
                 Some(self.known_g(value, &mut pv))
             }
             // (参照の型への impl の関連型: `impl IntoIterator for &Coll` の IntoIter)
+            // (`F::Output` of a closure or a fn, `type Item = F::Output;` of rayon's `impl<I, F: Fn(I::Item) -> R, R>
+            // ParallelIterator for Map<I, F>`: its result)
+            Some(Shape::Clo(st, count) | Shape::Fnp(st, count, _)) => {
+                (name == crate::ast_types::FN_OUTPUT).then(|| self.adt_args[(st + count) as usize])
+            }
             // (and of an impl for arrays, slices, pointers or Boxes, once the type is known: `A::Item` with `A = [u32;
             // 4]` and `impl<T, const N: usize> Array for [T; N]` (smallvec))
             Some(sh @ (Shape::Ref(..) | Shape::Arr(..) | Shape::Slc(..) | Shape::Ptr(..) | Shape::Bx(..))) => {
@@ -2102,8 +2241,25 @@ impl<'p> Solver<'p> {
                 let value = def.value;
                 Some(self.known_g(value, &mut pv))
             }
+            // (`Self::Output` of the trait's own method, called on a result whose `impl Trait` is still open: nom's
+            // `preceded(space0, tag("film")).parse(input)`)
+            None if self.deferred_opaque.is_some() => {
+                let (member, tr) = crate::ast_types::split_trait_assoc(name);
+                self.opaque_binding(v, tr, member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member))
+            }
             _ => None,
         }
+    }
+
+    /// What the bound of a call's `impl Trait` result, still open, binds the trait's member to: O for the `Output` of
+    /// nom's `-> impl Parser<I, Output = O, Error = E>`
+    #[cold]
+    fn opaque_binding(&mut self, value: u32, tr: Option<&str>, member: &str) -> Option<u32> {
+        let witness = self.opaque_witness(value)?;
+        if tr.is_some_and(|tr| tr != witness.trait_name) {
+            return None;
+        }
+        witness.bindings.iter().find(|(name, _)| name == member).map(|&(_, bound)| bound)
     }
 
     /// A unique blanket impl exposes a component of the Result its receiver projects.
@@ -2665,9 +2821,12 @@ impl<'p> Solver<'p> {
                 // (or a bound of a trait that a blanket impl gives the callables of a signature, nom's `F: Parser<I,
                 // O, E>` of `impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`: that signature with
                 // the bound's arguments, so a combinator's result passed for F (`opt(char('-'))`) takes I from it)
-                if let Some(signature) = self.blanket_callable_bound(generics, self_ty, &bounds[..]) {
+                if let Some((signature, count)) = self.blanket_callable_bound(generics, self_ty, &bounds[..], pv.len()) {
+                    let own = pv.len();
+                    pv.resize(count.max(own), None);
                     let ks: Vec<u32> = signature.params.iter().map(|&t| self.known_g(t, pv)).collect();
                     let kr = self.known_g(signature.ret, pv);
+                    pv.truncate(own);
                     match pv.get(g).copied().flatten() {
                         Some(v) => match self.callable(v, ks.len()) {
                             Some((cps, cr)) => {
@@ -2709,10 +2868,32 @@ impl<'p> Solver<'p> {
             }
         }
     }
+    /// The closures among the arguments of an ADT's value v, whose parameters the ADT bounds by a signature (`struct
+    /// Guard<T, D, F: FnMut(&D, &mut T)>`): what they take and return, by the other arguments
+    #[cold]
+    pub fn unify_adt_closure_bounds(&mut self, v: u32, bounds: &[(usize, String)]) {
+        let root = self.find(v);
+        let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return };
+        let prog = self.prog;
+        let generics: Vec<(String, Vec<String>)> = prog.structs[base as usize].generics.iter().map(|g| (g.clone(), vec![])).collect();
+        let mut arguments: Vec<Option<u32>> = self.adt_vars_of(start, len).into_iter().map(Some).collect();
+        for (k, bound) in bounds {
+            let Some(value) = arguments.get(*k).copied().flatten() else { continue };
+            let closure = self.find(value);
+            if !matches!(self.shape[closure as usize], Some(Shape::Clo(..))) {
+                continue;
+            }
+            let Some((_, params, result)) = crate::ast_summary::parse_fn_bound(bound) else { continue };
+            if let Some((taken, returned)) = self.callable(value, params.len()) {
+                self.unify_fn_bound(&generics, None, &mut arguments, &params, &result, taken, returned);
+            }
+        }
+    }
     /// The signature of the callables a blanket impl gives one of bounds' traits (`Parser<I, O, E>` of nom's `impl<I, O,
     /// E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`), in the type parameters of generics: the impl's
-    /// with the bound's arguments
-    fn blanket_callable_bound(&self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, bounds: &[String]) -> Option<crate::types::FnTy> {
+    /// with the bound's arguments and bindings. What it leaves open are the type parameters from `open` on, up to the
+    /// number returned
+    fn blanket_callable_bound(&self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, bounds: &[String], open: usize) -> Option<(crate::types::FnTy, usize)> {
         let prog = self.prog;
         if !prog.tdb.has_callable_signatures() {
             return None;
@@ -2726,11 +2907,17 @@ impl<'p> Solver<'p> {
             }
             let Some((tr, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
             let Some(arguments) = arguments.iter().map(|a| prog.resolve_callable_bound_type(a, &names, generics, self_ty).ok()).collect::<Option<Vec<Ty>>>() else { continue };
-            let Some(signature) = prog.tdb.partial_closure_signature(prog, &tr, &arguments) else { continue };
+            let bindings: Vec<(String, Ty)> = if bound.contains('=') {
+                crate::ast_summary::assoc_bindings(bound).into_iter()
+                    .filter_map(|(name, t)| Some((name, prog.resolve_callable_bound_type(&t, &names, generics, self_ty).ok()?))).collect()
+            } else {
+                vec![]
+            };
+            let Some((signature, end)) = prog.tdb.bound_closure_signature(prog, &tr, &arguments, &bindings, Some(open)) else { continue };
             if found.is_some() {
                 return None;
             }
-            found = Some(signature.clone());
+            found = Some((signature.clone(), end));
         }
         found
     }
@@ -3123,7 +3310,7 @@ impl<'p> Solver<'p> {
 
     /// Whether variable v is an instance, or a reference to one, with an integer literal's variable among its type
     /// arguments, at most 4 levels in
-    fn holds_int_lit(&mut self, v: u32, depth: u32) -> bool {
+    pub(crate) fn holds_int_lit(&mut self, v: u32, depth: u32) -> bool {
         let r = self.find(v);
         match self.shape[r as usize] {
             None => depth > 0 && self.int_lit.get(r as usize).copied().unwrap_or(false),
@@ -3833,14 +4020,18 @@ impl<'p> Solver<'p> {
                 // projection, or keep expanding it with fresh receiver variables.
                 if self.active_projections.len() < 16 && !self.active_projections.contains(&goal) {
                     self.active_projections.push(goal);
-                    let resolved = self.assoc_var(b, goal.1);
+                    let resolved = self.gat_var(b, goal.1).or_else(|| self.assoc_var(b, goal.1));
                     self.active_projections.pop();
                     if let Some(v) = resolved {
+                        self.open_gat = None;
                         return v;
                     }
                 }
                 // Retry after more of the receiver and its bounds are known.
                 let v = self.var();
+                if let Some(own) = self.open_gat.take() {
+                    self.gat_args.insert(v, own);
+                }
                 self.assoc_later.push((b, a.name.clone(), v));
                 v
             }
@@ -4134,6 +4325,27 @@ impl<'p> Solver<'p> {
         result.filter(|&ty| !prog.has_param(ty))
     }
 
+    /// The arguments that a generic associated type drops (gat_args) where the impl's fn id writes its value, `fn bind<T,
+    /// F: FnOnce() -> T>(_: F) -> Self::Output<T> {}` of a `type Output<T> = ();`: the trait's declaration names them,
+    /// over the same parameters of the fn's own
+    #[cold]
+    fn declared_gat_args(&mut self, id: u32, declared: u32, args: &[u32], skip: usize, ret: u32, given: &[Option<u32>]) {
+        let prog = self.prog;
+        let (sig, decl) = (&prog.sigs[id as usize], &prog.sigs[declared as usize]);
+        let own = decl.generics.len() - 1;
+        let (Some(self_ty), Some(first)) = (sig.self_ty, given.len().checked_sub(own)) else { return };
+        let mut pv = given.to_vec();
+        let mut vars = vec![Some(self.known_g(self_ty, &mut pv))];
+        vars.extend_from_slice(&given[first..]);
+        let params = decl.params.iter().skip(skip).copied().zip(args.iter().copied());
+        for (ty, var) in params.chain([(decl.ret, ret)]) {
+            if prog.names_gat(ty, 0) {
+                let written = self.known_g(ty, &mut vars);
+                self.unify(var, written);
+            }
+        }
+    }
+
     /// apply_self, with the type variables of some of the callee's generics given (a turbofish's: `id::<u32>(c)`)
     pub fn apply_with(
         &mut self,
@@ -4161,6 +4373,8 @@ impl<'p> Solver<'p> {
                 if let (Some(t), true) = (self_ty, sig.trait_of.is_some()) {
                     pv[0] = Some(self.known(t));
                 }
+                let declared = if self.keep_gat_args { self.prog.gat_declaration(id) } else { None };
+                let given = declared.map(|_| args.clone());
                 for (a, p) in args.into_iter().zip(params) {
                     let k = self.known_g(p, &mut pv);
                     self.unify_argument(a, k);
@@ -4180,6 +4394,9 @@ impl<'p> Solver<'p> {
                     return self.known(ty);
                 }
                 let r = self.known_g(ret, &mut pv);
+                if let (Some(declared), Some(args)) = (declared, given) {
+                    self.declared_gat_args(id, declared, &args, skip, r, &pv);
+                }
                 self.keep_open_bindings(&prog.sigs[id as usize].generics, &pv, open);
                 if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 {
                     self.queue_opaque_call(id, r, &mut pv);
@@ -4223,7 +4440,7 @@ impl<'p> Solver<'p> {
         }
         if arguments.contains(&None) && prog.opaque_return_bounds.get(&id).is_some_and(|bounds| bounds.iter().any(|bound| {
             let name = bound.split('<').next().unwrap_or(bound).trim();
-            prog.trait_ngen.get(name).is_some_and(|&count| count > 1)
+            prog.trait_ngen.get(name).is_some_and(|&count| count > 1) || crate::ast_summary::parse_fn_bound(bound).is_some()
         })) {
             // The later trait obligations and the opaque result must use the same
             // variables for parameters that neither the arguments nor the result fixed.
@@ -4508,6 +4725,7 @@ impl<'p> Solver<'p> {
         if !self.dyn_hints.is_empty() {
             self.dyn_hint_bounds(&mut pending);
         }
+        let mut goals: Vec<(&[(String, Vec<String>)], Vec<Option<u32>>)> = vec![];
         for (id, mut pv) in std::mem::take(&mut self.bound_hints) {
             let signature = &prog.sigs[id as usize];
             let generics = &signature.generics;
@@ -4543,12 +4761,17 @@ impl<'p> Solver<'p> {
                         {
                             // The declaration's synthetic `Self: Trait` uses the call's own trait arguments.
                             pv.get(1..count).and_then(|args| args.iter().copied().collect::<Option<Vec<_>>>())
+                        } else if matches!(tr, "Into" | "TryInto") {
+                            self.conversion_target(v, b, tr, generics, &mut pv).map(|target| vec![target])
                         } else {
                             self.bound_hint_args(b, tr, Ty::Param(g as u8), generics, &mut pv)
                         };
                         pending.push((v, tr, args));
                     }
                 }
+            }
+            if generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| bound.contains('=') && prog.binds_user_trait(bound))) {
+                goals.push((generics, pv));
             }
         }
         // (a literal in the type that a closure's body gave a parameter after the call: the weights of the union
@@ -4561,19 +4784,315 @@ impl<'p> Solver<'p> {
                 self.int_lit_by_impl(v, tr.path_tail().unwrap_or(tr), 0);
             }
         }
-        // (until a pass picks none: each pass that picks one drops it, so at most as many passes as bounds)
+        // (and again once the bounds with bindings gave more: `FromA: ParallelExtend<A>` of rayon's `unzip`, whose A is
+        // of `Self: ParallelIterator<Item = (A, B)>`)
+        let mut goals = Some(goals).filter(|goals| !goals.is_empty());
         loop {
-            let before = pending.len();
-            pending.retain(|(v, tr, args)| match args {
-                Some(args) => !self.hint_impl_args(*v, tr, args, root, 0),
-                None => !self.hint_impl(*v, tr, 0),
-            });
-            if pending.len() == before {
-                break;
+            // (until a pass picks none: each pass that picks one drops it, so at most as many passes as bounds)
+            loop {
+                let before = pending.len();
+                pending.retain(|(v, tr, args)| match args {
+                    Some(args) if matches!(*tr, "Into" | "TryInto") && !prog.user_traits.contains(*tr) => {
+                        !self.hint_conversion(*v, args[0], *tr == "TryInto") && !self.hint_impl(*v, tr, 0)
+                    }
+                    Some(args) => !self.hint_impl_args(*v, tr, args, root, 0),
+                    None => !self.hint_impl(*v, tr, 0),
+                });
+                if pending.len() == before {
+                    break;
+                }
+            }
+            if !self.gen_fns.is_empty() && prog.tdb.has_callable_signatures() {
+                self.hint_trait_bounded_fn_items(&pending, root);
+            }
+            let Some(goals) = goals.take() else { break };
+            for (generics, pv) in goals {
+                self.unify_bound_goals(generics, pv);
             }
         }
-        if !self.gen_fns.is_empty() && prog.tdb.has_callable_signatures() {
-            self.hint_trait_bounded_fn_items(&pending, root);
+    }
+
+    /// The bounds with bindings, `G: Parser<I, Output = O, Error = E>`, of a call that leaves a type parameter open: each
+    /// by the impl that is the parameter's (unify_impl_goal)
+    #[cold]
+    fn unify_bound_goals(&mut self, generics: &[(String, Vec<String>)], mut pv: Vec<Option<u32>>) {
+        let prog = self.prog;
+        if pv.iter().all(|slot| slot.is_some_and(|v| self.known_in_full(v, 0))) {
+            return;
+        }
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        for (g, (_, bounds)) in generics.iter().enumerate() {
+            let Some(value) = pv.get(g).copied().flatten() else { continue };
+            for bound in bounds.iter().filter(|bound| bound.contains('=') && prog.binds_user_trait(bound)) {
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                let mut read = |s: &mut Self, ty: &crate::types::TySyn| {
+                    let ty = prog.resolve_callable_bound_type(ty, &names, generics, None).ok()?;
+                    Some(s.known_g(ty, &mut pv))
+                };
+                let Some(args) = args.iter().map(|arg| read(self, arg)).collect::<Option<Vec<_>>>() else { continue };
+                let bindings: Vec<_> = crate::ast_summary::assoc_bindings(bound).into_iter()
+                    .filter_map(|(name, ty)| Some((name, read(self, &ty)?))).collect();
+                self.unify_impl_goal(value, &tr, &args, &bindings, 0);
+            }
+        }
+    }
+
+    /// `value: tr<args.., Name = bound..>` of a trait of the program's, whose types are not all known, by the one impl
+    /// that can be the value's: its head, and what its where clauses say of the types the value holds. nom's
+    /// `terminated(tag("x"), line_ending): Parser<I, Output = O, Error = E>` with `impl<I, E, F: Parser<I, Error = E>,
+    /// G: Parser<I, Error = E>> Parser<I> for Terminated<F, G> { type Output = F::Output; .. }`: I and E are those of
+    /// tag's closure, a parser by the impl for `FnMut(I) -> IResult<I, O, E>`, and O its O
+    #[cold]
+    fn unify_impl_goal(&mut self, value: u32, tr: &str, args: &[u32], bindings: &[(String, u32)], depth: u32) {
+        let prog = self.prog;
+        let root = self.find(value);
+        if depth > 8 || [root].iter().chain(args).chain(bindings.iter().map(|(_, bound)| bound)).all(|&v| self.known_in_full(v, 0)) {
+            return;
+        }
+        if self.deferred_opaque.is_some() && let Some(actual) = self.opaque_trait_args(root, tr, args.len()) {
+            for (&arg, actual) in args.iter().zip(actual) {
+                self.unify(arg, actual);
+            }
+            for (name, bound) in bindings {
+                if let Some(actual) = self.opaque_binding(root, Some(tr), name) {
+                    self.unify(*bound, actual);
+                }
+            }
+            return;
+        }
+        let base = match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Struct(sid))) if prog.is_placeholder(sid) => {
+                return self.unify_placeholder_goal(root, tr, args, bindings);
+            }
+            Some(Shape::Known(Ty::Struct(sid))) => Some(prog.base_of(sid)),
+            Some(Shape::Adt(base, ..)) => Some(base),
+            Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Known(Ty::Fn(_))) | None => None,
+            Some(_) => return,
+        };
+        // (a struct or a tuple that cannot be called, by an impl for it; a closure or a fn, by the blanket impl for them)
+        let nominal = base.filter(|&base| prog.never_callable(Ty::Struct(base), 0));
+        let mut found = None;
+        for clause in prog.tdb.clauses.get(tr).map(Vec::as_slice).unwrap_or(&[]) {
+            let callable = prog.tdb.callable_signature(clause);
+            match (clause.self_ty, nominal) {
+                (Some(Ty::Param(_)), None) if callable.is_some() => {}
+                (Some(Ty::Struct(sid)), Some(base)) if prog.base_of(sid) == base => {}
+                (Some(Ty::Param(_)), Some(_)) if callable.is_some() => continue,
+                (Some(Ty::Param(_) | Ty::Assoc(_)) | None, _) | (Some(Ty::Fn(_)), None) => return,
+                _ => continue,
+            }
+            let Some(formals) = &clause.args else { return };
+            let mut fit = ImplFit::default();
+            if formals.len() != args.len() || nominal.is_some() && !self.fits_in(root, clause.self_ty.unwrap(), 0, &mut fit)
+                || !args.iter().zip(formals).all(|(&arg, &formal)| self.fits_in(arg, formal, 0, &mut fit))
+            {
+                continue;
+            }
+            if found.replace((clause, callable)).is_some() {
+                return;
+            }
+        }
+        let Some((clause, callable)) = found else { return };
+        let mut vars = vec![None; clause.n];
+        match (clause.self_ty, nominal) {
+            (Some(Ty::Struct(pattern)), Some(base)) => {
+                for (part, &formal) in self.adt_view(root, base).into_iter().zip(&prog.structs[pattern as usize].args) {
+                    self.unify_known_pat(part, formal, &mut vars);
+                }
+            }
+            (Some(Ty::Param(index)), _) => vars[index as usize] = Some(root),
+            _ => return,
+        }
+        for (&arg, &formal) in args.iter().zip(clause.args.iter().flatten()) {
+            let formal = self.known_g(formal, &mut vars);
+            self.unify(arg, formal);
+        }
+        if let Some(signature) = callable {
+            let written = self.callable(root, signature.params.len()).or_else(|| {
+                let ty = self.resolve(root).filter(|_| self.shape[root as usize].is_some())?;
+                let (inputs, output) = prog.callable_sig(ty).filter(|(inputs, _)| inputs.len() == signature.params.len())?;
+                Some((inputs.into_iter().map(|input| self.known(input)).collect(), self.known(output)))
+            });
+            let Some((inputs, output)) = written else { return };
+            for (var, ty) in inputs.into_iter().zip(signature.params.iter().copied()).chain([(output, signature.ret)]) {
+                let formal = self.known_g(ty, &mut vars);
+                self.unify(var, formal);
+            }
+        }
+        for pred in &clause.body {
+            let (Ty::Param(index), Some(formals)) = (pred.ty, &pred.args) else { continue };
+            if pred.hr.is_some() || !pred.eqs_read || formals.is_empty() && pred.eqs.is_empty() || !prog.user_traits.contains(&pred.tr) {
+                continue;
+            }
+            let Some(subject) = vars[index as usize] else { continue };
+            let args: Vec<_> = formals.iter().map(|&formal| self.known_g(formal, &mut vars)).collect();
+            let eqs: Vec<_> = pred.eqs.iter().map(|(name, formal)| (name.clone(), self.known_g(*formal, &mut vars))).collect();
+            self.unify_impl_goal(subject, &pred.tr, &args, &eqs, depth + 1);
+        }
+        for (name, bound) in bindings {
+            let Some(&(_, value)) = clause.assocs.iter().find(|(member, _)| member == name) else { continue };
+            // (`<F as Parser<I>>::Output`: the goal of F's own impl)
+            if let Some((Ty::Param(index), tr, args, member)) = prog.projection_goal(value, &clause.body)
+                && let Some(subject) = vars[index as usize]
+            {
+                let args: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
+                self.unify_impl_goal(subject, &tr, &args, &[(member, *bound)], depth + 1);
+            } else {
+                let value = self.known_g(value, &mut vars);
+                self.unify(*bound, value);
+            }
+        }
+    }
+
+    /// unify_impl_goal of a type parameter in a generic fn's own check: its bound's arguments and bindings
+    #[cold]
+    fn unify_placeholder_goal(&mut self, value: u32, tr: &str, args: &[u32], bindings: &[(String, u32)]) {
+        let prog = self.prog;
+        let Some(subject) = self.resolve(value) else { return };
+        let known: Vec<_> = args.iter().map(|&arg| {
+            self.known_in_full(arg, 0).then(|| self.resolve(arg)).flatten().unwrap_or(Ty::Param(crate::program::HOLE))
+        }).collect();
+        let actual = if known.contains(&Ty::Param(crate::program::HOLE)) || known.iter().any(|&ty| prog.has_param(ty)) {
+            let Some(actual) = prog.tdb.infer_bound_args_in(prog, subject, tr, &known, None) else { return };
+            if !args.iter().zip(&actual).all(|(&arg, &ty)| self.fits_in(arg, ty, 0, &mut ImplFit::default())) {
+                return;
+            }
+            for (&arg, &ty) in args.iter().zip(&actual) {
+                let ty = self.known(ty);
+                self.unify(arg, ty);
+            }
+            actual
+        } else {
+            known
+        };
+        for (name, bound) in bindings {
+            if let Some(ty) = prog.trait_projection(subject, tr, &actual, name) {
+                let ty = self.known(ty);
+                self.unify(*bound, ty);
+            }
+        }
+    }
+
+    /// The target of a call's bound `Into<X>` / `TryInto<X>` (std's) on v, where v or X is not known in full
+    #[cold]
+    fn conversion_target(&mut self, v: u32, bound: &str, tr: &str, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>) -> Option<u32> {
+        let prog = self.prog;
+        if prog.user_traits.contains(tr) {
+            return self.bound_hint_args(bound, tr, Ty::Param(0), generics, pv).and_then(|args| args.first().copied());
+        }
+        let (_, args) = crate::ast_summary::bound_args(bound)?;
+        let [arg] = args.as_slice() else { return None };
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        let target = prog.resolve_callable_bound_type(arg, &names, generics, None).ok()?;
+        (matches!(target, Ty::Struct(_) | Ty::Array(..)) && (prog.has_param(target) || !self.known_in_full(v, 0))).then(|| self.known_g(target, pv))
+    }
+
+    /// `source: Into<target>` of a tuple and an array of its length, std's only conversion between them (1 to 12
+    /// elements): the untyped literals of one take the type of the other's elements (`(1u8, 2, 3).into()` as an `[u8;
+    /// 3]`)
+    #[cold]
+    pub fn unify_tuple_array(&mut self, source: u32, target: u32) -> bool {
+        let (source, target) = (self.find(source), self.find(target));
+        let (tuple, array) = if matches!(self.shape[source as usize], Some(Shape::Arr(..) | Shape::Known(Ty::Array(..)))) {
+            (target, source)
+        } else {
+            (source, target)
+        };
+        let (element, len) = match self.shape[array as usize] {
+            Some(Shape::Arr(element, len)) => (element, len),
+            Some(Shape::Known(Ty::Array(element, len))) => (self.known(*element), len),
+            _ => return false,
+        };
+        let fields = match self.shape[tuple as usize] {
+            Some(Shape::Adt(base, start, count)) if self.prog.is_tuple(base) => self.adt_vars_of(start, count),
+            Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_tuple(sid) => {
+                self.prog.structs[sid as usize].args.clone().into_iter().map(|field| self.known(field)).collect()
+            }
+            _ => return false,
+        };
+        if fields.len() != len as usize || !(1..=12).contains(&len) {
+            return false;
+        }
+        // (a program's own `impl From<(A, B)> for [u8; 2]`: its fields are no array's)
+        let mut known: Vec<Ty> = vec![];
+        for field in fields.iter().copied().chain([element]) {
+            let root = self.find(field) as usize;
+            if self.shape[root].is_some() && let Some(ty) = self.resolve(field) {
+                known.push(ty);
+            }
+        }
+        if known.windows(2).any(|pair| pair[0] != pair[1]) {
+            return false;
+        }
+        for field in fields {
+            self.unify(field, element);
+        }
+        true
+    }
+
+    /// `source: Into<target>` (or TryInto, `fallible`) of types not both known: the one conversion they fit, as rustc
+    /// selects it, tells them. An impl of the program's (bitstream-io's `impl<const MAX: u32> TryFrom<BitCount<MAX>> for
+    /// SignedBitCount<MAX>` gives `write_signed_counted(BitCount::unknown(n), v)` its BITS), or std's `From<T> for T`
+    #[cold]
+    fn hint_conversion(&mut self, source: u32, target: u32, fallible: bool) -> bool {
+        let prog = self.prog;
+        let (source, target) = (self.find(source), self.find(target));
+        if source == target || self.known_in_full(source, 0) && self.known_in_full(target, 0) {
+            return false;
+        }
+        if self.unify_tuple_array(source, target) {
+            return true;
+        }
+        let nominal = |shape: Option<Shape>| match shape {
+            Some(Shape::Adt(base, ..)) => Some(base),
+            Some(Shape::Known(Ty::Struct(sid))) => Some(prog.base_of(sid)),
+            _ => None,
+        };
+        let from = self.shape[source as usize];
+        let Some(base) = nominal(self.shape[target as usize]) else { return false };
+        if from.is_none() && !self.int_lit[source as usize]
+            || prog.struct_item.get(base as usize).is_none_or(|&item| item >= prog.prelude_from)
+            || prog.is_placeholder(base) || nominal(from).is_some_and(|base| prog.is_placeholder(base))
+        {
+            return false;
+        }
+        let mut conversions: Vec<(Ty, Ty, usize)> = vec![];
+        for (tr, reversed) in [("From", false), ("Into", true), ("TryFrom", false), ("TryInto", true)].into_iter().take(if fallible { 4 } else { 2 }) {
+            for &(subject, ref arguments, n) in prog.impl_targs.get(tr).into_iter().flatten() {
+                let [argument] = arguments[..] else { continue };
+                let (to, input) = if reversed { (argument, subject) } else { (subject, argument) };
+                let mut fit = ImplFit::default();
+                if to != input && self.fits_in(target, to, 0, &mut fit) && self.fits_in(source, input, 0, &mut fit) {
+                    conversions.push((to, input, n));
+                }
+            }
+        }
+        match (conversions.as_slice(), nominal(from) == Some(base)) {
+            ([], true) => self.unify(source, target),
+            (&[(to, input, n)], false) => {
+                let mut variables = vec![None; n.max(1)];
+                self.unify_known_pat(target, to, &mut variables);
+                self.unify_known_pat(source, input, &mut variables);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// unify_pat, of a type known as a whole too: its parts are the pattern's parameters
+    fn unify_known_pat(&mut self, v: u32, pat: Ty, variables: &mut Vec<Option<u32>>) {
+        let root = self.find(v);
+        let Some(Shape::Known(ty)) = self.shape[root as usize] else { return self.unify_pat(root, pat, variables, 0) };
+        let mut parts = vec![None; variables.len()];
+        if self.prog.match_ty(pat, ty, &mut parts) {
+            for (slot, part) in variables.iter_mut().zip(parts) {
+                let Some(part) = part else { continue };
+                let part = self.known(part);
+                match *slot {
+                    Some(variable) => self.unify(variable, part),
+                    None => *slot = Some(part),
+                }
+            }
         }
     }
 

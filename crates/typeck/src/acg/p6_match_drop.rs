@@ -659,6 +659,8 @@ impl Cx<'_> {
                 self.gen_lets.push((*location, payload));
             } else if concrete_pattern {
                 self.record_concrete_pattern(0);
+            } else if !self.prog.ref_dispatch.is_empty() && let Pat::TupleStruct(path, fields) = pat {
+                self.record_written_payloads(scrut, path, fields);
             }
             if let Some(&g) = groups.get(ai).filter(|&&g| g != u32::MAX) {
                 self.or_group_types(g, pat, &mut group_tys)?;
@@ -970,6 +972,29 @@ impl Cx<'_> {
             || !self.prog.opaque.is_empty() && !self.prog.ref_dispatch.is_empty()
                 && self.prog.sigs[self.root as usize].generics.is_empty()
                 && self.is_fn_param(source)
+    }
+
+    /// The payloads an arm binds by value, as the generic body writes them: `decoder` of `match self.inner {
+    /// Inner::Bmp(mut decoder) => .. }` with `inner: Inner<R>` and `Bmp(BmpDecoder<R>)`
+    #[cold]
+    fn record_written_payloads(&mut self, scrutinee: &Expr, path: &Path, patterns: &[Pat]) {
+        let Some(written @ Ty::Struct(sid)) = self.gen_ty(scrutinee, 0).filter(|&ty| self.prog.has_param(ty)) else { return };
+        let Some((owner, variant)) = self.variant_on(path, written) else { return };
+        let base = self.prog.base_of(sid);
+        if self.prog.base_of(owner) != base {
+            return;
+        }
+        let Some(variant) = self.prog.structs[base as usize].variants.get(variant) else { return };
+        if variant.fields.len() != patterns.len() || patterns.iter().any(|pattern| matches!(pattern, Pat::Rest)) {
+            return;
+        }
+        let args = &self.prog.structs[sid as usize].args;
+        let bound: Vec<(Loc, Ty)> = patterns.iter().zip(&variant.fields).filter_map(|(pattern, field)| {
+            let Pat::Ident(false, _, name, None) = pattern else { return None };
+            let (_, location, _) = self.scopes.last()?.iter().find(|(bound, ..)| bound == name)?;
+            Some((*location, self.prog.subst(field.1, args)))
+        }).collect();
+        self.gen_lets.extend(bound);
     }
 
     pub(crate) fn record_concrete_pattern(&mut self, start: usize) {

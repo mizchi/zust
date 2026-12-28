@@ -1306,6 +1306,8 @@ impl<'p> Cx<'p> {
             promote_consts: vec![],
             try_into_hint: None,
             bound_call: 0,
+            bound_receiver: 0,
+            const_owner: None,
             distinguish_bound_receivers: false,
             generic_body: None,
             generic_body_types: Default::default(),
@@ -3231,6 +3233,11 @@ pub struct Cx<'p> {
     pub try_into_hint: Option<Ty>,
     /// Address of the call expression, or 0, for recovering its generic owner or receiver during lowering.
     bound_call: usize,
+    /// Address of the receiver, or 0, in the path call that a method call by a bound is lowered as
+    bound_receiver: usize,
+    /// The generic associated constant whose initializer is being evaluated: its impl's bounds, not the fn's that
+    /// uses it, read the projections written there
+    const_owner: Option<u32>,
     /// Whether the current body's generic parameters share a trait with arguments.
     distinguish_bound_receivers: bool,
     /// The current generic body and its lazily inferred types with rigid parameters.
@@ -4306,6 +4313,12 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
+        if let Some(decl) = self.const_owner.and_then(|ci| self.prog.const_generics.get(&ci)) {
+            return match self.prog.resolve_env_bound_type(t, &decl.bounds, &self.env) {
+                Ok(ty) => Ok(ty),
+                Err(_) => self.resolve_body_ty_qualified(t),
+            };
+        }
         if let Some(sig) = self.prog.sigs.get(self.root as usize)
             && let Some(q) = self.prog.qualify_body_projections(t, &sig.generics)
         {
@@ -4471,7 +4484,7 @@ impl Cx<'_> {
 
     /// Inference's records of `from`'s expressions, on those of `to`, its copy: a rewrite lowers a clone of a
     /// part, `[].as_slice().try_into()` as `(&[][..]).try_into()` (hybrid-array), whose empty array has the type
-    /// inference gave the original (blocks and closures keep theirs)
+    /// inference gave the original (of a closure, its parameters' too; blocks keep theirs)
     pub fn copy_lets(&mut self, from: &Expr, to: &Expr) {
         if let Some(&t) = self.lets.get(&(from as *const Expr as usize)) {
             self.lets.entry(to as *const Expr as usize).or_insert(t);
@@ -4499,6 +4512,21 @@ impl Cx<'_> {
             (Expr::Tuple(xs), Expr::Tuple(ys)) | (Expr::Array(xs), Expr::Array(ys)) => {
                 for (x, y) in xs.iter().zip(ys) {
                     self.copy_lets(x, y);
+                }
+            }
+            (Expr::Struct(_, xs, a), Expr::Struct(_, ys, b)) => {
+                for ((_, x), (_, y)) in xs.iter().zip(ys) {
+                    self.copy_lets(x, y);
+                }
+                if let (Some(a), Some(b)) = (a, b) {
+                    self.copy_lets(a, b);
+                }
+            }
+            (Expr::Closure(_, xs, ..), Expr::Closure(_, ys, ..)) => {
+                for ((x, _), (y, _)) in xs.iter().zip(ys) {
+                    if let Some(&t) = self.lets.get(&(x as *const Pat as usize)) {
+                        self.lets.entry(y as *const Pat as usize).or_insert(t);
+                    }
                 }
             }
             _ => {}
@@ -9368,7 +9396,7 @@ fn needs_bound_receiver(prog: &Program, root: u32) -> bool {
 /// A parameter's type t holds trait objects and no reference, and its objects write no lifetime but 'static
 /// (`Box<dyn Fn() -> u8>`, `Pin<Box<dyn Future<Output = ()>>>`): each object's is 'static by default, so its value is
 /// 'static too when its signature's other regions are (an `impl Trait` that captures none may hold it, E0700)
-fn owned_param(prog: &Program, t: Ty, depth: u32) -> bool {
+pub(crate) fn owned_param(prog: &Program, t: Ty, depth: u32) -> bool {
     fn go(prog: &Program, t: Ty, depth: u32) -> bool {
         match t {
             Ty::Ref(..) | Ty::Param(_) | Ty::Assoc(_) => false,

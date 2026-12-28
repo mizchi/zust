@@ -2741,7 +2741,9 @@ impl TraitDb {
                 }
             }
         }
-        sol.iter().all(Option::is_some) && cx.body(FUEL, clause, &sol) == Ans::Yes
+        // (a parameter left to the trait's arguments alone, `impl<L, R> CmpError<Le, L, R> for Le`: any type of an impl
+        // without where clauses)
+        if sol.iter().any(Option::is_none) { clause.body.is_empty() } else { cx.body(FUEL, clause, &sol) == Ans::Yes }
     }
 
     /// Check the impl used by an early layout query after the trait database is available.
@@ -2920,6 +2922,20 @@ impl TraitDb {
         Some((*self.callable_signatures.get(&clause.item)?, args))
     }
 
+    /// What the blanket impl for callables of the trait tr gives its member, `type Error = E;` of `impl<I, O, E, F:
+    /// FnMut(I) -> IResult<I, O, E>> Parser<I> for F`, with the impl's Fn bound and trait arguments
+    pub(crate) fn callable_member(&self, tr: &str, arity: usize, member: &str) -> Option<(&'static crate::types::FnTy, &[Ty], Ty)> {
+        let clause = self.callable_blanket(tr, arity)?;
+        let signature = *self.callable_signatures.get(&clause.item)?;
+        let &(_, value) = clause.assocs.iter().find(|(name, _)| name == member)?;
+        (Some(value) != clause.self_ty).then_some((signature, clause.args.as_deref()?, value))
+    }
+
+    /// The Fn bound of a blanket impl for callables, `impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I> for F`
+    pub(crate) fn callable_signature(&self, clause: &Clause) -> Option<&'static crate::types::FnTy> {
+        self.callable_signatures.get(&clause.item).copied()
+    }
+
     fn callable_blanket(&self, tr: &str, arity: usize) -> Option<&Clause> {
         let mut candidates = self.clauses.get(tr)?.iter().filter(|clause| {
             clause.self_ty.is_none_or(|ty| matches!(ty, Ty::Param(_)))
@@ -3030,6 +3046,13 @@ impl TraitDb {
     }
 
     pub(crate) fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
+        self.bound_closure_signature(p, tr, args, &[], None).map(|(signature, _)| signature)
+    }
+
+    /// The same under a bound's bindings (nom 8's `F: Parser<I, Error = E>` of `impl<I, O, E, F: FnMut(I) -> IResult<I,
+    /// O, E>> Parser<I> for F { type Output = O; type Error = E; .. }`). With `open`, the impl's parameters that nothing
+    /// fixes are the type parameters from that number on, up to the one returned
+    pub(crate) fn bound_closure_signature(&self, p: &Program, tr: &str, args: &[Ty], bindings: &[(String, Ty)], open: Option<usize>) -> Option<(&'static crate::types::FnTy, usize)> {
         if self.callable_signatures.is_empty() {
             return None;
         }
@@ -3047,6 +3070,10 @@ impl TraitDb {
             if !head.iter().zip(args).all(|(&formal, &actual)| p.match_ty_exact(formal, actual, &mut types)) {
                 continue;
             }
+            let bound = |name: &str| clause.assocs.iter().find(|(n, _)| n == name).map(|(_, formal)| *formal);
+            if !bindings.iter().all(|(name, actual)| bound(name).is_none_or(|formal| p.match_ty_exact(formal, *actual, &mut types))) {
+                continue;
+            }
             // Matching a blanket identity impl can bind Self to an existing
             // trait object. The closure itself has a distinct anonymous type.
             if let Some(Ty::Param(index)) = clause.self_ty
@@ -3058,8 +3085,15 @@ impl TraitDb {
                 return None;
             }
             let hint = *self.callable_signatures.get(&clause.item)?;
+            let mut end = open.unwrap_or(0);
+            if open.is_some() {
+                for slot in types.iter_mut().filter(|slot| slot.is_none()) {
+                    *slot = Some(Ty::Param(u8::try_from(end).ok()?));
+                    end += 1;
+                }
+            }
             let Ty::Fn(ty) = p.partial_subst(Ty::Fn(hint), &types) else { return None };
-            signature = Some(ty);
+            signature = Some((ty, end));
         }
         signature
     }

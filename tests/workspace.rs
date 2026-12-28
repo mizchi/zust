@@ -5073,6 +5073,70 @@ fn main() {
     assert_eq!(actual, "11\n");
 }
 
+// (rgb's `pub use formats::rgb::Rgb as RGB;` with `impl<T: Add> Add for RGB<T>`: a dependent that names neither still
+// takes the impls written for the new name)
+#[test]
+fn impls_for_a_renamed_reexport_reach_dependents() {
+    let (actual, expected) = zustc_and_rustc(
+        "renamed_reexport_impls",
+        &[
+            ("ws.txt", "lib color color.rs edition=2021\nbin app app.rs color edition=2021\n"),
+            ("color.rs", r#"
+mod formats {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Rgb<T> { pub r: T, pub g: T }
+}
+pub use formats::Rgb as RGB;
+mod ops {
+    use super::RGB;
+    use std::ops::Add;
+    impl<T: Add> Add for RGB<T> {
+        type Output = RGB<<T as Add>::Output>;
+        fn add(self, other: RGB<T>) -> Self::Output {
+            RGB { r: self.r + other.r, g: self.g + other.g }
+        }
+    }
+    impl<T> From<(T, T)> for RGB<T> {
+        fn from((r, g): (T, T)) -> Self { RGB { r, g } }
+    }
+}
+pub fn gray(v: u8) -> formats::Rgb<u8> { formats::Rgb { r: v, g: v } }
+"#),
+            ("app.rs", r#"
+fn main() {
+    let sum = color::gray(3) + color::gray(4);
+    println!("{:?} {:?}", sum, color::RGB::from((1u16, 2)));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "Rgb { r: 7, g: 7 } Rgb { r: 1, g: 2 }\n");
+}
+
+// (`mod tests { #![cfg(test)] .. }` in the middle of a crate: the module goes, what follows it stays)
+#[test]
+fn a_false_inner_cfg_of_a_module_keeps_the_rest_of_the_crate() {
+    let (actual, expected) = zustc_and_rustc(
+        "inner_cfg_module",
+        &[
+            ("ws.txt", "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n"),
+            ("dep.rs", r#"
+mod before { pub fn one() -> u8 { 1 } }
+mod tests {
+    #![cfg(test)]
+    use super::*;
+    fn unused() -> Missing { missing() }
+}
+pub fn two() -> u8 { before::one() + 1 }
+"#),
+            ("app.rs", "fn main() { println!(\"{}\", dep::two()); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "2\n");
+}
+
 #[test]
 fn explicit_2015_extern_uses_prior_workspace_library() {
     use zustc::session::{Options, Session};

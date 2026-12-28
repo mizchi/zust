@@ -1135,14 +1135,25 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 }
                 blank(&mut out, toks[i].1, toks[rb].2);
                 if !v {
-                    // An inner cfg on an impl applies to that item. It does
+                    // An inner cfg of an item with a body (`mod m { #![cfg(test)] }`) applies to that item. It does
                     // not disable the surrounding module or crate.
                     if i > 0 && t(i - 1) == b"{" {
                         let opening = i - 1;
-                        let mut start = opening;
-                        while start > 0 && !matches!(t(start - 1), b";" | b"{" | b"}") { start -= 1; }
+                        let (mut start, mut depth) = (opening, 0usize);
+                        while start > 0 {
+                            match t(start - 1) {
+                                b")" | b"]" => depth += 1,
+                                b"(" | b"[" if depth == 0 => break,
+                                b"(" | b"[" => depth -= 1,
+                                b";" | b"{" | b"}" if depth == 0 => break,
+                                _ => {}
+                            }
+                            start -= 1;
+                        }
                         let head = item_head(s, &toks, start);
-                        if t(head) == b"impl" && let end = matching(s, &toks, opening) && end < toks.len() {
+                        // (`extern "C" {`: the head is the block itself)
+                        let item = matches!(t(head), b"impl" | b"mod" | b"fn" | b"trait") || (head == opening && start < opening);
+                        if item && let end = matching(s, &toks, opening) && end < toks.len() {
                             blank(&mut out, toks[start].1, toks[end].2);
                             changed = true;
                             i = end + 1;
@@ -1559,6 +1570,23 @@ mod tests {
         // (a line break in the item stays on its line)
         let o = strip("extern\ncrate util as u;\n#[cfg(any())] fn f() {}", &CfgSet::default()).unwrap();
         assert_eq!(o.lines().map(str::trim).take(2).collect::<Vec<_>>(), ["use", "util as u;"]);
+    }
+
+    #[test]
+    fn a_false_inner_cfg_removes_only_its_own_item() {
+        let run = |src: &str| {
+            let c = CfgSet { features: vec![], ..Default::default() };
+            let o = strip(src, &c).unwrap_or_else(|| src.to_string());
+            o.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(run("fn a() {} mod t { #![cfg(test)] fn g() {} } fn b() {}"), "fn a() {} fn b() {}");
+        assert_eq!(run("#[allow(unused)] pub(crate) mod t { #![cfg(test)] #![allow(unused)] } fn b() {}"), "fn b() {}");
+        assert_eq!(run("mod m { fn a(x: [u8; 2]) -> u8 { #![cfg(test)] x[0] } fn b() {} }"), "mod m { fn b() {} }");
+        assert_eq!(run("trait T { #![cfg(test)] fn g(); } struct S; impl S { #![cfg(test)] } fn b() {}"), "struct S; fn b() {}");
+        assert_eq!(run("unsafe extern \"C\" { #![cfg(test)] fn g(); } fn b() {}"), "fn b() {}");
+        assert_eq!(run("mod t { #![cfg(not(test))] fn g() {} } fn b() {}"), "mod t { fn g() {} } fn b() {}");
+        // (of the whole source: nothing is left)
+        assert_eq!(run("#![cfg(test)] fn a() {} mod t {}"), "");
     }
 }
 

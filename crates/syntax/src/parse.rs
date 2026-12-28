@@ -6193,6 +6193,8 @@ pub fn ty_text(t: &Ty) -> String {
         Ty::Ptr(m, i) => format!("*{} {}", if *m { "mut" } else { "const" }, ty_text(i)),
         Ty::Slice(i) => format!("[{}]", ty_text(i)),
         Ty::Array(i, _) => format!("[{}; N]", ty_text(i)),
+        // (one element's keeps its comma: `(T)` is T)
+        Ty::Tuple(v) if v.len() == 1 => format!("({},)", ty_text(&v[0])),
         Ty::Tuple(v) => {
             let v: Vec<String> = v.iter().map(ty_text).collect();
             format!("({})", v.join(", "))

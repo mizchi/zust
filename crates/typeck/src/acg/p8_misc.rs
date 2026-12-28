@@ -1615,7 +1615,8 @@ impl Cx<'_> {
             Some((ut, value_ty, mut bound)) => {
                 t = value_ty.unwrap_or(t);
                 bound.extend(self.env.params.iter().cloned());
-                saved_params = Some(std::mem::replace(&mut self.env.params, bound));
+                let owner = prog.const_generics.get(&ci).is_some_and(|decl| !decl.bounds.is_empty()).then_some(ci);
+                saved_params = Some((std::mem::replace(&mut self.env.params, bound), std::mem::replace(&mut self.const_owner, owner)));
                 Some(ut)
             }
             None if uses_self => {
@@ -1665,8 +1666,9 @@ impl Cx<'_> {
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
         self.env.self_sid = saved.2;
-        if let Some(ps) = saved_params {
+        if let Some((ps, owner)) = saved_params {
             self.env.params = ps;
+            self.const_owner = owner;
         }
         EVALUATING.with(|stack| {
             stack.borrow_mut().pop();

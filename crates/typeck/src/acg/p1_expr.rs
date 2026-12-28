@@ -9515,18 +9515,13 @@ impl Cx<'_> {
                             }).collect::<Option<Vec<_>>>() else { continue };
                             let actual = self.prog.tdb.infer_binding(self.prog, gt, tr, &name, &args);
                             let actual = actual.or_else(|| {
-                                if matches!(target, Ty::Param(_)) && args.is_empty() {
-                                    let value = self.prog.unique_assoc_of_targs(gt, tr, &args, &name)?;
-                                    return (self.prog.evaluate(gt, tr) == crate::program::Certainty::Yes).then_some(value);
-                                }
-                                // Match a concrete iterator item with a still-open Result shape.
-                                if name != "Item" || !args.is_empty()
-                                    || !matches!(target, Ty::Struct(id) if self.std_struct_name(id) == "Result")
-                                {
+                                // (a projection of an impl parameter, `type Item = F::Output;` with F a closure,
+                                // against a bare parameter or an open shape, `Self: ParallelIterator<Item = (A, B)>`)
+                                if !args.is_empty() {
                                     return None;
                                 }
-                                let item = self.prog.unique_assoc_of_targs(gt, tr, &args, &name)?;
-                                (self.prog.evaluate(gt, tr) == crate::program::Certainty::Yes).then_some(item)
+                                let value = self.prog.unique_assoc_of_targs(gt, tr, &args, &name)?;
+                                (self.prog.evaluate(gt, tr) == crate::program::Certainty::Yes).then_some(value)
                             });
                             if let Some(actual) = actual {
                                 let mut candidate = sol.to_vec();
@@ -11826,9 +11821,8 @@ impl Cx<'_> {
             };
             if let Some(ne) = parameterized.or_else(|| self.bound_path_call(func, cargs)) {
                 let ne: &Expr = self.keep_expr(ne);
-                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
-                    self.lets.insert(ne as *const Expr as usize, t);
-                }
+                // (with what inference found of its arguments: `M::bind(Vec::new)`, whose Vec's element the result gives)
+                self.copy_lets(c, ne);
                 return if matches!(ne, Expr::Call(..)) { self.call(ne, expected) } else { self.expr(ne, expected) };
             }
         }

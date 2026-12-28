@@ -766,6 +766,9 @@ struct EarlyRecordConstructor {
 pub struct GenericConst {
     pub self_ty: Ty,
     pub params: Vec<String>,
+    /// The impl's type parameters with their bounds, which say whose the projections in the initializer are
+    /// (`C::Error` of `impl<C: Cmp<..>> DynInfo for CmpExpr<C>`), where it has one
+    pub bounds: Vec<(String, Vec<String>)>,
     pub value_ty: Option<Ty>,
     /// The callable bound on the impl's self parameter, resolved over these parameters.
     pub fn_bound: Option<(Vec<Ty>, Ty)>,
@@ -812,6 +815,11 @@ pub struct ConstImpl {
     pub ngen: usize,
     /// Impl parameters explicitly declared `?Sized`, for choosing a constant on a DST instance.
     maybe_unsized: Vec<usize>,
+}
+
+/// Whether a projection is a generic associated type's, `#gat:Output` of `M::Output<u32>`
+fn is_gat(a: &AssocTy) -> bool {
+    crate::ast_types::split_trait_assoc(&a.name).0.starts_with(crate::ast_types::GAT_PREFIX)
 }
 
 /// Associated consts such as `u32::MAX`
@@ -1629,6 +1637,12 @@ pub struct Program {
     /// The methods the program's own traits declare taking self (name → (trait, how it takes self, as
     /// trait_recv_kind)), made the first time prim_probe asks (#360)
     pub user_methods: std::sync::OnceLock<FxMap<String, Vec<(String, Option<bool>)>>>,
+    /// The generic traits among them, which user_methods has no name of: the traits by method (made with it)
+    pub generic_methods: std::sync::OnceLock<FxMap<String, Vec<String>>>,
+    /// The provided fns without self of the program's own traits by name, made the first time primitive_provided_fn asks
+    pub provided_statics: std::sync::OnceLock<FxMap<String, Vec<u32>>>,
+    /// has_gats' answer
+    pub gat_drops: std::sync::OnceLock<bool>,
     /// The names of the default methods taking self of the program's own traits, with a mask of their lengths and
     /// first bytes (name_bit), made the first time earlier_step_default asks: most method calls name none
     pub user_default_names: std::sync::OnceLock<(FxSet<String>, u64)>,
@@ -2871,13 +2885,17 @@ pub struct Insts {
 /// A closure parameter's origin (Insts::closure_param_bounds, ast_infer's) is a pair: the closure's input, the bits of
 /// CLOSURE_INPUT, with flags, and a type parameter of the enclosing fn's, whichever its index. The type parameter
 /// itself; with ITEM_OF_PARAM, its Item, which its bounds make std's Iterator's (`a` of `i.map(|a| ..)` with `i: I`, an
-/// `I::Item`); with REF_TO_ORIGIN, a shared reference to that (`a` of `i.filter(|a| ..)`)
+/// `I::Item`), or of a capture, a mutable reference to it (MUT_REF_TO_ORIGIN); with REF_TO_ORIGIN, a shared reference
+/// to that (`a` of `i.filter(|a| ..)`)
 pub const CLOSURE_INPUT: u8 = 0x3f;
 /// (an input from this on names the closure's capture of that slot, in its struct's field order, instead: one whose
 ///  type the enclosing generic body writes with a type parameter, `b` of `|b| x.and_then(|p| b.checked_mul(&p))`)
 pub const CLOSURE_CAPTURE: u8 = 0x20;
 pub const REF_TO_ORIGIN: u8 = 0x40;
 pub const ITEM_OF_PARAM: u8 = 0x80;
+/// (a capture is no iterator's item: the flag says that its type is a mutable reference to the type parameter, `reader`
+///  of `let reader = &mut self.reader; rows(|row| row[0] = reader.read_u8())` with `reader: R`)
+pub const MUT_REF_TO_ORIGIN: u8 = ITEM_OF_PARAM;
 
 impl Program {
     /// A `let`'s annotation that writes one of std's collections whose Index the generic body's gen_ty sees through
@@ -2916,6 +2934,8 @@ pub fn closure_origin_ty((flags, parameter): (u8, u8)) -> Ty {
     let parameter = Ty::Param(parameter);
     let ty = if flags & ITEM_OF_PARAM == 0 {
         parameter
+    } else if flags & CLOSURE_INPUT >= CLOSURE_CAPTURE {
+        return Ty::Ref(true, intern(parameter));
     } else {
         Ty::Assoc(intern_assoc(AssocTy { base: parameter, name: "Item".into() }))
     };
@@ -4801,7 +4821,8 @@ impl Program {
     pub fn prim_named_traits(&self) -> Vec<String> {
         self.user_trait_methods("");
         let mut out: Vec<String> = vec![];
-        for (tr, _) in self.user_methods.get().into_iter().flat_map(|m| m.values()).flatten() {
+        let named = self.user_methods.get().into_iter().flat_map(|m| m.values()).flatten().map(|(tr, _)| tr);
+        for tr in named.chain(self.generic_methods.get().into_iter().flat_map(|m| m.values()).flatten()) {
             let short = trait_short_name(tr);
             if !short.is_empty() && !out.iter().any(|o| o == short) {
                 out.push(short.to_string());
@@ -5320,6 +5341,9 @@ impl Program {
             trait_const_types: FxMap::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
+            generic_methods: Default::default(),
+            provided_statics: Default::default(),
+            gat_drops: Default::default(),
             user_default_names: Default::default(),
             deref_types: Default::default(),
             ref_impl_defaults: Default::default(),
@@ -6844,7 +6868,9 @@ impl Program {
                             } else {
                                 None
                             };
-                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, value_ty, fn_bound, trait_args, init_uses_params, constructor: None });
+                            let projects = hs.impl_generics.iter().any(|(name, bounds)| !bounds.is_empty() && heads_path(&scanned, name));
+                            let bounds = if projects { hs.impl_generics.clone() } else { vec![] };
+                            p.const_generics.insert(k as u32, GenericConst { self_ty, params, bounds, value_ty, fn_bound, trait_args, init_uses_params, constructor: None });
                         }
                     }
                 }
@@ -10612,6 +10638,8 @@ impl Program {
                     self.goal(t, name)
                 } else if b.trim_start().starts_with("Fn") && (parse_fn_bound(b).is_some() || matches!(name, "Fn" | "FnMut" | "FnOnce")) && self.never_callable(t, 0) {
                     Certainty::No
+                } else if name == "Into" && let Some(certainty) = self.into_program_type(t, b) {
+                    certainty
                 } else if let Some(object) = self.forwarded_object(t, name) {
                     // (an Rc or Arc of a trait object has std's trait where the object has it, as std's impl for the
                     // pointer asks: `Arc<dyn SelfPipeWrite>` is no AsFd, so signal-hook's `impl<W: AsFd + ..>
@@ -10622,6 +10650,22 @@ impl Program {
                 }
             }))
         }))
+    }
+
+    /// A blanket impl's bound `Into<X>` of a type X of the program's, which the program's impls of From and Into and X
+    /// itself decide: `String` is no `Into<Error>` by anyhow's `impl<E: StdError + Send + Sync + 'static> From<E> for
+    /// Error`, so its `impl<E: Into<Error>> TraitKind for E` is not String's. None for any other target, or a type that
+    /// is not known in full
+    #[cold]
+    fn into_program_type(&self, t: Ty, bound: &str) -> Option<Certainty> {
+        if self.has_param(t) || matches!(t, Ty::Struct(sid) if self.is_placeholder(sid)) {
+            return None;
+        }
+        let (_, args) = crate::ast_summary::bound_args(bound)?;
+        let [target] = args.as_slice() else { return None };
+        let target @ Ty::Struct(sid) = self.resolve(target).ok()? else { return None };
+        let own = self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&item| item < self.std_items_from);
+        (own && !self.has_param(target)).then(|| self.goal(t, bound))
     }
 
     /// The trait object of an Rc or Arc of one (`Arc<dyn SelfPipeWrite>`) whose std impl of tr asks tr of what it
@@ -10646,7 +10690,7 @@ impl Program {
     /// No value of type t can be called, whatever its parameters turn out to be: not a fn pointer, closure, parameter or
     /// placeholder, nor a reference to or Box of one, nor a trait object of a Fn trait (or of a trait with one as a
     /// supertrait), nor std's `AssertUnwindSafe` of one
-    fn never_callable(&self, t: Ty, depth: u32) -> bool {
+    pub(crate) fn never_callable(&self, t: Ty, depth: u32) -> bool {
         if depth > 8 {
             return false;
         }
@@ -11530,7 +11574,8 @@ impl Program {
                     // A bare generic name can still be a complete target, e.g.
                     // Into<Maybe> for enum Maybe<T = Value>. Resolve its defaults
                     // before matching From, Into or the reflexive conversion.
-                    if !x.contains('<') && !self.struct_index.get(x).is_some_and(|id| self.struct_defaults.contains_key(id)) {
+                    // (an array and a tuple too, `impl Into<[u16; 2]>` given a `(u16, u16)`)
+                    if !x.contains('<') && !x.starts_with(['[', '(']) && !self.struct_index.get(x).is_some_and(|id| self.struct_defaults.contains_key(id)) {
                         return None;
                     }
                     let (_, args) = crate::ast_summary::bound_args(tr)?;
@@ -11569,7 +11614,9 @@ impl Program {
                 }
             }
             if let Some(xt) = xt {
-                if t == xt || self.conversion_impl_applies("From", xt, t) || self.conversion_impl_applies("Into", t, xt) {
+                if t == xt || self.conversion_impl_applies("From", xt, t) || self.conversion_impl_applies("Into", t, xt)
+                    || self.tuple_array_from(t, xt).is_some()
+                {
                     return true;
                 }
             }
@@ -13031,7 +13078,19 @@ impl Program {
             }
             t => self.prim_self_method(t, m),
         }?;
-        Some(self.recv_code(id))
+        // (not a blanket impl's whose bounds x does not meet, which the lookup gives when it finds no other: of a
+        // `&String`, anyhow's `impl<E: Into<Error>> TraitKind for E` is passed over for `impl<T: ?Sized + Display + ..>
+        // AdhocKind for &T`, one autoref later)
+        (!self.blanket_misses(x, m, id)).then(|| self.recv_code(id))
+    }
+
+    /// The method id named m is of a blanket impl whose bounds the type x does not meet, and x has no other impl of the
+    /// trait
+    fn blanket_misses(&self, x: Ty, m: &str, id: u32) -> bool {
+        self.blanket_all.get(m).map_or_else(|| self.blanket.get(m) == Some(&id), |all| all.contains(&id))
+            && self.blanket_trait_head(id).is_some_and(|tr| self.tdb.user.contains(tr) && !self.implements_concrete(x, tr))
+            && !self.has_param(x) && !matches!(x, Ty::Struct(sid) if self.is_placeholder(sid))
+            && !self.blanket_applies(id, x)
     }
 
     /// How fn id takes self, as ref_own_method says it (0 `self`, 1 `&self`, 2 `&mut self`, 3 otherwise)
@@ -13093,6 +13152,7 @@ impl Program {
     pub fn user_trait_methods(&self, m: &str) -> &[(String, Option<bool>)] {
         let map = self.user_methods.get_or_init(|| {
             let mut out: FxMap<String, Vec<(String, Option<bool>)>> = FxMap::default();
+            let mut generic: FxMap<String, Vec<String>> = FxMap::default();
             // (each name's builtin_named once: many traits declare one name)
             let mut named: FxMap<String, bool> = FxMap::default();
             let mut trs: Vec<&String> = self.user_traits.iter().collect();
@@ -13120,7 +13180,11 @@ impl Program {
                     // (a generic trait's, `Equivalent<K>`, or a generic method's: its arguments are the lookup's to
                     // find, which the probe leaves it (a None for the name))
                     if sg.generics.len() > 1 {
-                        out.insert(name.clone(), vec![(String::new(), None)]);
+                        generic.entry(name.clone()).or_default().push(tr.clone());
+                        let e = out.entry(name).or_default();
+                        if !e.iter().any(|x| x.0.is_empty()) {
+                            e.push((String::new(), None));
+                        }
                         continue;
                     }
                     let kind = match sg.params.first() {
@@ -13133,12 +13197,40 @@ impl Program {
                     }
                 }
             }
+            let _ = self.generic_methods.set(generic);
             out
         });
         if map.is_empty() {
             return &[];
         }
         map.get(m).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// The provided fn without self of the one trait of the program's that declares it and that the primitive t
+    /// implements, `u64::read_vec_le(..)` of exr's `trait Data { fn read_vec_le(read: &mut impl Read, ..) ->
+    /// Result<Vec<Self>> {..} }`. None for a name t has a fn of its own of (`u64::from_le_bytes`)
+    pub fn primitive_provided_fn(&self, t: Ty, name: &str) -> Option<u32> {
+        let by_name = self.provided_statics.get_or_init(|| {
+            let mut out: FxMap<String, Vec<u32>> = FxMap::default();
+            for tr in &self.user_traits {
+                for &d in self.traits.get(tr).into_iter().flatten() {
+                    let sig = &self.sigs[d as usize];
+                    if sig.has_body && !sig.has_self && let Some(name) = self.names[d as usize].path_tail() {
+                        out.entry(name.to_string()).or_default().push(d);
+                    }
+                }
+            }
+            out
+        });
+        let declared = by_name.get(name)?;
+        if self.builtin_static(t, name).is_some() {
+            return None;
+        }
+        let mut held = declared.iter().copied().filter(|&d| {
+            self.names[d as usize].rsplit_once("::").is_some_and(|(tr, _)| self.implements(t, tr))
+        });
+        let first = held.next()?;
+        held.next().is_none().then_some(first)
     }
 
     /// Whether some primitive has a method m of its own (builtin_static) or of the prelude's inherent impls
@@ -13459,6 +13551,28 @@ impl Program {
         false
     }
 
+    /// The one X of the `Borrow<X>` supertraits (`BorrowMut<X>`'s is Borrow<X>) the trait of the default fn id
+    /// declares, in its instance env: `self.borrow()` there is a `&X`, whatever its use says (`self.borrow().len()` of
+    /// itertools' `trait PoolIndex<T>: BorrowMut<[usize]>` for `[usize; K]`)
+    pub fn supertrait_borrow(&self, id: u32, env: &TyEnv) -> Option<Ty> {
+        let sig = self.sigs.get(id as usize)?;
+        let (_, supers) = self.trait_super_args.get(sig.trait_of.as_deref()?)?;
+        let mut target = None;
+        for bound in supers {
+            let Some((name, args)) = crate::ast_summary::bound_args(bound) else { continue };
+            if !matches!(name.as_str(), "Borrow" | "BorrowMut") || self.tdb.user.contains(name.as_str()) {
+                continue;
+            }
+            let [arg] = args.as_slice() else { continue };
+            let ty = self.resolve_env_bound_type(arg, &sig.generics, env).ok()?;
+            if target.is_some_and(|other| other != ty) {
+                return None;
+            }
+            target = Some(ty);
+        }
+        target
+    }
+
     /// Whether std's Borrow is in scope at a position (trait_import_position's): borrow_imported, by the scopes of its
     /// imports where they are known. A `use std::borrow::Borrow;` of one module is not another's: env_logger's
     /// `writer.print(&self.buf.borrow())` of an `Rc<RefCell<Buffer>>` is RefCell's `borrow`
@@ -13508,7 +13622,10 @@ impl Program {
         if traits.is_empty() {
             return None;
         }
-        if traits.iter().any(|t| t.0.is_empty()) {
+        // (a generic trait's, unless none is in scope at the call: itertools' `PoolIndex<T> for [usize; K]` gives no
+        // `len` to another crate's `bounds.len()`)
+        let generic = traits.iter().any(|t| t.0.is_empty());
+        if generic && !(named.is_none() && self.generic_methods_hidden(m)) {
             // Generic trait candidates need full lookup, but the inherent method wins if its
             // receiver already matches before any autoref or deref.
             return (named.is_none() && self.builtin_at_receiver(rt, m)).then_some(PrimPick::Own);
@@ -13520,16 +13637,26 @@ impl Program {
         if let Some(p) = self.prim_picks.0.lock().ok().and_then(|c| c.get(m).and_then(|c| c.get(&key)).copied()) {
             return p;
         }
-        let p = if hidden == 0 {
+        let p = if hidden == 0 && !generic {
             self.prim_probe_walk(rt, m, named, traits)
         } else {
-            let seen: Vec<(String, Option<bool>)> = traits.iter().enumerate().filter(|&(i, _)| i >= 64 || hidden & 1 << i == 0).map(|(_, t)| t.clone()).collect();
+            let seen: Vec<(String, Option<bool>)> = traits.iter().enumerate()
+                .filter(|&(i, t)| !t.0.is_empty() && (i >= 64 || hidden & 1 << i == 0)).map(|(_, t)| t.clone()).collect();
             self.prim_probe_walk(rt, m, named, &seen)
         };
         if let Ok(mut c) = self.prim_picks.0.lock() {
             c.entry(m.to_string()).or_default().insert(key, p);
         }
         p
+    }
+
+    /// Whether every generic trait of the program's that declares a method m is surely not in scope at the item being
+    /// compiled (traits_out_of_scope)
+    fn generic_methods_hidden(&self, m: &str) -> bool {
+        let Some(traits) = self.generic_methods.get().and_then(|by_method| by_method.get(m)) else { return false };
+        !self.own_src.is_empty() && traits.len() < 64
+            && self.traits_hidden_at_item(&self.prim_trait_scopes, || self.prim_named_traits(), traits.iter().map(String::as_str))
+                == (1 << traits.len()) - 1
     }
 
     fn prim_probe_walk(&self, rt: Ty, m: &str, named: Option<&str>, traits: &[(String, Option<bool>)]) -> Option<PrimPick> {
@@ -13630,6 +13757,19 @@ impl Program {
     }
 
     /// A dot call could select a builtin with this name before the trait named by the path.
+    /// The one trait of the program's that gives integers a method of the name, by `self` or (true) by `&self`
+    pub fn integer_extension_trait(&self, method: &str) -> Option<(&str, bool)> {
+        const INTEGERS: [Ty; 12] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize];
+        let mut traits = self.user_trait_methods(method).iter().filter(|(tr, _)| {
+            !tr.is_empty() && !self.trait_params.contains_key(tr) && INTEGERS.iter().any(|&t| self.implements(t, tr))
+        });
+        let (Some((tr, _)), None) = (traits.next(), traits.next()) else { return None };
+        match self.trait_recv_kind(tr, method)? {
+            Some(true) => None,
+            by_ref => Some((tr, by_ref.is_some())),
+        }
+    }
+
     pub fn trait_method_shares_builtin_name(&self, tr: &str, method: &str) -> bool {
         self.tdb.user.contains(tr) && (crate::ast_infer::is_builtin_scalar_method(method)
             || self.user_trait_methods(method).iter().any(|(name, _)| name == tr))
@@ -21217,6 +21357,44 @@ impl Program {
         Some(s)
     }
 
+    /// Whether a bound is of a trait of the program's
+    pub(crate) fn binds_user_trait(&self, bound: &str) -> bool {
+        let name = bound.split('<').next().unwrap_or(bound).trim();
+        self.user_traits.contains(name.path_tail().unwrap_or(name))
+    }
+
+    /// `<t as tr<args..>>::member`, of an impl or of a type parameter's bound
+    #[cold]
+    pub(crate) fn trait_projection(&self, t: Ty, tr: &str, args: &[Ty], member: &str) -> Option<Ty> {
+        if args.is_empty() {
+            return self.assoc_of(t, &format!("{}{tr}:{member}", crate::ast_types::TRAIT_ASSOC));
+        }
+        let parts: Vec<Ty> = [t].into_iter().chain(args.iter().copied()).collect();
+        let tuple = self.instantiate(self.tuple_base(parts.len()), parts).ok()?;
+        self.assoc_of(Ty::Struct(tuple), &format!("{}{tr}#{member}", crate::ast_types::TARGS_PREFIX))
+    }
+
+    /// The parts of a projection of an impl's: its subject, trait, the trait's arguments and the member. One that writes
+    /// no trait, `F::Output`, is of the one where clause of the impl (body) on the subject whose trait declares it
+    #[cold]
+    pub(crate) fn projection_goal(&self, t: Ty, body: &[crate::traits::Pred]) -> Option<(Ty, String, Vec<Ty>, String)> {
+        let Ty::Assoc(projection) = t else { return None };
+        let bare = |member: &str| member.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(member).to_string();
+        if let Some((tr, member)) = projection.name.strip_prefix(crate::ast_types::TARGS_PREFIX).and_then(|rest| rest.split_once('#')) {
+            let Ty::Struct(tuple) = projection.base else { return None };
+            let (&subject, args) = self.structs[tuple as usize].args.split_first()?;
+            return Some((subject, tr.path_tail().unwrap_or(tr).to_string(), args.to_vec(), bare(member)));
+        }
+        let (member, owner) = crate::ast_types::split_trait_assoc(&projection.name);
+        let member = bare(member);
+        let mut preds = body.iter().filter(|pred| pred.ty == projection.base && match owner {
+            Some(owner) => pred.tr == owner,
+            None => self.assoc_bounds.contains_key(&(pred.tr.clone(), member.clone())),
+        });
+        let (Some(pred), None) = (preds.next(), preds.next()) else { return None };
+        Some((projection.base, pred.tr.clone(), pred.args.clone()?, member))
+    }
+
     /// `<P as Tr<A..>>::Name` of a type parameter's placeholder P that no impl gives (assoc_of0's `#targs:` form, kept
     /// where the program implements Tr with arguments): the placeholder of the associated type of P's bound of Tr
     /// with these arguments, as an unqualified `P::Name` is of its one bound (brotli's `alloc_default::<u32, Alloc>()`
@@ -22460,7 +22638,7 @@ impl Program {
             return true;
         }
         // (an impl for a reference to the type has the method (`impl IntoIterator for &S`): the call borrows)
-        if !self.ref_impls.is_empty() && self.method(sid, &format!("__ref_{name}")).is_some() {
+        if self.has_ref_impl_method(sid, name) {
             return false;
         }
         // (a blanket impl's method is found by its name alone: where the type derefs to another, the method may be
@@ -22471,6 +22649,11 @@ impl Program {
                 || self.placeholder_method_takes_self(sid, name),
             |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
         )
+    }
+
+    /// Whether an impl for a reference to the struct sid (`impl Tr for &S`, `impl<L> Tr for &Image<L>`) has the method
+    pub fn has_ref_impl_method(&self, sid: u32, name: &str) -> bool {
+        (!self.ref_impls.is_empty() || !self.ref_impl_pats.is_empty()) && self.method(sid, &format!("__ref_{name}")).is_some()
     }
 
     /// Whether the method named m of a type parameter's placeholder takes `self` by value: one its bounds' traits, or
@@ -22821,6 +23004,19 @@ impl Program {
         self.probe_mask.get(i as usize / 64).is_some_and(|w| w >> (i % 64) & 1 != 0) && self.impl_bounds_fail_memo(i, t)
     }
 
+    /// Whether id is a provided method of a program's trait that the receiver surely does not implement: the impl
+    /// for its type constructor asks more of its arguments (`impl<A: Parser, B: Parser> Parser for (A, B)` at a
+    /// `(u8, u8)`), so rustc's probe passes over the method.
+    #[cold]
+    #[inline(never)]
+    pub fn provided_method_lacks_impl(&self, id: u32, receiver: Ty) -> bool {
+        self.sigs[id as usize].trait_of.as_deref().is_some_and(|tr| {
+            let tr = tr.split('<').next().unwrap_or(tr).trim_end();
+            self.tdb.user.contains(tr) && !self.has_param(receiver) && !self.holds_placeholder(receiver, 0)
+                && self.evaluate(receiver, tr) == Certainty::No
+        })
+    }
+
     #[cold]
     #[inline(never)]
     fn impl_bounds_fail_memo(&self, i: u32, t: Ty) -> bool {
@@ -23024,6 +23220,13 @@ impl Program {
             }
         }
         if ambiguous { Err(()) } else { Ok(selected.map(|(_, d)| d)) }
+    }
+
+    /// The provided method m that a receiver `&t` (`&mut t` when mutable) of a reference t takes as it is: a `&self` one
+    /// of a trait whose impl for t leaves it out
+    pub fn ref_self_default_by_value(&self, mutable: bool, t: Ty, m: &str) -> Result<Option<u32>, ()> {
+        let found = self.ref_self_default(t, m, None, |tr| !self.ref_trait_hidden(tr))?;
+        Ok(found.filter(|&d| matches!(self.sigs[d as usize].params.first(), Some(Ty::Ref(by, _)) if *by == mutable)))
     }
 
     /// A generic impl for references (or Boxes, `impl<T: Parse> Parse for Box<T>`) is for t (`impl<T: Marker> Flag for
@@ -24037,6 +24240,20 @@ impl Program {
         }
     }
 
+    /// has_param, where a type parameter's own generic associated type (`M::Output<u32>` in the check of a generic fn),
+    /// which is no type to be found out, counts only for the parameters among its arguments
+    pub fn has_open_param(&self, t: Ty) -> bool {
+        self.has_param(t) && match t {
+            Ty::Assoc(a) if is_gat(a) => self.has_open_param(a.base),
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Box(i) => self.has_open_param(*i),
+            Ty::Struct(sid) => {
+                let args = &self.structs[sid as usize].args;
+                args.is_empty() || args.iter().any(|&x| self.has_open_param(x))
+            }
+            _ => true,
+        }
+    }
+
     /// The normalizes-to goal `<t as tr>::name` (issue #2): the value the impls of tr give for t. Not by the name
     /// alone, as assoc_of: an impl of another trait with an associated type of the same name is not t's here. None
     /// (not known) when no impl of the program's says (std's the prelude does not write out), when the value still
@@ -24623,7 +24840,6 @@ impl Program {
         self.assoc_of_targs_matching(t, tr, args, name, false)
     }
 
-    /// Resolve a projection used as an inference constraint only when one impl matches.
     /// The associated type of the impl whose self type and trait arguments are these very types, in its own
     /// parameters: `Self::Response` in the items of `impl<C> Service<u32> for Mk<C>`, which matching `Mk<C>` against
     /// itself leaves C unbound for (tonic's `type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>`)
@@ -24636,6 +24852,7 @@ impl Program {
         own.all(|a| a.value == value).then_some(value)
     }
 
+    /// Resolve a projection used as an inference constraint only when one impl matches.
     pub fn unique_assoc_of_targs(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
         self.assoc_of_targs_matching(t, tr, args, name, true)
     }
@@ -24691,10 +24908,18 @@ impl Program {
                     .then(|| sol.iter().map(|s| s.unwrap_or(Ty::Unit)).collect())
             });
             let Some(full) = full else {
+                // (a blanket impl for callables is not the impl of a struct that cannot be called: nom's `impl<I, O, E,
+                // F: FnMut(I) -> IResult<I, O, E>> Parser<I> for F` beside `impl .. Parser<I> for Preceded<F, G>`)
+                if a.fn_bound.is_some() && self.never_callable(t, 0)
+                    && ["Fn", "FnMut", "FnOnce"].iter().all(|&kind| !self.user_traits.contains(kind))
+                {
+                    continue;
+                }
                 // Matching the trait reference can leave impl parameters to its where-clause equalities.
                 return if !unique {
                     self.infer_open_associated_type(t, name, tr, Some(args))
                         .or_else(|| self.early_layout_projection(a, &sol, t, tr, args, name))
+                        .or_else(|| self.where_bound_projection(a, sol, tr))
                         .filter(|&value| found.is_none_or(|earlier| earlier == value))
                 } else {
                     None
@@ -24731,6 +24956,40 @@ impl Program {
             }
             None
         })
+    }
+
+    /// The value of an impl's associated type that names a parameter only a binding of its where clauses gives, `type
+    /// Error = E` of nom's `impl<I, E, F: Parser<I, Error = E>, G: Parser<I, Error = E>> Parser<I> for Preceded<F, G>`:
+    /// E is F's own Error
+    #[cold]
+    fn where_bound_projection(&self, def: &AssocDef, mut sol: Vec<Option<Ty>>, tr: &str) -> Option<Ty> {
+        let mut clauses = self.tdb.clauses.get(tr)?.iter().filter(|clause| {
+            clause.n == def.ngen && clause.self_ty == Some(def.self_ty) && clause.args == def.trait_args
+        });
+        let (Some(clause), None) = (clauses.next(), clauses.next()) else { return None };
+        let known = |sol: &[Option<Ty>], ty: Ty| {
+            let ty = self.partial_subst(ty, sol);
+            (!self.has_param(ty) && !self.mentions_assoc(ty)).then_some(ty)
+        };
+        for _ in 0..clause.n {
+            if let Some(value) = known(&sol, def.value) {
+                return Some(value);
+            }
+            let open = sol.iter().filter(|slot| slot.is_none()).count();
+            for pred in clause.body.iter().filter(|pred| pred.eqs_read && pred.hr.is_none() && self.user_traits.contains(&pred.tr)) {
+                let Some(subject) = known(&sol, pred.ty) else { continue };
+                let Some(args) = pred.args.as_ref().and_then(|args| args.iter().map(|&arg| known(&sol, arg)).collect::<Option<Vec<_>>>()) else { continue };
+                for (member, formal) in &pred.eqs {
+                    if let Ty::Param(index) = *formal && sol.get(index as usize) == Some(&None) {
+                        sol[index as usize] = self.trait_projection(subject, &pred.tr, &args, member).filter(|&ty| !self.mentions_assoc(ty));
+                    }
+                }
+            }
+            if sol.iter().filter(|slot| slot.is_none()).count() == open {
+                break;
+            }
+        }
+        known(&sol, def.value)
     }
 
     /// The associated type `name` of the one impl of tr with arguments args whose self type is no bare parameter, where
@@ -24920,6 +25179,20 @@ impl Program {
             matches!(args.as_slice(), [arg] if self.match_ty_exact(*self_ty, into, &mut solved) && self.match_ty_exact(*arg, from, &mut solved))
         });
         converts("From", source, target) || converts("Into", target, source)
+    }
+
+    /// std's `impl<T> From<(T, T)> for [T; 2]` and `impl<T> From<[T; 2]> for (T, T)`, of 1 to 12 elements: how many the
+    /// source and the target have
+    pub fn tuple_array_from(&self, source: Ty, target: Ty) -> Option<u32> {
+        let (tuple, element, len) = match (source, target) {
+            (Ty::Struct(tuple), Ty::Array(element, len)) | (Ty::Array(element, len), Ty::Struct(tuple)) => (tuple, element, len),
+            _ => return None,
+        };
+        let fits = (1..=12).contains(&len) && self.is_tuple(tuple) && {
+            let fields = &self.structs[tuple as usize].args;
+            fields.len() == len as usize && fields.iter().all(|field| field == element)
+        };
+        fits.then_some(len)
     }
 
     /// The integer source of a known Into destination when one From impl determines it.
@@ -25579,27 +25852,8 @@ impl Program {
             return None;
         }
         let (trait_args, gat_args) = args.split_at(trait_args);
-        let tr = tr.map(|name| name.path_tail().unwrap_or(name));
         let mut found = None;
-        for a in &self.assocs {
-            if a.name != member || a.ngat != gat_args.len() || tr.is_some_and(|name| a.trait_name != name) {
-                continue;
-            }
-            let mut sol = vec![None; a.ngen];
-            let matched = if tr.is_some() && !trait_args.is_empty() {
-                let Some(formal) = &a.trait_args else { continue };
-                formal.len() == trait_args.len() && crate::traits::mtch(self, a.self_ty, base, &mut sol, false, 0)
-                    && formal.iter().zip(trait_args).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0))
-            } else {
-                // Do not let the coercions in match_ty choose a different receiver's impl.
-                let coercion = matches!((a.self_ty, base), (Ty::Ptr(..), Ty::Ref(..)))
-                    || matches!((a.self_ty, base), (Ty::Ref(m, _), Ty::Ref(n, _)) | (Ty::Ptr(m, _), Ty::Ptr(n, _)) if m != n);
-                !coercion && self.match_ty(a.self_ty, base, &mut sol)
-            };
-            if !matched || sol.iter().enumerate().any(|(i, s)| s.is_none() && self.names_param(a.value, i as u8)) {
-                continue;
-            }
-            let mut args: Vec<Ty> = sol.iter().map(|s| s.unwrap_or(Ty::Unit)).collect();
+        for (a, mut args) in self.gat_defs(base, member, tr, trait_args, gat_args.len()) {
             args.push(Ty::Unit); // The GAT marker before the associated type's own parameters.
             args.extend_from_slice(gat_args);
             let value = self.subst(a.value, &args);
@@ -25612,6 +25866,71 @@ impl Program {
             found = Some(value);
         }
         found
+    }
+
+    /// The impls' definitions of a generic associated type `<base as Tr<trait_args..>>::member<..>` of ngat parameters
+    /// that the receiver and the trait's arguments fit, with the impl's own arguments
+    pub(crate) fn gat_defs<'a>(
+        &'a self, base: Ty, member: &'a str, tr: Option<&'a str>, trait_args: &'a [Ty], ngat: usize,
+    ) -> impl Iterator<Item = (&'a AssocDef, Vec<Ty>)> + 'a {
+        let tr = tr.map(|name| name.path_tail().unwrap_or(name));
+        self.assocs.iter().filter_map(move |a| {
+            if a.name != member || a.ngat != ngat || tr.is_some_and(|name| a.trait_name != name) {
+                return None;
+            }
+            let mut sol = vec![None; a.ngen];
+            let matched = if tr.is_some() && !trait_args.is_empty() {
+                let formal = a.trait_args.as_ref()?;
+                formal.len() == trait_args.len() && crate::traits::mtch(self, a.self_ty, base, &mut sol, false, 0)
+                    && formal.iter().zip(trait_args).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0))
+            } else {
+                // Do not let the coercions in match_ty choose a different receiver's impl.
+                let coercion = matches!((a.self_ty, base), (Ty::Ptr(..), Ty::Ref(..)))
+                    || matches!((a.self_ty, base), (Ty::Ref(m, _), Ty::Ref(n, _)) | (Ty::Ptr(m, _), Ty::Ptr(n, _)) if m != n);
+                !coercion && self.match_ty(a.self_ty, base, &mut sol)
+            };
+            if !matched || sol.iter().enumerate().any(|(i, s)| s.is_none() && self.names_param(a.value, i as u8)) {
+                return None;
+            }
+            Some((a, sol.iter().map(|s| s.unwrap_or(Ty::Unit)).collect()))
+        })
+    }
+
+    /// Whether an impl defines a generic associated type, which may drop a parameter of its own, `type Output<T> = ();`
+    pub fn has_gats(&self) -> bool {
+        *self.gat_drops.get_or_init(|| self.assocs.iter().any(|a| a.ngat != 0))
+    }
+
+    /// The declaration of the impl fn id in its trait, a trait of the program's without parameters whose signature names
+    /// a generic associated type, `fn bind<T, F: FnOnce() -> T>(f: F) -> Self::Output<T>;`
+    pub(crate) fn gat_declaration(&self, id: u32) -> Option<u32> {
+        let sig = &self.sigs[id as usize];
+        let tr = sig.impl_trait.as_deref()?;
+        if !self.user_traits.contains(tr) || self.trait_ngen.get(tr) != Some(&1) {
+            return None;
+        }
+        let name = self.names[id as usize].path_tail()?;
+        let decl = self.traits.get(tr)?.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(name))?;
+        let declared = &self.sigs[decl as usize];
+        (declared.params.iter().chain([&declared.ret]).any(|&t| self.names_gat(t, 0)) && declared.params.len() == sig.params.len()).then_some(decl)
+    }
+
+    /// Whether the value of a generic associated type's definition does not name one of its own parameters
+    pub(crate) fn gat_dropped(&self, a: &AssocDef) -> bool {
+        (0..a.ngat).any(|k| !self.names_param(a.value, (a.ngen + 1 + k) as u8))
+    }
+
+    /// Whether t names a generic associated type's projection, `Result<(I, <M as Mode>::Output<O>), u8>`
+    pub(crate) fn names_gat(&self, t: Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match t {
+            Ty::Assoc(a) => is_gat(a) || self.names_gat(a.base, depth + 1),
+            Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Box(x) | Ty::Slice(x) | Ty::Array(x, _) => self.names_gat(*x, depth + 1),
+            Ty::Struct(sid) => self.has_param(t) && self.structs[sid as usize].args.iter().any(|&a| self.names_gat(a, depth + 1)),
+            _ => false,
+        }
     }
 
     fn assoc_of0(&self, t: Ty, name: &str, tr: Option<&str>, std_impls: bool) -> Option<Ty> {
@@ -25692,7 +26011,14 @@ impl Program {
         // Serializer<W, F>`, which is no SeqAccess. Another impl's is the answer then (serde_json's `impl
         // ser::Serializer for &mut Serializer<W, F>`), and that projection only where there is none)
         let mut unresolved = None;
+        // (nor is a trait of the program's the std trait the projection names, `<&I as Deref>::Target` beside `impl<T>
+        // CastTo for T { type Target = T; }` (anyhow's), whose impl for a reference is not written out: below)
+        let of_std = tr.map(|tr| tr.path_tail().unwrap_or(tr))
+            .filter(|tr| std_traits_declaring(name).contains(tr) && !self.user_traits.contains(*tr));
         for (a, ex) in exact.chain(rest) {
+            if a.name == name && of_std.is_some_and(|tr| a.trait_name != tr && self.user_traits.contains(&a.trait_name)) {
+                continue;
+            }
             // (a generic associated type without its arguments (`<() as Outer>::Ty` of a qualified path): its value
             // when that does not use its own parameters)
             if a.name != name || declared.as_ref().is_some_and(|(_, tr)| a.trait_name != *tr)
@@ -25736,7 +26062,7 @@ impl Program {
                     // (a parameter only a where clause says, `impl<I, T, E> De for Seq<I, E> where I: Iterator<Item =
                     // T>` (serde's SeqDeserializer): the value is known where neither it nor the trait's arguments
                     // name that parameter)
-                    if let Some(v) = self.assoc_open_value(a, &sol) {
+                    if let Some(v) = self.assoc_open_value(a, &sol, t, tr) {
                         return Some(v);
                     }
                     let owner = tr.and_then(|path| path.path_tail()).or_else(|| {
@@ -25943,14 +26269,24 @@ impl Program {
     }
 
     /// assoc_of0's value of a matched impl whose self type leaves parameters open: known when the value names none
-    /// of them, and the trait's arguments (which could tell two impls apart) do not either
+    /// of them, and the trait's arguments (which could tell two impls apart) do not either. Where they do, only one
+    /// impl gives the type t such a name: `impl<L, R> CmpError<Le, L, R> for Le { type Error = LeError; }` (equator)
     #[cold]
     #[inline(never)]
-    fn assoc_open_value(&self, a: &AssocDef, sol: &[Option<Ty>]) -> Option<Ty> {
+    fn assoc_open_value(&self, a: &AssocDef, sol: &[Option<Ty>], t: Ty, tr: Option<&str>) -> Option<Ty> {
         let targs = a.trait_args.as_ref()?;
         let open = |t: Ty| sol.iter().enumerate().any(|(i, s)| s.is_none() && self.names_param(t, i as u8));
-        if a.ngat != 0 || a.trait_name.is_empty() || open(a.value) || targs.iter().any(|&t| open(t)) || self.mentions_assoc(a.value) {
+        if a.ngat != 0 || a.trait_name.is_empty() || open(a.value) || self.mentions_assoc(a.value) {
             return None;
+        }
+        if targs.iter().any(|&t| open(t)) {
+            let tr = tr.map(|tr| tr.path_tail().unwrap_or(tr));
+            if self.assoc_defs_named(&a.name).any(|other| {
+                !std::ptr::eq(other, a) && tr.is_none_or(|tr| other.trait_name == tr)
+                    && self.match_ty(other.self_ty, t, &mut vec![None; other.ngen])
+            }) {
+                return None;
+            }
         }
         let v = self.partial_subst(a.value, sol);
         if self.has_param(v) || !self.tdb.open_assoc_bounds_hold(self, a, sol) {
@@ -26523,7 +26859,12 @@ impl Program {
                         name: a.name.clone(),
                     }))
                 } else {
-                    self.assoc_of(b, &a.name).unwrap_or(t)
+                    // (a generic associated type's of a type parameter, in the generic fn's own check: with its
+                    // arguments, `M::Output<u32>` of a `Self::Output<T>`)
+                    self.assoc_of(b, &a.name).unwrap_or_else(|| match is_gat(a) {
+                        true => Ty::Assoc(intern_assoc(AssocTy { base: b, name: a.name.clone() })),
+                        false => t,
+                    })
                 }
             }
             Ty::Fn(f) if self.has_param(t) => Ty::Fn(intern_fn(FnTy {
@@ -26689,6 +27030,19 @@ impl Program {
             }
         }
         match (pt, at) {
+            // A type parameter's generic associated type is equal to another projection of it with equal arguments
+            // only: `Self::Output<T>` and `M::Output<u32>`, once Self is M
+            (Ty::Assoc(p), Ty::Assoc(a)) if p.name == a.name && is_gat(p) => {
+                if let (Ty::Struct(ps), Ty::Struct(xs)) = (p.base, a.base)
+                    && let ([owner, ps @ ..], [receiver, xs @ ..]) = (&self.structs[ps as usize].args[..], &self.structs[xs as usize].args[..])
+                    && self.partial_subst(*owner, sol) == *receiver && ps.len() == xs.len()
+                {
+                    for (&pt, &at) in ps.iter().zip(xs) {
+                        self.match_ty_in::<false>(pt, at, sol, true);
+                    }
+                }
+                true
+            }
             // Not solvable from an associated type (it is replaced once the concrete type is known)
             (Ty::Assoc(_), _) => true,
             (Ty::Param(i), t) => match sol.get(i as usize).copied().flatten() {
@@ -32492,6 +32846,12 @@ fn without_literal_macro_args(e: &str) -> std::borrow::Cow<'_, str> {
 pub fn names_word(e: &str, w: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     e.match_indices(w).any(|(i, _)| !e[..i].ends_with(word) && !e[i + w.len()..].starts_with(word))
+}
+
+/// The word w heads a path in the text e (`C :: Error`)
+fn heads_path(e: &str, w: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    e.match_indices(w).any(|(i, _)| !e[..i].ends_with(word) && e[i + w.len()..].trim_start().starts_with("::"))
 }
 
 pub use crate::types::TYS;

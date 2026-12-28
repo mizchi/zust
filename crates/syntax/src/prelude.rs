@@ -5928,6 +5928,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("BufReader") || need.contains("Cursor")) && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
+    // (and the readers' and writers' Seek, `w: impl Write + Seek` of a `Cursor<Vec<u8>>` that only writes)
+    if need.contains("Seek") {
+        need.insert("seek");
+    }
     // (std's FromIterator / Extend of a tuple of collections and of `()`, `let (a, b): (Vec<_>, Vec<_>) = it.collect()`:
     // only for a program that writes a tuple of two or more collections (tuple_of_collections_at) as a let's or a fn's
     // type or a turbofish's, `: (Vec<_>, Vec<_>)`, `-> (String, String)`, `::<(Vec<i32>, Vec<i32>)>`, or a tuple of new
