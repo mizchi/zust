@@ -3011,6 +3011,39 @@ pub fn bytes(input: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn zustc_proc_macro_worker_can_peek_past_consumed_tokens() {
+    let sc = Scratch::new("proc-macro-worker-peek");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\npeek = { path = \"macro\" }\n[workspace]\n"),
+        ("src/main.rs", r#"
+fn main() {
+    println!("{} {}", peek::third!(n in 17), peek::third!(0 x 25));
+}
+"#),
+        ("macro/Cargo.toml", "[package]\nname = \"peek\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("macro/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::token_stream::IntoIter;
+use proc_macro::TokenStream;
+fn peek(it: &mut IntoIter) -> TokenStream {
+    TokenStream::from(it.clone().next().unwrap())
+}
+#[proc_macro]
+pub fn third(input: TokenStream) -> TokenStream {
+    let mut it = input.into_iter();
+    it.next();
+    it.next();
+    peek(&mut it)
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, actual, err) = zago_no_server(&["run", "--proc-macro-compiler", "zustc", "--offline"], &manifest, &sc.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, "17 25\n");
+}
+
+#[test]
 fn zustc_proc_macro_worker_returns_empty_streams() {
     let sc = Scratch::new("proc-macro-worker-empty");
     sc.write(&[

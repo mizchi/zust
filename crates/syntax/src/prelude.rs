@@ -7877,14 +7877,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
             // (methods of common names that std's types have and the prelude's own items name for another type (a
             // Vec's `reserve`): only when the program writes the name, #256)
-            // (vec::IntoIter's, slice::Iter's and iter::Empty's clone: only for a program that writes `Clone`, a bound
-            // of an iterator it is given (every program clones something; few clone an IntoIter))
-            // (the header's own words, `impl<T> IntoIter<T> {`: owner's table is not built for this alone)
+            // A slice Iter or iter::Empty can use a field-wise clone for an ordinary method call. Keep vec::IntoIter's
+            // clone even without a written Clone bound. Its Vec still covers the moved-out prefix, so cloning the fields
+            // would read freed elements (e.g. seq-macro peeking with `iter.clone().next()`).
             if let (ItemKind::ImplMember(h), Some("clone")) = (it.kind, name.as_deref()) {
                 let hdr = &items()[h as usize].0;
                 let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
                 // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
-                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) {
+                if hdr.idents.iter().any(|w| matches!(word(w), "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) {
                     continue;
                 }
             }
