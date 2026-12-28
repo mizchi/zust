@@ -5928,7 +5928,7 @@ impl Session {
         // interface and analysis cache. An attached proc macro contributes
         // its expansion here, not an editable Rust body.
         let whole_object = !self.opts.no_cache && c.shared && c.lib && !c.test
-            && deps.iter().all(|&j| crates[j].shared || crates[j].cap_lints || crates[j].proc_macro.is_some());
+            && deps.iter().all(|&j| crates[j].shared || crates[j].proc_macro.is_some());
         let cache_edits = !self.opts.no_cache && !whole_object;
         let mut r = BuildReport::default();
         // (the dependency bodies the last build reached none of are left out (session/bodies.rs). If one was needed,

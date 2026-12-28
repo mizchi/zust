@@ -451,6 +451,8 @@ pub fn value() -> i32 { 1 }
     let mut crates = read_workspace(&ws).unwrap();
     for c in &mut crates {
         c.shared = matches!(c.name.as_str(), "fixed" | "bridge");
+        // A lint cap alone does not make a local dependency immutable.
+        c.cap_lints = c.name == "local";
     }
     let build = |crates: &[_], expected: &str| {
         let mut session = Session::new(Options { jobs: 1, ..Default::default() });
@@ -461,8 +463,9 @@ pub fn value() -> i32 { 1 }
     build(&crates, "3\n");
     assert!(target.join("fixed.o").is_file());
     assert!(target.join("fixed.fp").is_file());
-    assert!(!target.join("fixed.pspec").exists());
-    assert!(!target.join("fixed.prog").exists());
+    for suffix in ["pspec", "prog", "front-deps", "sum-keys"] {
+        assert!(!target.join(format!("fixed.{suffix}")).exists(), "{suffix}");
+    }
     assert!(target.join("bridge.pspec").is_file());
     assert!(target.join("local.pspec").is_file());
     let fresh = build(&crates, "3\n");
