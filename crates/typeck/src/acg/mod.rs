@@ -1604,10 +1604,10 @@ fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) ->
 
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret, recheck_method), fnmut_ret, where_bound, path_callback, path_captures, closure_param_bounds, opaque_unknown) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret, recheck_method), fnmut_ret, where_bound, path_callback, path_captures, closure_param_bounds, closure_bound_calls, opaque_unknown) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id), g.recheck_method.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.path_callbacks.contains(&b), g.path_captures.get(&b).cloned().unwrap_or_default(), g.closure_param_bounds.get(&b).cloned(), g.opaque_unknown.contains(&id))
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id), g.recheck_method.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.path_callbacks.contains(&b), g.path_captures.get(&b).cloned().unwrap_or_default(), g.closure_param_bounds.get(&b).cloned(), g.closure_bound_calls.get(&b).cloned(), g.opaque_unknown.contains(&id))
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -1681,6 +1681,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let mut gen_params = gen_params_of(prog, f, root, body_id, distinguish_bound_receivers);
     if let (Some(closure), Some(bounds)) = (prog.closures.get(&body_id), closure_param_bounds) {
         add_inferred_closure_params(prog, &mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds, &extra);
+    }
+    if root != body_id && let Some(calls) = &closure_bound_calls {
+        prog.give_closure_calls(root, calls);
     }
     let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.scope_line_base, origin.first_col)), f.sig.ret.as_ref(), path_callback, &path_captures);
     // (an inference E0689 at a method call, `5.abs()`: rustc's type check reports it at the call, so an error the check
@@ -8294,7 +8297,7 @@ impl Cx<'_> {
             && args.len() == sig.params.len()
             && let Expr::Path(None, path) = function
             && path.segs.iter().all(|seg| seg.args.is_empty())
-            && !self.prog.overloads.contains_key(self.prog.names[id as usize].split('#').next()?)
+            && !self.prog.overloads.contains_key(crate::program::overload_key(&self.prog.names[id as usize]))
         {
             let mut types = vec![None; sig.generics.len()];
             if sig.params.iter().zip(args).all(|(&param, arg)| {
@@ -8429,7 +8432,7 @@ impl Cx<'_> {
                 Lit::Char(_) => Some(Ty::Char),
                 Lit::Str(_) => Some(Ty::Ref(false, intern(Ty::Str))),
                 Lit::ByteStr(b) => Some(Ty::Ref(false, intern(Ty::Array(intern(Ty::U8), b.len() as u32)))),
-                _ => None,
+                Lit::CStr(_) => self.prog.index.get("__exr_cstr_lit").map(|&f| self.prog.sigs[f as usize].ret),
             },
             Expr::Path(None, p) if ident_of(p).is_some_and(|id| self.lookup(id).is_none() && self.prog.const_index.contains_key(id)) => {
                 let ci = self.prog.const_index[ident_of(p).unwrap()];
@@ -8530,7 +8533,7 @@ impl Cx<'_> {
                             // (not where it has several (`Index<usize>` and `Index<&str>`): which one the index takes is
                             // not known here)
                             let gname = &self.prog.names[id as usize];
-                            if self.prog.overloads.get(gname.split('#').next().unwrap_or(gname)).is_some_and(|c| c.len() > 1) {
+                            if self.prog.overloads.get(crate::program::overload_key(gname)).is_some_and(|c| c.len() > 1) {
                                 return None;
                             }
                             let sig = &self.prog.sigs[id as usize];
@@ -8885,44 +8888,47 @@ impl Cx<'_> {
             })
     }
 
+    /// The fn m of the type t: of its own impls, else the default of a trait it implements
+    pub(crate) fn type_fn(&self, t: Ty, m: &str) -> Option<u32> {
+        match t {
+            // (a reference's: an impl for it (`impl Tr for &u8`'s `u8::__ref_m`), then one for a reference to any
+            // type, `impl<T> Tr for &T`)
+            Ty::Ref(..) => {
+                let (mut pre, mut b) = (String::new(), t);
+                while let Ty::Ref(_, i) = b {
+                    pre.push_str("__ref_");
+                    b = *i;
+                }
+                let base = match b {
+                    Ty::Slice(_) => Some("__slice".to_string()),
+                    Ty::Array(..) => Some("__array".to_string()),
+                    Ty::Box(_) => Some("Box".to_string()),
+                    Ty::Struct(sid) => Some(self.prog.structs[self.prog.base_of(sid) as usize].name.clone()),
+                    b if b.is_int() || b.is_float() || matches!(b, Ty::Bool | Ty::Char | Ty::Str) => Some(self.prog.tn(b)),
+                    _ => None,
+                };
+                base.and_then(|base| self.prog.index.get(&format!("{base}::{pre}{m}")).copied())
+                    .or_else(|| self.prog.prim_method(t, m))
+                    .or_else(|| self.ref_blanket_fn(t, m, None))
+                    .or_else(|| self.prog.ref_impl_default(t, m))
+                    .or_else(|| self.prog.ref_self_default(t, m, None, |_| true).ok().flatten())
+            }
+            Ty::Struct(sid) => self.prog.method(sid, m).or_else(|| self.prog.default_method(sid, m)),
+            // (else a default fn of a trait t implements: a blanket `impl<T> Tr for T {}`)
+            t => self.prog.prim_method(t, m).or_else(|| {
+                if matches!(t, Ty::Param(_)) {
+                    return None;
+                }
+                self.prog.traits.iter().find_map(|(tr, ids)| {
+                    ids.iter().copied().find(|&d| self.prog.sigs[d as usize].has_body && self.prog.names[d as usize].rsplit("::").next() == Some(m)).filter(|_| self.prog.implements(t, tr))
+                })
+            }),
+        }
+    }
+
     pub fn callee(&self, f: &Expr) -> Option<(u32, &FnSig)> {
         let Expr::Path(q, p) = f else { return None };
-        let by_ty = |t: Ty, m: &str| -> Option<u32> {
-            match t {
-                // (a reference's: an impl for it (`impl Tr for &u8`'s `u8::__ref_m`), then one for a reference to any
-                // type, `impl<T> Tr for &T`)
-                Ty::Ref(..) => {
-                    let (mut pre, mut b) = (String::new(), t);
-                    while let Ty::Ref(_, i) = b {
-                        pre.push_str("__ref_");
-                        b = *i;
-                    }
-                    let base = match b {
-                        Ty::Slice(_) => Some("__slice".to_string()),
-                        Ty::Array(..) => Some("__array".to_string()),
-                        Ty::Box(_) => Some("Box".to_string()),
-                        Ty::Struct(sid) => Some(self.prog.structs[self.prog.base_of(sid) as usize].name.clone()),
-                        b if b.is_int() || b.is_float() || matches!(b, Ty::Bool | Ty::Char | Ty::Str) => Some(self.prog.tn(b)),
-                        _ => None,
-                    };
-                    base.and_then(|base| self.prog.index.get(&format!("{base}::{pre}{m}")).copied())
-                        .or_else(|| self.prog.prim_method(t, m))
-                        .or_else(|| self.ref_blanket_fn(t, m, None))
-                        .or_else(|| self.prog.ref_impl_default(t, m))
-                        .or_else(|| self.prog.ref_self_default(t, m, None, |_| true).ok().flatten())
-                }
-                Ty::Struct(sid) => self.prog.method(sid, m).or_else(|| self.prog.default_method(sid, m)),
-                // (else a default fn of a trait t implements: a blanket `impl<T> Tr for T {}`)
-                t => self.prog.prim_method(t, m).or_else(|| {
-                    if matches!(t, Ty::Param(_)) {
-                        return None;
-                    }
-                    self.prog.traits.iter().find_map(|(tr, ids)| {
-                        ids.iter().copied().find(|&d| self.prog.sigs[d as usize].has_body && self.prog.names[d as usize].rsplit("::").next() == Some(m)).filter(|_| self.prog.implements(t, tr))
-                    })
-                }),
-            }
-        };
+        let by_ty = |t: Ty, m: &str| self.type_fn(t, m);
         // `<T as Trait>::m` / `<T>::m`
         if let Some(q) = q {
             let t = self.parse_ty(q).ok()?;
@@ -8961,6 +8967,11 @@ impl Cx<'_> {
                         let principal = bound.split(['(', '<', '+']).next()?.trim().rsplit("::").next()?;
                         format!("__dyn_{principal}::{m}")
                     }
+                    // (an impl's for a slice, an array, a fn pointer or a raw pointer: under one name for all of them)
+                    Ty::Slice(_) => format!("__slice::{m}"),
+                    Ty::Array(..) => format!("__array::{m}"),
+                    Ty::Fn(_) => format!("__fnptr::{m}"),
+                    Ty::Ptr(..) => format!("__ptr::{m}"),
                     _ => format!("{}::{m}", self.ty_key(t)),
                 };
                 let multi = self.prog.overloads.contains_key(&key);
@@ -8981,14 +8992,14 @@ impl Cx<'_> {
                             (Some(a), Some(ta)) => a.len() == ta.len() && ta.iter().zip(a).all(|(&x, &y)| self.prog.match_ty_exact(x, y, &mut sol)),
                             _ => true,
                         }
-                        && (!boxed || self.prog.impl_sized_args_fit(c, &sol))
+                        && self.prog.impl_sized_args_fit(c, &sol)
                 };
                 // (an array's of the impl for its length: `<[(); 0] as Foo>::foo` is not `impl Foo for [(); 1]`'s)
                 let candidate = if boxed || matches!(t, Ty::Dyn(_)) {
                     self.trait_candidate_where(&key, tr, own)
                 } else {
                     multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten()
-                        .or_else(|| if matches!(t, Ty::Array(..)) { self.trait_candidate_where(&key, tr, |c| self.self_fits(c, t)) } else { self.trait_candidate(&key, tr) })
+                        .or_else(|| if matches!(t, Ty::Array(..) | Ty::Slice(_) | Ty::Fn(_) | Ty::Ptr(..)) { self.trait_candidate_where(&key, tr, |c| self.self_fits(c, t)) } else { self.trait_candidate(&key, tr) })
                 };
                 // A blanket impl lives under another key. Even the only entry
                 // for `Result::m` can be for different Self or trait arguments.
@@ -9026,7 +9037,9 @@ impl Cx<'_> {
                     let other_ref = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|st| {
                         matches!((st, t), (Ty::Ref(a, _), Ty::Ref(b, _)) if a != b) && !self.prog.has_param(st)
                     });
-                    if let Some(i) = self.trait_candidate_where(&key, tr, own).or_else(|| self.trait_candidate(&key, tr).filter(|&c| !other_ref(c))).or_else(|| self.ref_blanket_fn(t, &m, Some(tr))).or_else(default) {
+                    if let Some(i) = self.trait_candidate_where(&key, tr, own).or_else(|| self.trait_candidate(&key, tr).filter(|&c| !other_ref(c))).or_else(|| self.ref_blanket_fn(t, &m, Some(tr))).or_else(default)
+                        .or_else(|| (!self.prog.has_param(t) && self.prog.user_traits.contains(tr)).then(|| self.prog.trait_fn_for(tr, &m, t)).flatten())
+                    {
                         return Some((i, &self.prog.sigs[i as usize]));
                     }
                 }
@@ -9066,7 +9079,15 @@ impl Cx<'_> {
             {
                 return None;
             }
-            let mut i = self.overload_for_exact_self(by_ty(t, &m)?, t);
+            let mut i = match by_ty(t, &m) {
+                Some(i) => self.overload_for_exact_self(i, t),
+                // (a provided fn through a reference's path, `<&str>::mk()` of `impl Mk for &str {}`)
+                None if p.segs.len() == 1 && matches!(t, Ty::Ref(..)) => self.prog.trait_provided(t, None, &m, None)?,
+                None => return None,
+            };
+            if p.segs.len() == 1 {
+                i = self.prog.scoped_type_fn(i, t);
+            }
             // <T>::f has the same inherent item precedence as T::f.
             // Only <T as Trait>::f selects the trait explicitly.
             if p.segs.len() == 1 && self.prog.sigs[i as usize].impl_trait.is_some()
@@ -9139,7 +9160,7 @@ impl Cx<'_> {
                     if let Some(mut i) = on_type {
                         // A default trait body can call impls for distinct instances of the same type.
                         if g == "Self" {
-                            i = self.prog.fn_for_self_ty(i, t);
+                            i = self.prog.scoped_type_fn(self.prog.fn_for_self_ty(i, t), t);
                             if !self.self_fits(i, t)
                                 && let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref()
                                 && self.prog.trait_ngen.get(trait_name) == Some(&1)
@@ -9172,7 +9193,8 @@ impl Cx<'_> {
             Some(i) => self.prog.fn_of_path_self(i, p, &self.env),
             // (`S::f()` where f is a default fn of a trait S implements)
             None => {
-                let i = self.path_self_ty(p).and_then(|t| by_ty(t, &p.segs[1].name))
+                let i = self.path_owner_ty(p)
+                    .and_then(|t| Some(self.prog.scoped_type_fn(self.overload_for_exact_self(by_ty(t, &p.segs.last()?.name)?, t), t)))
                     .or_else(|| self.prog.inferred_default_constructor(p).map(|(_, id)| id))?;
                 self.prog.sigs[i as usize].trait_of.as_ref()?;
                 i
@@ -9182,9 +9204,8 @@ impl Cx<'_> {
     }
 
     /// Select the overload for the exact type named by an associated function path.
-    fn overload_for_exact_self(&self, id: u32, t: Ty) -> u32 {
-        let group = self.prog.names[id as usize].split('#').next().unwrap_or("");
-        let Some(candidates) = self.prog.overloads.get(group) else { return id };
+    pub(crate) fn overload_for_exact_self(&self, id: u32, t: Ty) -> u32 {
+        let Some(candidates) = self.prog.overloads.get(crate::program::overload_key(&self.prog.names[id as usize])) else { return id };
         let own = |id: u32| {
             let sig = &self.prog.sigs[id as usize];
             sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))

@@ -1,0 +1,11 @@
+entry: true
+added: Some(3)
+find: (Some(("k2", 5)), None, Some(("k3", 7)))
+raws: (Some(Raw { raw: "bc", len: 2 }), Some(Raw { raw: "bc", len: 2 }), Raw { raw: "abcdef", len: 3 }, Raw { raw: "abcdef", len: 3 })
+parts: ["ab", "c", "d"]
+one: 3
+rest: ([4], 1)
+all: 1
+vec: [500, 0, 0]
+alias: (3, 4)
+read: Ok(3)

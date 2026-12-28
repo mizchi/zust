@@ -1,0 +1,17 @@
+String: From<String>
+f64: From<u8>
+f32: From<u8>
+u8: From<u8>
+u16: From<u8>
+usize: From<u8>
+i8: FromStr
+bool: FromStr
+char: From<u8>
+std::net::Ipv4Addr: FromStr
+std::net::IpAddr: FromStr
+std::net::SocketAddr: From<(Ipv4Addr, u16)>
+std::net::SocketAddrV4: FromStr
+std::num::NonZeroU8: FromStr
+std::num::NonZeroUsize: FromStr
+std::path::PathBuf: From<String>
+1.5 2

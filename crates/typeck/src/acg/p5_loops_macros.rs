@@ -3993,7 +3993,7 @@ impl Cx<'_> {
                 };
                 let conv = from.and_then(|id| {
                     let gname = &self.prog.names[id as usize];
-                    let group = self.prog.overloads.get(gname.split('#').next().unwrap_or(gname));
+                    let group = self.prog.overloads.get(crate::program::overload_key(gname));
                     std::iter::once(id).chain(group.into_iter().flatten().copied()).find_map(conversion)
                 });
                 // (into a `Box<dyn Error>`: std's `From<E: Error>` / `From<&str>` of it)
@@ -5090,10 +5090,23 @@ impl Cx<'_> {
                 *self.prog.index.get(helper)?
             }
             // (`S::f` where f is a default fn of a trait S implements)
-            None => match self.path_self_ty(p)? {
-                Ty::Struct(sid) => self.prog.default_method(sid, &p.segs[1].name)?,
-                t => self.prog.prim_method(t, &p.segs[1].name)?,
-            },
+            // (of the impls for types of one kind (`impl Mk for (u8, u8)`, `.. for (u16, u8)`), and of those of two traits
+            // of one name, the one for this type, of the trait in scope)
+            None => {
+                let (t, member) = (self.path_owner_ty(p)?, &p.segs.last()?.name);
+                let id = match t {
+                    // (or of an impl for any type, `impl<T> Tr for T {}`)
+                    Ty::Struct(sid) => self.prog.default_method(sid, member)
+                        .or_else(|| self.prog.trait_provided(t, None, member, None).filter(|_| !self.prog.has_param(t)))?,
+                    t => self.overload_for_exact_self(self.type_fn(t, member)?, t),
+                };
+                // (`libc::c_int::from(n)`: a std trait's fn of a number, which the lookups of a `c_int::from` choose)
+                let of = |id: u32| self.prog.sigs[id as usize].trait_of.as_deref().or(self.prog.sigs[id as usize].impl_trait.as_deref());
+                if p.segs.len() > 2 && !of(id).is_some_and(|tr| self.prog.user_traits.contains(tr.split('<').next().unwrap_or(tr).trim())) {
+                    return None;
+                }
+                self.prog.scoped_type_fn(id, t)
+            }
         };
         // (`T::parse` of a placeholder T whose bound's trait has the fn, beside another trait's (a blanket impl's): none
         // here, path_value takes it as `<T as Parse>::parse`)
@@ -6197,6 +6210,15 @@ impl Cx<'_> {
         }
         if let Some(id) = item {
             return self.fn_value(e, id, _expected);
+        }
+        // (the fn of an impl for any type, `u8::mk` / `<Vec<u8>>::mk` of `impl<T> Mk for T`)
+        if !self.prog.blanket_traits.is_empty() && let [.., member] = p.segs.as_slice()
+            && (p.segs.len() == 1) == q.is_some()
+            && let Some(owner) = q.as_deref().and_then(|ty| self.parse_ty(ty).ok()).or_else(|| self.path_owner_ty(p))
+            && !self.prog.has_param(owner) && !has_hole(self.prog, owner)
+            && let Some(id) = self.prog.wide_impl_fn(owner, None, &member.name, None)
+        {
+            return self.fn_value_with_owner(e, id, _expected, Some(owner));
         }
         if let Some(Ty::Fn(_)) = _expected
             && let Some(method) = p.segs.last()

@@ -59,6 +59,53 @@ pub(crate) fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
     }
 }
 
+/// The method calls written in expr, its blocks and its closures, of the names `named` holds of, by what
+/// Program::bound_calls keys them by. None where it has a macro, whose arguments are not in the tree
+pub(crate) fn method_calls_in(expr: &Expr, named: &dyn Fn(&str) -> bool) -> Option<Vec<(crate::parse::Pos, u64)>> {
+    type Calls = Option<Vec<(crate::parse::Pos, u64)>>;
+    fn of_block(block: &crate::parse::Block, named: &dyn Fn(&str) -> bool, calls: &mut Calls) {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let(_, _, init, otherwise, _) => {
+                    init.iter().for_each(|init| of_expr(init, named, calls));
+                    otherwise.iter().for_each(|otherwise| of_block(otherwise, named, calls));
+                }
+                Stmt::Expr(expr, _) => of_expr(expr, named, calls),
+                Stmt::Item(_) => {}
+            }
+        }
+    }
+    fn of_expr(expr: &Expr, named: &dyn Fn(&str) -> bool, calls: &mut Calls) {
+        match expr {
+            Expr::Macro(..) => *calls = None,
+            Expr::MethodCall(_, name, _, _, sp) if named(name) => {
+                if let Some(calls) = calls {
+                    calls.push((sp.at, crate::ast_infer::expr_hash(expr)));
+                }
+            }
+            _ => {}
+        }
+        match expr {
+            _ if calls.is_none() => {}
+            Expr::Block(_, _, block) | Expr::Const(block) | Expr::Loop(_, block) => of_block(block, named, calls),
+            Expr::If(cond, then_branch, else_branch) => {
+                of_expr(cond, named, calls);
+                of_block(then_branch, named, calls);
+                else_branch.iter().for_each(|else_branch| of_expr(else_branch, named, calls));
+            }
+            Expr::While(_, head, body) | Expr::For(_, _, head, body) => {
+                of_expr(head, named, calls);
+                of_block(body, named, calls);
+            }
+            Expr::Closure(_, _, _, body, _) => of_expr(body, named, calls),
+            _ => crate::ast_closure::each_child_pub(expr, &mut |child| of_expr(child, named, calls)),
+        }
+    }
+    let mut calls = Some(vec![]);
+    of_expr(expr, named, &mut calls);
+    calls
+}
+
 pub(crate) fn copy_types(types: &mut crate::ast_infer::LetTypes, original: Vec<usize>, copied: Vec<usize>) {
     debug_assert_eq!(original.len(), copied.len());
     for (from, to) in original.into_iter().zip(copied) {

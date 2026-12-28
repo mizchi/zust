@@ -1497,7 +1497,7 @@ impl<'p> Solver<'p> {
             let sig = &self.prog.sigs[id as usize];
             if !sig.is_generic() && params.len() == 1 && params[0] != ret {
                 let name = &self.prog.names[id as usize];
-                let group = self.prog.overloads.get(name).or_else(|| self.prog.overloads.get(name.split('#').next().unwrap_or(name)));
+                let group = self.prog.overloads.get(name).or_else(|| self.prog.overloads.get(crate::program::overload_key(name)));
                 if !group.map_or(&[id][..], Vec::as_slice).iter().any(|&c| self.prog.sigs[c as usize].params == params) {
                     params = sig.params.clone();
                 }

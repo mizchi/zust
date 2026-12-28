@@ -858,7 +858,7 @@ fn conflict(data: &mut [u32]) {
 }
 fn main() {}
 "#);
-    assert!(errors.iter().any(|(_, message)| message.contains("mutably borrowed")), "{errors:?}");
+    assert!(errors.iter().any(|(_, message)| message.contains("cannot borrow `*data` as mutable more than once at a time")), "{errors:?}");
 }
 
 #[test]

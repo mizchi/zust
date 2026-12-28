@@ -275,6 +275,9 @@ pub struct Bk {
     /// arguments the key is the closure expression and the sources exclude confined captures.
     /// For a reference argument supplying a generic value, key the copied contents by the argument path.
     pub(crate) returned_calls: HashMap<usize, Vec<Src>>,
+    /// What the result of a call of an `impl T for &X` method may borrow from, by its receiver's address
+    /// (Cx::ref_impl_call_at)
+    pub(crate) ref_impl_calls: HashMap<usize, Vec<Src>>,
     /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
     /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
     pub(crate) referent_copies: HashMap<usize, Vec<u32>>,
@@ -10098,7 +10101,7 @@ impl Cx<'_> {
         if let Some(f) = self.fn_item(c) {
             let sig = &self.prog.sigs[f as usize];
             return sig.params.len() == 1 && sig.params[0] == input && !sig.is_unsafe && !sig.is_extern
-                && !self.prog.overloads.contains_key(self.prog.names[f as usize].split('#').next().unwrap_or(""))
+                && !self.prog.overloads.contains_key(crate::program::overload_key(&self.prog.names[f as usize]))
                 && self.bk_ret_skips_reference_region(f, 0);
         }
         let Expr::Closure(_, ps, _, body, _) = c else { return false };
@@ -10720,7 +10723,7 @@ impl Cx<'_> {
         let sig = &self.prog.sigs[id as usize];
         let name = &self.prog.names[id as usize];
         !sig.is_generic() && !sig.is_unsafe && !sig.is_extern
-            && !self.prog.overloads.contains_key(name.split('#').next().unwrap_or(name))
+            && !self.prog.overloads.contains_key(crate::program::overload_key(name))
             && (!has_refs(self.prog, sig.ret, 0) || self.static_result(sig))
     }
 
@@ -10810,7 +10813,7 @@ impl Cx<'_> {
             && let sig = &self.prog.sigs[function as usize]
             && !sig.is_generic() && !sig.is_unsafe && !sig.is_extern && sig.ret_from & crate::types::OPAQUE_FROM == 0
             && matches!(sig.ret, Ty::Struct(result) if self.std_struct_name(result) == "Result")
-            && !self.prog.overloads.contains_key(self.prog.names[function as usize].split('#').next()?)
+            && !self.prog.overloads.contains_key(crate::program::overload_key(&self.prog.names[function as usize]))
             && (self.fn_item(strip_paren(conversion)).is_some()
                 || matches!(strip_paren(conversion), c @ Expr::Closure(_, _, _, body, _)
                     if crate::ast_closure::free_vars(c).is_empty() && !has_macro(body)))
@@ -11040,7 +11043,9 @@ impl Cx<'_> {
                 }
             }
             Expr::MethodCall(recv, name, _, args, _) => {
-                if let Some(sources) = self.bk.returned_calls.get(&(e as *const Expr as usize)) {
+                if let Some(sources) = self.bk.returned_calls.get(&(e as *const Expr as usize))
+                    .or_else(|| self.bk.ref_impl_calls.get(&(&**recv as *const Expr as usize)))
+                {
                     out.extend_from_slice(sources);
                     return;
                 }

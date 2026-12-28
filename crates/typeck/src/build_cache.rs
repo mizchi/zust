@@ -698,7 +698,7 @@ fn encode_blob_with(b: &Blob, prog: &Program, out: &mut Vec<u8>, put: impl Fn(&m
     for f in &b.clo_facts {
         put_bytes(out, prog.names[f.body as usize].as_bytes());
         out.push(f.kind_free as u8 | (f.rg.is_some() as u8) << 1 | (f.once as u8) << 2 | ((!f.param_bounds.is_empty()) as u8) << 3 | (f.want.is_some() as u8) << 4 | (f.path_callback as u8) << 5
-            | ((!f.path_captures.is_empty()) as u8) << 6);
+            | ((!f.path_captures.is_empty()) as u8) << 6 | (f.bound_calls.is_some() as u8) << 7);
         if !f.path_captures.is_empty() {
             put_uv(out, f.path_captures.len() as u64);
             for name in &f.path_captures {
@@ -737,6 +737,20 @@ fn encode_blob_with(b: &Blob, prog: &Program, out: &mut Vec<u8>, put: impl Fn(&m
             put_uv(out, f.param_bounds.len() as u64);
             for &(input, parameter) in &f.param_bounds {
                 out.extend_from_slice(&[input, parameter]);
+            }
+        }
+        if let Some(calls) = &f.bound_calls {
+            out.extend_from_slice(&calls.0.to_le_bytes());
+            put_uv(out, calls.1.len() as u64);
+            for (at, e, call) in &calls.1 {
+                put_uv(out, at.line as u64);
+                put_uv(out, at.col as u64);
+                out.extend_from_slice(&e.to_le_bytes());
+                put_bytes(out, call.tr.as_bytes());
+                out.extend_from_slice(&[call.steps, call.pointer as u8 | (call.bound.is_some() as u8) << 1]);
+                if let Some(bound) = &call.bound {
+                    put_bytes(out, bound.as_bytes());
+                }
             }
         }
     }
@@ -785,7 +799,22 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
             param_bounds.push((r.u8()?, r.u8()?));
         }
     }
-    Some(CloFact { body, path_captures, path_callback: fl & 32 != 0, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg, param_bounds, want, made: w & 2 != 0 })
+    let bound_calls = if fl & 128 != 0 {
+        let hash = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+        let mut calls = Vec::new();
+        for _ in 0..r.uv()? {
+            let at = crate::parse::Pos { line: r.uv()? as u32, col: r.uv()? as u32 };
+            let e = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+            let tr = get_name(r)?.to_string();
+            let (steps, flags) = (r.u8()?, r.u8()?);
+            let bound = if flags & 2 != 0 { Some(get_name(r)?.to_string()) } else { None };
+            calls.push((at, e, crate::program::BoundCall { tr, bound, steps, pointer: flags & 1 != 0 }));
+        }
+        Some(crate::program::ClosureCalls::new((hash, calls)))
+    } else {
+        None
+    };
+    Some(CloFact { bound_calls, body, path_captures, path_callback: fl & 32 != 0, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg, param_bounds, want, made: w & 2 != 0 })
 }
 
 /// The inverse of encode_blob. Callee instances are requested again from insts

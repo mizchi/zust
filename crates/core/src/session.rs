@@ -5778,6 +5778,11 @@ impl Session {
                 prog.tuple_field_priv = Some(fp);
             }
         }
+        // (the items moved out of fn bodies, whose lines in item_lines are those they are written at)
+        if let Some(&(first, _)) = marks.first() {
+            let user = user.min(items.len());
+            prog.hoisted_items = (items[..user].partition_point(|item| item.line < first) as u32, user as u32);
+        }
         // Private methods and fields use the same original module coordinates.
         let scoped_methods = fpriv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty());
         if prog.tuple_field_priv.is_some() || (deref_members || fpriv.is_some()) && !marks.is_empty() {
@@ -5792,7 +5797,7 @@ impl Session {
         if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || fpriv.is_some()
             || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() || scoped_blankets || !prog.private_dep_methods.is_empty()
         {
-            prog.item_lines = items.iter().map(|it| it.line as u32).collect();
+            prog.item_lines = written_lines(&items, &marks);
         }
         // (an impl of the program's for `()`: which traits a method call on `()` may use)
         // (`impl Ping for () {`, or with a where clause after the self type, `impl Ping for () where (): Copy {`)
@@ -6395,7 +6400,7 @@ impl Session {
             prog.any_import_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("any import scopes", lexer::any_import_scopes));
             prog.trait_import_item_cols.clone_from(&item_cols);
             if prog.item_lines.is_empty() {
-                prog.item_lines = items.iter().map(|it| it.line as u32).collect();
+                prog.item_lines = written_lines(&items, &marks);
             }
             prog.trait_import_hoists.clone_from(&marks);
         }
@@ -6441,7 +6446,7 @@ impl Session {
             prog.trait_import_hoists.clone_from(&marks);
             prog.trait_import_item_cols.clone_from(&item_cols);
             if prog.item_lines.is_empty() {
-                prog.item_lines = items.iter().map(|it| it.line as u32).collect();
+                prog.item_lines = written_lines(&items, &marks);
             }
         }
         // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
@@ -9854,8 +9859,11 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
         Async(crate::parse::Pos),
         // (a literal, of this type)
         Lit(String),
-        // (a shared reference to a value of this kind, `let ref x = ..`'s)
+        // (a shared reference to a value of this kind, `let ref x = ..`'s and `&mk()`)
         Ref(Box<K>),
+        // (the result of the fn whose body this is, called in it: its bounds are all that a method call sees of it,
+        // but it may meet another type)
+        Own(u32),
     }
     struct W<'a> {
         prog: &'a Program,
@@ -9888,7 +9896,7 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
         // (a result's type as rustc shows it: the written `impl` with std's paths trimmed, `impl Debug`)
         fn shown(&self, k: &K) -> String {
             match k {
-                K::Opaque(id) => self.ops.values().find(|o| o.0 == *id).map(|o| trim_std_paths(&o.1)).unwrap_or_default(),
+                K::Opaque(id) | K::Own(id) => self.ops.values().find(|o| o.0 == *id).map(|o| trim_std_paths(&o.1)).unwrap_or_default(),
                 K::Async(_) => "async block".into(),
                 K::Lit(t) => t.clone(),
                 K::Ref(k) => format!("&{}", self.shown(k)),
@@ -9934,15 +9942,19 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                         return None;
                     }
                     let &(id, ..) = self.ops.get(name.as_str())?;
-                    (id != self.me).then_some(K::Opaque(id))
+                    Some(if id != self.me { K::Opaque(id) } else { K::Own(id) })
                 }
                 Expr::MethodCall(x, m, _, a, _) if m == "clone" && a.is_empty() => match self.kind_with(x, depth + 1, env)? {
                     K::Opaque(id) if self.ops.values().any(|o| o.0 == id && o.2.iter().any(|b| b == "Clone")) => Some(K::Opaque(id)),
                     _ => None,
                 },
                 // (a method of an inherent impl that no other fn's name is: `s.make()`)
-                Expr::MethodCall(_, m, g, _, _) if g.is_empty() && let Some(&id) = self.methods.get(m.as_str()) => (id != self.me).then_some(K::Opaque(id)),
+                Expr::MethodCall(_, m, g, _, _) if g.is_empty() && let Some(&id) = self.methods.get(m.as_str()) => Some(if id != self.me { K::Opaque(id) } else { K::Own(id) }),
                 Expr::Paren(x) => self.kind_with(x, depth + 1, env),
+                Expr::Ref(false, x) => match self.kind_with(x, depth + 1, env)? {
+                    k @ (K::Opaque(_) | K::Own(_) | K::Ref(_)) => Some(K::Ref(Box::new(k))),
+                    _ => None,
+                },
                 Expr::Unary(op, x, _) if op == "*" => match self.kind_with(x, depth + 1, env)? {
                     K::Ref(k) => Some(*k),
                     _ => None,
@@ -10205,11 +10217,16 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
         fn unmet_bound(&self, x: &Expr, bounds: &[&crate::parse::Bound]) -> Option<String> {
             const JUDGED: &[&str] = &["Copy", "Clone", "Debug", "Display", "Hash", "PartialEq", "Eq", "PartialOrd", "Ord", "Default", "Iterator",
                 "DoubleEndedIterator", "ExactSizeIterator", "IntoIterator", "Error", "Future", "IntoFuture", "AsRef", "AsMut", "ToString"];
-            let (id, traits, _) = self.hidden_by(x)?;
+            let (_, traits, _, k) = self.hidden_behind(x)?;
             for b in bounds {
                 let crate::parse::Bound::Trait(false, p) = b else { continue };
                 let Some(seg) = p.segs.last() else { continue };
                 let n = seg.name.as_str();
+                // (a trait of the program's, implemented for types written out only)
+                if !self.extern_crates && self.closed(n) {
+                    return Some(format!("{} (E0277)", Self::unmet(&self.shown(&k), n)));
+                }
+                let K::Opaque(id) = k else { continue };
                 if !JUDGED.contains(&n) || traits.contains(&n) || n == "ToString" && traits.contains(&"Display") || self.prog.tdb.user.contains(n) {
                     continue;
                 }
@@ -10387,6 +10404,37 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
             let (t, m) = self.known(id)?;
             Some((id, t, m))
         }
+        // (the result that `e` is, or is a reference to, with its bounds as hidden_by's and the number of references)
+        fn hidden_behind(&self, e: &Expr) -> Option<(u32, Vec<&'static str>, Vec<&'static str>, K)> {
+            let kind = self.kind(e, 0)?;
+            let mut k = &kind;
+            while let K::Ref(x) = k {
+                k = x;
+            }
+            let (K::Opaque(id) | K::Own(id)) = *k else { return None };
+            let (t, m) = self.known(id)?;
+            Some((id, t, m, kind))
+        }
+        // (no impl of the program's trait `tr` is one a result with std's bounds alone may have: each is for a type
+        // written out, none for a type parameter or a reference to one, `impl<T: Debug> Tr for T`)
+        fn closed(&self, tr: &str) -> bool {
+            let db = &self.prog.tdb;
+            db.user.contains(tr) && !db.auto_supers.contains_key(tr) && db.clauses.get(tr).is_none_or(|cs| cs.iter().all(|c| {
+                let mut t = c.self_ty;
+                while let Some(crate::types::Ty::Ref(_, x)) = t {
+                    t = Some(*x);
+                }
+                t.is_some_and(|t| !matches!(t, crate::types::Ty::Param(_) | crate::types::Ty::Assoc(_)))
+            }))
+        }
+        // (the program's fns of this name are no method of a result: methods of its types, or of traits that are all
+        // closed. `reference`: nor is one a method of std's traits, which a reference has too)
+        fn not_a_method_of_a_result(&self, name: &str, reference: bool) -> bool {
+            self.prog.traits.iter().all(|(tr, fns)| {
+                !fns.iter().any(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(name))
+                    || if self.prog.user_traits.contains(tr) { self.closed(tr) } else { !reference }
+            })
+        }
         // (a pattern that only a type of its own shape matches: a literal, a tuple, a struct, a reference, ...)
         fn shaped(p: &crate::parse::Pat) -> bool {
             use crate::parse::Pat;
@@ -10429,7 +10477,8 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
         }
         // (two values that must have one type: the second's place when only one is a result, or they are two results)
         fn differ(&self, a: &Option<K>, b: &Option<K>) -> bool {
-            matches!((a, b), (Some(x), Some(y)) if x != y && (matches!(x, K::Opaque(_) | K::Async(_)) || matches!(y, K::Opaque(_) | K::Async(_))))
+            matches!((a, b), (Some(x), Some(y)) if x != y && !matches!(x, K::Own(_)) && !matches!(y, K::Own(_))
+                && (matches!(x, K::Opaque(_) | K::Async(_)) || matches!(y, K::Opaque(_) | K::Async(_))))
         }
         fn tail(b: &crate::parse::Block) -> Option<&Expr> {
             match b.stmts.last() {
@@ -10442,6 +10491,20 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
             for n in names {
                 self.env.insert(n, None);
             }
+        }
+        // (what a loop over an array written out gives: `[mk()]`, `&[mk()]`, `[mk()].iter()`; `[mk()].into_iter()`
+        // borrows before the edition 2021)
+        fn element(&self, e: &Expr) -> Option<K> {
+            let (array, by_ref) = match e {
+                Expr::MethodCall(x, m, _, a, _) if a.is_empty() && matches!(m.as_str(), "iter" | "into_iter") => {
+                    (&**x, m == "iter" || self.prog.edition_of_fn(self.me) < 2021)
+                }
+                Expr::Ref(false, x) => (&**x, true),
+                e => (e, false),
+            };
+            let Expr::Array(xs) = array else { return None };
+            let k = self.kind(xs.first()?, 0).filter(|k| matches!(k, K::Opaque(_) | K::Own(_) | K::Ref(_)))?;
+            Some(if by_ref { K::Ref(Box::new(k)) } else { k })
         }
         fn returned(&mut self, e: &Expr) {
             if let Some(r) = self.ret.clone() && let Some(k @ K::Opaque(_)) = self.kind(e, 0) {
@@ -10611,6 +10674,9 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                     self.expr(c, true, depth + 1);
                     let saved = self.env.clone();
                     self.forget(p);
+                    if let crate::parse::Pat::Ident(_, _, name, None) = &**p {
+                        self.env.insert(name.clone(), Self::bound(p, self.element(c)));
+                    }
                     self.block(b, false, depth + 1);
                     self.env = saved;
                     return;
@@ -10684,9 +10750,20 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                     }
                 }
                 Expr::MethodCall(x, name, _, _, sp) => {
+                    let declared = self.user.contains(&format!("fn {name}"));
+                    if declared && self.found.is_none() && !self.extern_crates
+                        && let Some((_, _, methods, k)) = self.hidden_behind(x)
+                        && !methods.contains(&name.as_str())
+                        && self.not_a_method_of_a_result(name, matches!(k, K::Ref(_)))
+                        && !(matches!(k, K::Ref(_)) && matches!(name.as_str(), "clone" | "clone_from" | "clone_into" | "to_owned"))
+                    {
+                        let what = if matches!(k, K::Ref(_)) { "reference" } else { "opaque type" };
+                        let m = format!("no method named `{name}` found for {what} `{}` in the current scope (E0599)", self.shown(&k));
+                        self.found = Some((if sp.at.line != 0 { sp.at } else { crate::parse::expr_pos(e) }, m));
+                    }
                     if let Some((id, traits, methods)) = self.hidden_by(x)
                         && !self.extern_crates
-                        && !self.user.contains(&format!("fn {name}"))
+                        && !declared
                     {
                         let t = self.shown(&K::Opaque(id));
                         let m = if !methods.contains(&name.as_str()) {
@@ -10838,8 +10915,21 @@ fn opaque_identity_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bo
                         let m = format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.shown(&K::Opaque(id)));
                         self.report(c, m);
                     }
+                    // (`T::t(&mk())` of a trait of the program's that is implemented for types written out only)
+                    if let ([a, ..], [tr, m]) = (args.as_slice(), p.segs.as_slice())
+                        && !p.global && !self.extern_crates
+                        && self.prog.user_traits.contains(&tr.name)
+                        && let Some((.., k)) = self.hidden_behind(a)
+                        && self.closed(&tr.name)
+                        && self.prog.traits.get(&tr.name).is_some_and(|fns| fns.iter().any(|&d| {
+                            self.prog.sigs[d as usize].has_self && self.prog.names[d as usize].rsplit("::").next() == Some(m.name.as_str())
+                        }))
+                    {
+                        let m = format!("{} (E0277)", Self::unmet(&self.shown(&k), &tr.name));
+                        self.report(a, m);
+                    }
                     let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
-                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_) | K::Async(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())) || matches!(a, Expr::Ref(_, x) if matches!(self.kind(x, 0), Some(K::Opaque(_)))))
+                    if args.iter().any(|a| matches!(self.kind(a, 0), Some(K::Opaque(_) | K::Async(_) | K::Own(_) | K::Ref(_))) || matches!(a, Expr::Path(None, q) if q.segs.len() == 1 && self.ops.contains_key(q.segs[0].name.as_str())) || matches!(a, Expr::Ref(_, x) if matches!(self.kind(x, 0), Some(K::Opaque(_)))))
                         && !pattern_shadows(self.f, &name)
                         && let Some(&g) = self.prog.index.get(name.as_str())
                         && let Some(sig) = self.prog.sigs.get(g as usize)
@@ -22022,6 +22112,11 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
     }
 }
 
+/// The line each item is written at: of one moved out of a fn's body, not where it was moved to
+fn written_lines(items: &[SrcItem], marks: &[(usize, usize)]) -> Vec<u32> {
+    items.iter().map(|it| crate::prep::hoisted_at(marks, it.line).unwrap_or(it.line) as u32).collect()
+}
+
 /// E0401: an item written in a fn body (a fn, struct, enum, union, type alias, const, static, trait, impl, module)
 /// that names a generic parameter of an item around that fn, or its `Self`: "can't use generic parameters from outer
 /// item", "can't use `Self` from outer item", at the first such name. The names the nested item's own generics give
@@ -32631,7 +32726,7 @@ impl Session {
                             // (a closure's body: with what its parent's lowering, which the record stands for, told it)
                             let bo = g.body_of(id);
                             let clo_facts = if g.kind_free.contains(&bo) || g.fnonce_clo.contains(&bo) || g.closure_rg.contains_key(&bo)
-                                || g.closure_param_bounds.contains_key(&bo)
+                                || g.closure_param_bounds.contains_key(&bo) || g.closure_bound_calls.contains_key(&bo)
                                 || g.kind_want.contains_key(&bo)
                             {
                                 g.facts_of(bo)
