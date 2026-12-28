@@ -1199,6 +1199,7 @@ impl<'p> Cx<'p> {
             caller_loc: false,
             caller_locs: vec![],
             caller_in: None,
+            method_at: SP,
             custom_panic_caller: None,
             self_sid: None,
             sret: None,
@@ -2996,6 +2997,8 @@ pub struct Cx<'p> {
     /// called), stored back before
     /// its panics and before the calls to the track_caller fns it makes (CallAt::CallerIn in caller_locs)
     pub caller_in: Option<(Value, Value)>,
+    /// The method call being lowered, when the program declares traits in fns' bodies (Program::body_traits)
+    pub method_at: Sp,
     /// The incoming panic location in a tracked function in a program with a custom panic handler.
     custom_panic_caller: Option<(Value, Sp)>,
     pub self_sid: Option<u32>,

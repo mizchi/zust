@@ -39488,7 +39488,7 @@ impl<T> Vec<T> {
         unsafe { &mut *self.ptr.add(index) }
     }
     pub fn leak<'a>(self) -> &'a mut [T] {
-        let (ptr, len) = (self.ptr, self.len);
+        let (ptr, len) = (self.as_slice().as_ptr() as *mut T, self.len);
         __core_forget(self);
         unsafe { core::slice::from_raw_parts_mut(ptr, len) }
     }
@@ -43526,10 +43526,12 @@ pub fn __core_once_with<T, F: FnOnce() -> T>(f: F) -> __IterOnceWith<T, F> {
 
 impl<T> IterMut<T> {
     pub fn as_slice(&self) -> &[T] {
-        unsafe { core::slice::from_raw_parts(self.ptr.add(self.i) as *const T, self.len - self.i) }
+        let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *const T } else { self.ptr as *const T };
+        unsafe { core::slice::from_raw_parts(data.add(self.i), self.len - self.i) }
     }
     pub fn into_slice<'a>(self) -> &'a mut [T] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.i), self.len - self.i) }
+        let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *mut T } else { self.ptr };
+        unsafe { core::slice::from_raw_parts_mut(data.add(self.i), self.len - self.i) }
     }
 }
 

@@ -1861,6 +1861,9 @@ pub struct Program {
     hoisted_traits: FxMap<String, Vec<u32>>,
     /// Trait declarations moved out of blocks, including ones without a recorded scope.
     pub hoisted_trait_declarations: FxSet<String>,
+    /// Of those, the braces each is declared in, its scope, by the places of the `{` and the `}` as written, and the
+    /// items (ascending) with a line in common with it
+    pub body_traits: FxMap<String, ((u32, u32), (u32, u32), Vec<u32>)>,
     /// The program's own source, when it has modules or traits whose scopes traits_out_of_scope may need (empty
     /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
     pub own_src: String,
@@ -1872,6 +1875,9 @@ pub struct Program {
     deferred_trait_imports: Option<Arc<DeferredTraitImports>>,
     deferred_blanket_imports: Option<Arc<DeferredBlanketImports>>,
     pub trait_import_hoists: Vec<(usize, usize)>,
+    /// How the columns of the lines as written and those of the preprocessed text differ (SrcMap::sorted_fixes), for
+    /// trait_import_position
+    pub written_columns: crate::srcmap::ColumnShifts,
     /// The first columns of the items, for trait_import_origin.
     pub trait_import_item_cols: Vec<u32>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
@@ -4394,6 +4400,17 @@ thread_local! {
     /// The innermost explicit call in this item. A method may use a trait
     /// imported in its block, invisible at the beginning of the item.
     static BLANKET_CALL: std::cell::Cell<Option<(u32, (u32, u32))>> = const { std::cell::Cell::new(None) };
+    /// Where in this item the call being looked up is (trait_import_position's), for the traits of a block of the item
+    /// (Program::body_trait_hidden): the call sets it where the program has such traits
+    static SCOPE_AT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Program::call_place_guard's: the place before it is put back when this is dropped
+pub struct CallPlaceGuard(Option<(u32, u32)>);
+impl Drop for CallPlaceGuard {
+    fn drop(&mut self) {
+        SCOPE_AT.with(|c| c.set(self.0));
+    }
 }
 
 pub struct BlanketCallGuard(Option<(u32, (u32, u32))>);
@@ -4405,10 +4422,11 @@ impl Drop for BlanketCallGuard {
 }
 
 /// Program::scope_guard's: the item before it is put back when this is dropped
-pub struct ScopeGuard(Option<u32>);
+pub struct ScopeGuard(Option<u32>, Option<(u32, u32)>);
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
         SCOPE_ITEM.with(|c| c.set(self.0));
+        SCOPE_AT.with(|c| c.set(self.1));
     }
 }
 
@@ -4447,7 +4465,7 @@ impl Program {
             b = cd.parent;
         }
         let ii = self.item_of.get(b as usize).copied().flatten();
-        ScopeGuard(SCOPE_ITEM.with(|c| c.replace(ii)))
+        ScopeGuard(SCOPE_ITEM.with(|c| c.replace(ii)), SCOPE_AT.with(|c| c.take()))
     }
 
     pub fn set_hoisted_trait_scopes(&mut self, src: &str, items: &[SrcItem]) {
@@ -4474,6 +4492,56 @@ impl Program {
         })
     }
 
+    /// Whether trait tr is declared in a fn's body or another block that the item being compiled is not in, nor, where
+    /// the item has a part of it, the place `at` in the item (of trait_import_position): rustc has it in scope in the
+    /// block only
+    pub fn body_trait_hidden(&self, tr: &str, at: Option<(u32, u32)>) -> bool {
+        let Some((lo, hi, around)) = self.body_traits.get(tr) else { return false };
+        if let Some(at) = at.or_else(|| SCOPE_AT.with(|c| c.get())) {
+            return at < *lo || *hi < at;
+        }
+        SCOPE_ITEM.with(|item| item.get()).is_some_and(|item| around.binary_search(&item).is_err())
+    }
+
+    /// Whether the fn id is a method of a trait that is declared in a block the call being looked up is not in
+    /// (body_trait_hidden): rustc's probe passes over it, to a trait's of the name declared in the call's own block
+    #[inline]
+    pub fn body_method_hidden(&self, id: u32) -> bool {
+        !self.body_traits.is_empty() && self.body_method_hidden_at(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn body_method_hidden_at(&self, id: u32) -> bool {
+        let sig = &self.sigs[id as usize];
+        sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
+            .is_some_and(|tr| self.body_trait_hidden(tr.split('<').next().unwrap_or(tr).trim(), None))
+    }
+
+    /// While the result lives, the traits of the program's blocks are hidden by whether the place (line, column) of the
+    /// item being compiled is in their block (body_trait_hidden)
+    pub fn call_place_guard(&self, line: u32, column: u32) -> CallPlaceGuard {
+        let at = self.trait_import_position(line, column);
+        CallPlaceGuard(SCOPE_AT.with(|c| c.replace(Some(at))))
+    }
+
+    /// What the calls in an item, on `more` lines past its first, read of body_traits: the traits whose blocks are not
+    /// around it (by their names, in order), and those with a block in or around it, by where the block is in the item
+    pub fn body_trait_key(&self, item: usize, line: usize, more: usize) -> Vec<(&str, Option<((u32, u32), (u32, u32))>)> {
+        let first = self.trait_import_position(line as u32, 0).0;
+        let last = first + more as u32;
+        let mut key: Vec<_> = self.body_traits.iter().map(|(name, &(lo, hi, ref around))| {
+            let part = around.binary_search(&(item as u32)).is_ok().then(|| {
+                let lo = if lo.0 < first { (0, 0) } else { (lo.0 - first + 1, lo.1) };
+                let hi = if hi.0 > last { (last - first + 2, 0) } else { ((hi.0 + 1).saturating_sub(first), hi.1) };
+                (lo, hi)
+            });
+            (name.as_str(), part)
+        }).collect();
+        key.sort_unstable();
+        key
+    }
+
     /// Whether an associated call can count this trait among its visible candidates.
     pub fn associated_trait_in_scope(&self, name: &str) -> bool {
         !self.hoisted_trait_declarations.contains(name)
@@ -4484,7 +4552,7 @@ impl Program {
     /// scope at the item being compiled (set_scope_item), else the first
     pub fn blanket_method(&self, name: &str) -> Option<u32> {
         let found = self.blanket_method_any(name)?;
-        let hidden = |id: u32| self.blanket_crate_hidden(id) || self.unseen_in_prelude(id);
+        let hidden = |id: u32| self.blanket_crate_hidden(id) || self.unseen_in_prelude(id) || self.body_method_hidden(id);
         if !hidden(found) {
             return Some(found);
         }
@@ -4633,8 +4701,13 @@ impl Program {
     /// (scope_guard): the module there never names them, nor imports a glob (prim_trait_scopes). rustc's probe passes
     /// over a trait not in scope, so a primitive's own method of the name is the call's
     fn traits_out_of_scope(&self, traits: &[(String, Option<bool>)]) -> u64 {
-        let Some((names, bits)) = self.trait_bits_at_item(&self.prim_trait_scopes, || self.prim_named_traits()) else { return 0 };
-        Self::hidden_trait_bits(names, bits, traits.iter().map(|(tr, _)| tr.as_str()))
+        let of_blocks = if self.body_traits.is_empty() {
+            0
+        } else {
+            traits.iter().take(64).enumerate().fold(0, |bits, (i, (tr, _))| bits | u64::from(self.body_trait_hidden(tr, None)) << i)
+        };
+        let Some((names, bits)) = self.trait_bits_at_item(&self.prim_trait_scopes, || self.prim_named_traits()) else { return of_blocks };
+        of_blocks | Self::hidden_trait_bits(names, bits, traits.iter().map(|(tr, _)| tr.as_str()))
     }
 
     /// Whether the program's trait tr, one a `()` receiver's method call may use (unit_traits), is surely not in scope at
@@ -4771,6 +4844,9 @@ impl Program {
     /// with no other method of the name is E0599 (`s.the_fn()` in a module that names neither the trait nor a glob;
     /// coherence_inherent). Not where a `use` renames the trait (`use a::A as B;`): the module may name it so
     pub fn struct_trait_hidden(&self, tr: &str) -> bool {
+        if !self.body_traits.is_empty() && self.body_trait_hidden(tr, None) {
+            return true;
+        }
         let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
         if source.is_empty() {
             return false;
@@ -5610,6 +5686,7 @@ impl Program {
             trait_scopes: vec![],
             hoisted_traits: FxMap::default(),
             hoisted_trait_declarations: FxSet::default(),
+            body_traits: FxMap::default(),
             own_src: String::new(),
             own_last_line: 0,
             disambiguate_numeric_from: true,
@@ -5617,6 +5694,7 @@ impl Program {
             deferred_trait_imports: None,
             deferred_blanket_imports: None,
             trait_import_hoists: vec![],
+            written_columns: Default::default(),
             trait_import_item_cols: vec![],
             prim_trait_scopes: Default::default(),
             method_trait_scopes: Default::default(),
@@ -13962,7 +14040,7 @@ impl Program {
 
     pub fn trait_import_position(&self, line: u32, column: u32) -> (u32, u32) {
         let line = crate::prep::hoisted_at(&self.trait_import_hoists, line as usize).map_or(line, |original| original as u32);
-        (line, column)
+        (line, self.written_columns.written_col(line, column))
     }
 
     pub fn traits_imported_at(&self, position: (u32, u32)) -> Option<&[String]> {
@@ -14641,12 +14719,28 @@ impl Program {
     /// declares (unseen_in_prelude)
     pub fn prim_method(&self, t: Ty, name: &str) -> Option<u32> {
         let id = self.prim_method_any(t, name).filter(|&id| !self.unseen_in_prelude(id))?;
+        if self.body_method_hidden(id) {
+            return self.body_method_seen(id, t);
+        }
         if self.trait_scopes.is_empty() || !self.std_named_impl_hidden(id, name) {
             return Some(id);
         }
         self.overloads.get(&self.names[id as usize])?.iter().copied().find(|&other| {
             !self.std_named_impl_hidden(other, name) && !self.unseen_in_prelude(other)
                 && self.sigs[other as usize].self_ty.is_none_or(|st| self.match_ty(st, t, &mut vec![None; self.sigs[other as usize].generics.len().max(1)]))
+        })
+    }
+
+    /// The method of id's name for the type t of a trait in scope at the call, id's own being declared in a block the call
+    /// is not in (body_method_hidden)
+    #[cold]
+    #[inline(never)]
+    fn body_method_seen(&self, id: u32, t: Ty) -> Option<u32> {
+        let name = &self.names[id as usize];
+        self.overloads.get(name).or_else(|| self.overloads.get(name.split('#').next()?))?.iter().copied().find(|&other| {
+            let sig = &self.sigs[other as usize];
+            !self.body_method_hidden(other) && !self.unseen_in_prelude(other)
+                && sig.self_ty.is_none_or(|st| self.match_ty(st, t, &mut vec![None; sig.generics.len().max(1)]))
         })
     }
 
@@ -14878,7 +14972,7 @@ impl Program {
 
     /// When struct sid has no method named name, the default method of a trait it implements
     pub fn default_method(&self, sid: u32, name: &str) -> Option<u32> {
-        let r = self.default_method_inner(sid, name, false, |_| true);
+        let r = self.default_method_inner(sid, name, false, |id| !self.body_method_hidden(id));
         // (or else a blanket impl's method)
         r.or_else(|| self.blanket_method(name))
     }
@@ -14989,6 +15083,7 @@ impl Program {
         let earlier = |d: u32| {
             let sig = &self.sigs[d as usize];
             sig.has_body && sig.has_self && plain(sig.params.first()) && Self::receiver_step(sig.params.first(), wrap) < step
+                && !self.body_method_hidden(d)
         };
         let own = by_type.get(&base).into_iter().flatten()
             .filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim()) && (!deref_target || self.implements(Ty::Struct(sid), tr)))
@@ -15083,7 +15178,7 @@ impl Program {
     fn self_default_method_inner<const REQUIRE: bool>(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool, infer: bool) -> Option<u32> {
         let receiver = Ty::Struct(sid);
         let applies = |id: u32| self.blanket_applies(id, receiver);
-        let mut allowed = |id: u32| allowed(id) && !self.unseen_in_prelude(id);
+        let mut allowed = |id: u32| allowed(id) && !self.unseen_in_prelude(id) && !self.body_method_hidden(id);
         self.default_method_inner(sid, name, true, |id| allowed(id) && (!REQUIRE || applies(id))).or_else(|| {
             let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
             // (a type parameter's placeholder: only a blanket impl whose bounds its own bounds give, as rustc's probe
@@ -15376,7 +15471,7 @@ impl Program {
 
     /// self_default_method without the blanket impls' methods: a default method of a trait sid has an impl of
     pub fn impl_default_method(&self, sid: u32, name: &str) -> Option<u32> {
-        self.default_method_inner(sid, name, true, |_| true)
+        self.default_method_inner(sid, name, true, |id| !self.body_method_hidden(id))
     }
 
     /// A bare generic owner can be inferred from the argument and result types
@@ -22148,7 +22243,7 @@ impl Program {
                     // `Allocator<u8>`'s, as the bound writes them in scope (a dependency's types by their paths))
                     let last = |x: &str| -> String {
                         let x = x.rsplit("::").next().unwrap_or(x);
-                        x.rsplit("__").find(|p| !p.is_empty()).unwrap_or(x).to_string()
+                        crate::lexer::unhoisted(x).rsplit("__").find(|p| !p.is_empty()).unwrap_or(x).to_string()
                     };
                     let written: Option<Vec<String>> = b.split_once('<').and_then(|(_, r)| r.trim_end().strip_suffix('>'))
                         .map(|inner| written_type_args(inner).into_iter().map(|w| last(&w.replace(' ', ""))).collect());
@@ -22261,7 +22356,7 @@ impl Program {
                 return x.to_string();
             }
             let x = x.rsplit("::").next().unwrap_or(x);
-            x.rsplit("__").find(|p| !p.is_empty()).unwrap_or(x).to_string()
+            crate::lexer::unhoisted(x).rsplit("__").find(|p| !p.is_empty()).unwrap_or(x).to_string()
         };
         let fits = |b: &str| written_args(b).is_some_and(|ws| ws.len() == args.len() && ws.iter().zip(args).all(|(w, &a)| {
             last(w) == last(compact(&self.tn(a)).trim_end_matches('#'))
@@ -25201,7 +25296,7 @@ impl Program {
     pub fn has_assoc_bounds(&self, head: &str) -> bool {
         let (full, last) = self.assoc_bound_traits.get_or_init(|| {
             let full: FxSet<String> = self.assoc_bounds.keys().map(|(t, _)| t.clone()).collect();
-            let last = full.iter().map(|t| t.rsplit("__").next().unwrap_or(t).to_string()).collect();
+            let last = full.iter().map(|t| crate::lexer::unhoisted(t).rsplit("__").next().unwrap_or(t).to_string()).collect();
             (full, last)
         });
         full.contains(head) || head.path_tail().is_some_and(|l| last.contains(l))
@@ -29229,7 +29324,7 @@ impl Program {
             (self.names.len(), by)
         });
         let since = (*made).min(self.names.len()) as u32..self.names.len() as u32;
-        by.get(m).into_iter().flatten().copied().chain(since)
+        by.get(m).into_iter().flatten().copied().chain(since).filter(|&id| !self.body_method_hidden(id))
     }
 
     pub fn resolve_env_edition(&self, t: &TySyn, env: &TyEnv, edition: u16) -> R<Ty> {
@@ -29686,6 +29781,16 @@ impl Program {
         }
         let inherent = |c: &u32| self.sigs[*c as usize].impl_trait.is_none();
         group.iter().copied().filter(inherent).find(|&c| fits(c)).or_else(|| group.iter().copied().find(|&c| fits(c))).unwrap_or(id)
+    }
+
+    /// Whether a where clause of fn id's is one that no call meets, a `&mut` that is Clone or Copy (`for<'a> &'a mut T:
+    /// Clone`): rustc's body takes the clause as given (`it.clone()` of an `it: &mut T` is another `&mut T`), which no
+    /// body lowered here can (Session::check_bodies: of such a fn, only the errors that the clause does not bear on)
+    pub fn unmeetable_where(&self, id: u32) -> bool {
+        !self.fn_preds.is_empty() && self.fn_preds.get(&id).is_some_and(|preds| preds.iter().any(|(subject, qualifier, bounds)| {
+            matches!(subject, crate::types::TySyn::Ref(true, _)) && qualifier.is_empty()
+                && bounds.iter().any(|bound| matches!(crate::traits::trait_name(bound), "Clone" | "Copy"))
+        }))
     }
 
     /// fn_of_path_self's inherent fn of trait impl fn id's group: one of an inherent impl (not a trait's) for the same
@@ -30328,6 +30433,17 @@ impl Program {
         }
     }
 
+    /// The fn of this key (`Owner::name`): the first of its overloads, but for those of a trait of a block that the call
+    /// is not in (body_method_hidden)
+    #[inline]
+    pub fn indexed(&self, key: &str) -> Option<u32> {
+        let id = self.index.get(key).copied()?;
+        if self.body_method_hidden(id) {
+            return self.overloads.get(key)?.iter().copied().find(|&other| !self.body_method_hidden(other));
+        }
+        Some(id)
+    }
+
     pub fn method(&self, sid: u32, name: &str) -> Option<u32> {
         // (the key written straight: asked for each struct's every method a build looks for)
         let owner = &self.structs[self.base_of(sid) as usize].name;
@@ -30335,9 +30451,7 @@ impl Program {
         key.push_str(owner);
         key.push_str("::");
         key.push_str(name);
-        self.index
-            .get(&key)
-            .copied()
+        self.indexed(&key)
             .or_else(|| if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None })
     }
 
@@ -30559,7 +30673,7 @@ impl Program {
         // `consume(&mut self)` is for a receiver the steps below do not rank)
         let hidden_inherent = self.inherent_method_hidden(sid, name);
         let accessible = |c: u32| (!hidden_inherent || self.sigs[c as usize].impl_trait.is_some())
-            && !self.unseen_in_prelude(c);
+            && !self.unseen_in_prelude(c) && !self.body_method_hidden(c);
         let plain = |c: u32| match self.sigs[c as usize].params.first() {
             Some(Ty::Ref(..) | Ty::Param(_)) => true,
             Some(Ty::Struct(s)) => self.base_of(*s) == base,
@@ -34818,6 +34932,11 @@ impl Program {
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         let resolved = self.fn_by_p_inner(p, self_sid);
+        if !self.body_traits.is_empty() && let Some(id) = resolved && self.body_method_hidden(id) {
+            let name = &self.names[id as usize];
+            return self.overloads.get(name.split('#').next().unwrap_or(name)).into_iter().flatten().copied()
+                .find(|&other| !self.body_method_hidden(other)).or(resolved);
+        }
         if resolved.is_none() && let [owner, method] = p.segs.as_slice()
             && owner.name == "Box" && !self.struct_index.contains_key("Box")
         {
@@ -35741,12 +35860,14 @@ mod subst_tests {
     /// trait_short_name_bytes gives trait_short_name's name for a path, a flattened name and arguments
     #[test]
     fn trait_short_names_by_bytes() {
-        for tr in ["Handler", "a::Handler", "metrics1__Measure", "a::b__C", "a__b::C", "A__", "a___b", "Tr<u8>", "x::Tr <T, U>", "std::ops::Add<i32>", "", "_", "::", "__u_Read", "m__u_Read", "a::__u_Read<T>", "__u_", "u_Read", "x__u_", "::__u_Write"] {
+        for tr in ["Handler", "a::Handler", "metrics1__Measure", "a::b__C", "a__b::C", "A__", "a___b", "Tr<u8>", "x::Tr <T, U>", "std::ops::Add<i32>", "", "_", "::", "__u_Read", "m__u_Read", "a::__u_Read<T>", "__u_", "u_Read", "x__u_", "::__u_Write", "H__h3", "m__H__h12_", "a::__u_Read__h0<T>", "H__h", "__h1", "H__h1x"] {
             assert_eq!(trait_short_name_bytes(tr), trait_short_name(tr), "{tr}");
         }
         assert_eq!(trait_short_name("__u_Read"), "Read");
         assert_eq!(trait_short_name("m__u_Read<T>"), "Read");
         assert_eq!(trait_short_name("u_Read"), "u_Read");
+        assert_eq!(trait_short_name("m__H__h12_"), "H");
+        assert_eq!(trait_short_name("__u_Read__h0"), "Read");
     }
 
     #[test]
@@ -35876,7 +35997,7 @@ fn macro_bodies_name(src: &str, word: &str) -> bool {
 /// before any `<`
 pub fn trait_short_name(tr: &str) -> &str {
     let tr = tr.split('<').next().unwrap_or(tr).trim();
-    let tr = tr.path_tail().unwrap_or(tr);
+    let tr = crate::lexer::unhoisted(tr.path_tail().unwrap_or(tr));
     let short = tr.rsplit("__").next().unwrap_or(tr);
     // (a trait of the program's named as one of std's, `trait Read`, is renamed `__u_Read`: the name its source writes,
     // which the scopes of the source are looked up by)
@@ -35889,7 +36010,7 @@ pub fn trait_short_name(tr: &str) -> &str {
 /// trait_short_name by bytes, for what a method call asks (Program::struct_trait_hidden): the name after the last `::`
 /// or `__` of the path before any `<`, and after the `u_` of a `__u_` rename
 fn trait_short_name_bytes(tr: &str) -> &str {
-    let tr = tr.find('<').map_or(tr, |i| tr[..i].trim_end());
+    let tr = crate::lexer::unhoisted(tr.find('<').map_or(tr, |i| tr[..i].trim_end()));
     let b = tr.as_bytes();
     let mut start = (1..b.len()).rev().find(|&i| b[i] == b[i - 1] && (b[i] == b':' || b[i] == b'_')).map_or(0, |i| i + 1);
     if start > 0 && b[start - 1] == b'_' && b.len() > start + 2 && b[start..].starts_with(b"u_") {

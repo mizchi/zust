@@ -319,11 +319,26 @@ pub(super) fn apply_surrounding(at: &mut Levels, around: &[ScopedLevel], pos: us
     }
 }
 
+/// Whether text, an item's, is `original` with the items in it moved out (the hoist), whose places are blank, but for the
+/// names that the hoist changed
+fn text_of_blanked(text: &str, original: &str) -> bool {
+    let unhoisted;
+    let text = if text.contains("__h") {
+        unhoisted = crate::traits::unhoisted_msg(text.to_owned());
+        unhoisted.as_str()
+    } else {
+        text
+    };
+    let mut written = original.bytes();
+    text.bytes().filter(|c| !c.is_ascii_whitespace()).all(|c| written.any(|w| w == c))
+        && text.bytes().filter(|&c| c == b'\n').count() == original.bytes().filter(|&c| c == b'\n').count()
+}
+
 /// The first unnecessary delimiters in the crate's own fns (on its first `own_lines` lines; all of them at 0) and its
 /// consts' and statics' values, where the lint is denied: by the crate's levels, then those of the modules, impls and
 /// traits around (levels_around: original byte ranges), then the attributes in the item's text. `line:col: unnecessary
 /// ... around ..`, at the opening delimiter
-pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize, lint: &str, crate_levels: Levels, around: &[ScopedLevel],
+pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], fixes: &[(u32, u32, i32)], own_lines: usize, lint: &str, crate_levels: Levels, around: &[ScopedLevel],
     locations: &impl Fn() -> Option<crate::macro_spans::MacroSpans>) -> Option<String> {
     let column = |src: &str, at: usize| {
         at - memchr::memrchr(b'\n', &src.as_bytes()[..at]).map_or(0, |i| i + 1)
@@ -346,19 +361,24 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
         let mut source = src;
         if !moved_lines.is_empty() && text.contains("fn ") {
             let last = it.line + text.bytes().filter(|&c| c == b'\n').count();
-            if moved_lines.get(moved_lines.partition_point(|&line| line < it.line)).is_some_and(|&line| line <= last) {
+            if moved_lines.get(moved_lines.partition_point(|&line| line < it.line)).is_some_and(|&line| line <= last)
+                || text.contains("__h")
+            {
                 let lines = lines0.get_or_insert_with(|| crate::session::line_starts(own0));
-                if let Some((a, b)) = lines.get(it.line - 1).zip(lines.get(last - 1)) {
-                    let range = (a + column(src, start), b + column(src, end));
-                    if let Some(original) = src0.get(range.0..range.1)
-                        && original != text && !original.contains("#[cfg")
-                        && text.bytes().zip(original.bytes()).all(|(new, old)| new == old || new == b' ')
-                        && original.len() == text.len()
-                    {
-                        start = range.0;
-                        end = range.1;
-                        source = src0;
-                    }
+                // (where the line has names that are longer here than they are written)
+                let written = |line: usize, at: usize| {
+                    let &from = lines.get(line - 1)?;
+                    let column = src[..at].bytes().rev().take_while(|&c| c != b'\n').filter(|&c| c & 0xC0 != 0x80).count();
+                    let column = crate::srcmap::written_col(fixes, line as u32, column as u32) as usize;
+                    src0[from..].char_indices().map(|(i, _)| from + i).chain([src0.len()]).nth(column)
+                };
+                if let Some(range) = written(it.line, start).zip(written(last, end))
+                    && let Some(original) = src0.get(range.0..range.1)
+                    && original != text && !original.contains("#[cfg") && text_of_blanked(text, original)
+                {
+                    start = range.0;
+                    end = range.1;
+                    source = src0;
                 }
             }
         }

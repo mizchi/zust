@@ -770,14 +770,43 @@ pub fn display_ty(p: &Program, t: Ty) -> String {
     display_name(&out)
 }
 
-/// The name of an item hoisted out of a fn body as it is written, without the `__h<N>` of each block it was moved out of
-/// (`S__h0`: `S`)
-pub fn unhoisted(name: &str) -> &str {
-    let mut name = name;
-    while let Some((written, _)) = name.rsplit_once("__h").filter(|(w, n)| !w.is_empty() && !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) {
-        name = written;
+pub use crate::lexer::unhoisted;
+
+/// A message with the names of the items hoisted out of fn bodies as they are written (unhoisted), if it has any
+pub fn unhoisted_msg(msg: String) -> String {
+    if !msg.contains("__h") {
+        return msg;
     }
-    name
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg.as_str();
+    // (a suffix was just left out: the next one may follow it, `S__h12__h3`)
+    let mut after = false;
+    while let Some(i) = rest.find("__h") {
+        let digits = rest[i + 3..].bytes().take_while(u8::is_ascii_digit).count();
+        let mut end = i + 3 + digits;
+        // (`K__h0_`: a suffix the source has already is made longer, lexer::hoist_parts_at)
+        let more = rest[end..].bytes().take_while(|&c| c == b'_').count();
+        if digits > 0 && !rest[end + more..].starts_with(|c: char| c.is_alphanumeric()) {
+            end += more;
+        }
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let named = digits > 0 && (rest[..i].ends_with(word) || i == 0 && after) && (!rest[end..].starts_with(word) || rest[end..].starts_with("__"));
+        out.push_str(&rest[..if named { i } else { end }]);
+        rest = &rest[end..];
+        after = named;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn unhoisted_messages_have_the_names_as_written() {
+    for (msg, written) in [
+        ("type `S__h0`", "type `S`"), ("type `S__h12__h3`, `T__h1_`", "type `S`, `T`"), ("`S__h1__f`", "`S__f`"), ("`S__hx`, `__h3`", "`S__hx`, `__h3`"),
+    ] {
+        assert_eq!(unhoisted_msg(msg.to_string()), written);
+    }
 }
 
 /// A name without the module path zustc flattens it into (`a__b__Hidden`: `Hidden`) and its marks (`#`, `__u_`)

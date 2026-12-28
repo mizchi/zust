@@ -577,14 +577,18 @@ impl Session {
                 .filter(|c| a.ext_items.get(c.item as usize) != Some(&true))
                 .find_map(|c| super::unresolved_const_error(&a, src, c))
         {
-            return Err(error);
+            return Err(self.written_err(src, &a.src, error));
         }
         let mut mismatches = Vec::new();
         super::const_literal_errors(&a, src, &mut mismatches);
-        if !mismatches.is_empty() { return Err(mismatches.join("\n")); }
-        let obj = self.compile_object(&a, src, &mut rep, Some(tm), editable).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
+        if !mismatches.is_empty() {
+            let placed: Vec<String> = mismatches.into_iter().map(|e| self.written_err(src, &a.src, e)).collect();
+            return Err(placed.join("\n"));
+        }
+        let obj = self.compile_object(&a, src, &mut rep, Some(tm), editable)
+            .map_err(|e| build_const_err(super::unhoist_err(&a, self.written_err(src, &a.src, e)), src, &a))?;
         if let Some(e) = &a.late_err {
-            return Err(super::unhoist_err(&a, e.clone()));
+            return Err(super::unhoist_err(&a, self.written_err(src, &a.src, e.clone())));
         }
         tm.lap("object", format!("{} bytes", obj.len()));
         rep.object_bytes = obj.len();
@@ -5470,7 +5474,7 @@ impl Session {
             if map.files.len() == 1 {
                 return e;
             }
-            let e = self.ctx.map.relocate_err(&e);
+            let e = self.ctx.map.relocate_written(&e);
             match e.strip_prefix(map.files[0].as_str()).and_then(|rest| rest.strip_prefix(':')) {
                 Some(own) if map.inputs.len() == 1 && own.starts_with(|c: char| c.is_ascii_digit()) => own.to_string(),
                 _ => e,
@@ -5820,7 +5824,7 @@ impl Session {
             if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
                 eprintln!("crate `{name}`: checked again with every dependency body");
                 for d in diags.iter().take(5) {
-                    eprintln!("  {}", self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
+                    eprintln!("  {}", self.ctx.map.relocate_written_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
                 }
             }
             // (the bodies left out near those diagnostics, by the left-out text's lines: kept by the next checks if the
@@ -5857,57 +5861,16 @@ impl Session {
         self.disk_check = crate::build_cache::BuildCache::empty();
         // (a program's type renamed against the prelude's: its own name, as zustc shows it; in the message only, not
         // in the file's path)
-        let out = diags.iter().map(|d| self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")), &src)).collect();
+        let out = diags.iter().map(|d| self.ctx.map.relocate_written_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")), &src)).collect();
         // (its types at their files' places, as its errors are put)
         if self.record_types {
             let map = &self.ctx.map;
             // (by file: the parts are in the combined source's order, a file's lines together. A part is of one item,
-            // in one file: placed again by its first line, its entries shared; fixed where the combined source's
-            // columns differ from the file's (SrcMap::colfix), and those kept for the next check)
-            let mut colfix = map.colfix.clone();
-            colfix.sort_unstable();
-            let fixed = &mut self.rec.fixed;
-            let mut seen: FxSet<std::sync::Arc<str>> = FxSet::default();
+            // in one file: placed again by its first line, its entries shared)
             let mut t: Vec<(String, Vec<super::TypeSeg>)> = vec![];
             for mut s in std::mem::take(&mut self.type_table) {
                 let (f, fl) = map.locate(s.start);
                 let d = fl as i64 - s.start as i64;
-                let (lo, hi) = (colfix.partition_point(|x| x.0 < s.start), colfix.partition_point(|x| x.0 <= s.end));
-                if lo < hi {
-                    let fixes: Vec<(u32, u32, i32)> = colfix[lo..hi].iter().map(|&(l, c, cum)| (l - s.start, c, cum)).collect();
-                    seen.insert(s.root.clone());
-                    let hit = fixed.get(&s.root).filter(|e| std::sync::Arc::ptr_eq(&e.0, &s.ents) && e.1 == fixes).map(|e| e.2.clone());
-                    s.ents = match hit {
-                        Some(e) => e,
-                        None => {
-                            let (off, start) = (s.off, s.start);
-                            // (SrcMap::fix_col on the part's lines' fixes only)
-                            let col_of = |line: u32, col: u32| -> u32 {
-                                let mut sh = 0;
-                                for &(l, c, cum) in &fixes {
-                                    if l + start == line && c <= col {
-                                        sh = cum;
-                                    }
-                                }
-                                (col as i64 - sh as i64).max(0) as u32
-                            };
-                            // (the combined source's column of an entry of the item's first line counts from the
-                            // line's start; kept from the item's start, as TypeSeg's are)
-                            let c0 = s.col0;
-                            let e: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>> = std::sync::Arc::new(
-                                s.ents
-                                    .iter()
-                                    .map(|(l, c, ty)| {
-                                        let sh = if *l == 1 { c0 } else { 0 };
-                                        (*l, col_of((*l as i64 + off) as u32, c + sh + 1).saturating_sub(1 + sh), ty.clone())
-                                    })
-                                    .collect(),
-                            );
-                            fixed.insert(s.root.clone(), (s.ents.clone(), fixes, e.clone()));
-                            e
-                        }
-                    };
-                }
                 s.off += d;
                 s.start = (s.start as i64 + d) as u32;
                 s.end = (s.end as i64 + d) as u32;
@@ -5916,7 +5879,6 @@ impl Session {
                     _ => t.push((f.to_string(), vec![s])),
                 }
             }
-            fixed.retain(|r, _| seen.contains(r));
             self.ws_table.push((name.clone(), t));
             let rec = std::mem::take(&mut self.rec);
             self.ws_types.insert(name.clone(), rec);

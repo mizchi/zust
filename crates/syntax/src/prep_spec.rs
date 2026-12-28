@@ -2145,7 +2145,8 @@ pub(crate) fn start_split(
     // (mid and mid0 as their threads predict them, sent here when they are made)
     let (mid_tx, mid_rx) = std::sync::mpsc::channel::<Option<Arc<Predicted>>>();
     let (mid0_tx, mid0_rx) = std::sync::mpsc::channel::<Option<Arc<Predicted>>>();
-    // (the second stage: its text marked, the column shifts it added, its spans after it, whether it read nothing the
+    // (the second stage: its text marked, all the column shifts (the hoist changes those of the lines it renames items
+    // on: HoistColumns), its spans after it, whether it read nothing the
     // session reads after it, and whether its result is the prediction's, given mid's)
     let second = {
         let (rec, src, spans_in, predicted, crates) = (rec.clone(), src.clone(), spans_in.clone(), predicted.clone(), crates.clone());
@@ -2157,15 +2158,14 @@ pub(crate) fn start_split(
             let _ = mid_tx.send(mid.clone());
             let mid = mid?;
             let mut spans = mid.spans.clone();
-            let mut fix = vec![];
+            let mut fix = mid.fix.clone();
             let mut lap = crate::prep::PassLaps::new("prep_full's second stage");
             let ((text, moved), clear) = recorded(|| crate::prep::prep_after_flattening(&mid.text, &crates, &mut fix, spans.as_mut(), &mut lap));
             drop(lap);
             let p = crate::prep::Prep { text, moved, expanded_lint_source: None, module_scope_source: None };
             let text = crate::prep::marked_with_spans(p, spans.as_mut());
-            let n = mid.fix.len();
             let same = clear && predicted.as_ref().is_some_and(|predicted| predicted.scope.is_none() && text == predicted.text && spans == predicted.spans
-                && predicted.fix.len() == n + fix.len() && predicted.fix[..n] == mid.fix[..] && predicted.fix[n..] == fix[..]);
+                && predicted.fix == fix);
             if let Some(t0) = t0 {
                 eprintln!("prep: the second stage {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
             }
@@ -2273,8 +2273,7 @@ pub(crate) fn start_split(
         let (real, clear, same) = match second {
             Some((text, b_fix, b_spans, clear_b, same_b)) if first_same => {
                 drop(lap);
-                fix.extend(b_fix);
-                (Ok((text, fix, b_spans, None, None)), clear_b, same_b)
+                (Ok((text, b_fix, b_spans, None, None)), clear_b, same_b)
             }
             _ => {
                 let (p, clear_f) = recorded(|| a.finish(&src, &crates, &mut fix, spans.as_mut(), &mut lap));

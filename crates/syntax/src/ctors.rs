@@ -88,11 +88,11 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
                 k = j;
                 continue;
             }
-            while j < toks.len() && !is_sym(j, b'{') {
-                j += 1;
-            }
-            if j >= toks.len() {
-                break;
+            // (past the braces of const arguments, `enum E<T> where T: Tr<{ 5 }>, { A(T) }`)
+            j = declaration_end(j, s, toks);
+            if j >= toks.len() || !is_sym(j, b'{') {
+                k = j;
+                continue;
             }
             let end = count(j).1;
             defs.push((j, end));
@@ -620,7 +620,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 _ => "",
             };
             if !blanket.is_empty() && (is_sym(p, b'(') || is_sym(p, b','))
-                && (ty == "String" && name == "to_string" || ty.rsplit("__").next().is_some_and(|leaf| leaf.starts_with(|c: char| c.is_ascii_uppercase())) && declares_type(src, ty))
+                && (ty == "String" && name == "to_string" || crate::lexer::unhoisted(ty).rsplit("__").next().is_some_and(|leaf| leaf.starts_with(|c: char| c.is_ascii_uppercase())) && declares_type(src, ty))
                 // A dependency may define the method for an unrelated type.
                 // Keep the concrete function item if this owner defines it.
                 && !(src.contains(&format!("fn {name}")) && (ty == "String" ||
@@ -686,7 +686,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             // Qualified generated variants such as Choice::_0 are checked
             // against the enum declaration below, just like named variants.
             || (!ty.is_empty() && name.starts_with('_'))
-            || (name.as_bytes().contains(&b'_') && name.as_bytes().windows(2).rposition(|w| w == b"__").is_some_and(|i| upper(&name[i + 2..])));
+            || (name.as_bytes().contains(&b'_') && {
+                let name = crate::lexer::unhoisted(&name);
+                name.as_bytes().windows(2).rposition(|w| w == b"__").is_some_and(|i| upper(&name[i + 2..]))
+            });
         // An inferred cast in argument position takes its function pointer
         // type from the same context as the noncapturing constructor closure.
         let inferred_cast = (is_sym(p, b'(') || is_sym(p, b','))
@@ -904,7 +907,10 @@ fn impl_extents(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize, Str
                         // (a crate's item, flattened, is `a__Handle`: its own part is the name)
                         t if name.is_none()
                             && (t.first().is_some_and(u8::is_ascii_uppercase)
-                                || t.windows(2).rposition(|w| w == b"__").is_some_and(|i| t.get(i + 2).is_some_and(u8::is_ascii_uppercase))) =>
+                                || {
+                                    let t = crate::lexer::unhoisted(std::str::from_utf8(t).unwrap_or("")).as_bytes();
+                                    t.windows(2).rposition(|w| w == b"__").is_some_and(|i| t.get(i + 2).is_some_and(u8::is_ascii_uppercase))
+                                }) =>
                         {
                             name = Some(m)
                         }

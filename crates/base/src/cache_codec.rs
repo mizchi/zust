@@ -16,8 +16,10 @@ fn record(out: &mut Vec<u8>, bytes: &[u8], distance: usize, len: usize) {
 
 /// Long matches minimize the number of copies when reading a large
 /// native object. For front-end tables, favor denser storage instead.
+/// A record takes about 70 instructions to read, what copying a few
+/// kilobytes of raw bytes does.
 pub fn pack_object(out: &mut Vec<u8>, input: &[u8]) {
-    encode_once::<32>(out, input)
+    encode_once::<48>(out, input)
 }
 
 /// Prefer longer matches in the body cache to bound decoding work

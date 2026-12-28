@@ -119,3 +119,14 @@ fn types_at_hoisted_first_line() {
     let bad = table(&s, src, &[("-> u64 { z }", "z }", "u64"), ("-> u8 { q }", "q }", "u8")]);
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// A fn after the names of the items of its body, on their line: its first line's types at the columns as written
+#[test]
+fn types_at_fn_after_renamed_items() {
+    let src = "fn main() { struct A(u8); let _a = (A(1), A(2)); fn f(x: u8) -> u8 { x } f(0); }\n";
+    let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+    s.record_types = true;
+    assert!(s.check(src).is_empty());
+    let bad = table(&s, src, &[("-> u8 { x }", "x }", "u8")]);
+    assert!(bad.is_empty(), "{bad:#?}");
+}

@@ -990,3 +990,48 @@ fn other() {}
     assert_eq!(report.fns_compiled, 0, "{report:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A call's own body is unchanged where the block of the trait it calls through closes before it: the fn is checked
+/// again (E0599), and where only lines are added before the block, or in it, the build is as the first
+#[test]
+fn a_moved_block_of_a_trait_checks_its_calls_again() {
+    let dir = std::env::temp_dir().join(format!("moved_block_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("app");
+    let cache = dir.join("app.cache");
+    let source = r#"
+fn one() -> u8 {
+    {
+        trait T { fn t(&self) -> u8; }
+        impl T for u8 { fn t(&self) -> u8 { *self + 1 } }
+        let n = 1u8.t();
+        n
+    }
+}
+fn two() -> u8 {
+    trait T { fn t(&self) -> u8; }
+    impl T for u8 { fn t(&self) -> u8 { *self + 10 } }
+    1u8.t()
+}
+fn main() { print!("{} {}", one(), two()); }
+"#;
+    let build = |source: &str| {
+        let mut session = Session::new(Options::default());
+        session.load_cache(&cache);
+        let result = session.build(source, &out);
+        if result.is_ok() {
+            session.save_cache(&cache).unwrap();
+        }
+        result.map(|_| String::from_utf8(std::process::Command::new(&out).output().unwrap().stdout).unwrap())
+    };
+    assert_eq!(build(source).unwrap(), "2 11");
+    let lines = source.replace("fn one() -> u8 {\n", "fn one() -> u8 {\n    // a line\n").replace("        let n", "\n\n        let n");
+    assert_eq!(build(&lines).unwrap(), "2 11");
+    let closed = source.replace("        let n = 1u8.t();\n        n\n    }\n", "    }\n    let n = 1u8.t();\n    n\n");
+    assert_ne!(closed, source);
+    let fresh = Session::new(Options::default()).build(&closed, &out).unwrap_err();
+    assert!(fresh.contains("no method `t` on type `u8`"), "{fresh}");
+    assert_eq!(build(&closed).unwrap_err(), fresh);
+    assert_eq!(build(source).unwrap(), "2 11");
+    std::fs::remove_dir_all(dir).unwrap();
+}

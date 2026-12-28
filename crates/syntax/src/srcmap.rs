@@ -364,18 +364,37 @@ impl SrcMap {
         (col as i64 - d as i64).max(0) as u32
     }
 
+    /// colfix with the lines in order (each line's in theirs), for written_col
+    pub fn sorted_fixes(&self) -> Vec<(u32, u32, i32)> {
+        let mut fixes = self.colfix.clone();
+        if !fixes.is_sorted_by_key(|f| f.0) {
+            fixes.sort_by_key(|f| f.0);
+        }
+        fixes
+    }
+
     /// relocate_err, and a second place `(at L:C)` in the message: `(at L:C)` in the same file, else `(at file:L:C)`
     pub fn relocate_err(&self, e: &str) -> String {
-        self.relocate_diagnostic(e, None)
+        self.relocate_diagnostic(e, None, false)
     }
 
     /// Relocate a compiler diagnostic from the workspace's expanded source text.
     pub fn relocate_expanded_err(&self, e: &str, source: &str) -> String {
-        self.relocate_diagnostic(e, Some(source))
+        self.relocate_diagnostic(e, Some(source), false)
     }
 
-    fn diagnostic_position(&self, line: u32, col: u32, source: Option<&str>) -> (&str, u32, u32) {
-        let col = self.fix_col(line, col);
+    /// relocate_expanded_err for a diagnostic of a check, whose columns are the source's as written (Session::check)
+    pub fn relocate_written_err(&self, e: &str, source: &str) -> String {
+        self.relocate_diagnostic(e, Some(source), true)
+    }
+
+    /// relocate_err for an error at the source's columns as written (Session::written_err)
+    pub fn relocate_written(&self, e: &str) -> String {
+        self.relocate_diagnostic(e, None, true)
+    }
+
+    fn diagnostic_position(&self, line: u32, col: u32, source: Option<&str>, written: bool) -> (&str, u32, u32) {
+        let col = if written { col } else { self.fix_col(line, col) };
         if let Some(spans) = self.macro_spans.as_ref().filter(|spans| spans.has_proc_locations())
             && let Some(source) = source
             && let (Some(row), Some(column)) = (line.checked_sub(1), col.checked_sub(1))
@@ -390,8 +409,8 @@ impl SrcMap {
         (file, line, col)
     }
 
-    fn relocate_diagnostic(&self, e: &str, source: Option<&str>) -> String {
-        let head = self.relocate_head(e, source);
+    fn relocate_diagnostic(&self, e: &str, source: Option<&str>, written: bool) -> String {
+        let head = self.relocate_head(e, source, written);
         let Some(k) = head.find("(at ") else { return head };
         let rest = &head[k + 4..];
         let b = rest.as_bytes();
@@ -408,14 +427,14 @@ impl SrcMap {
         }
         let line: u32 = rest[..i].parse().unwrap_or(0);
         let col: u32 = rest[i + 1..j].parse().unwrap_or(0);
-        let (f, l, c) = self.diagnostic_position(line, col, source);
+        let (f, l, c) = self.diagnostic_position(line, col, source, written);
         let main_file = head.split(':').next().unwrap_or("");
         let place = if f == main_file { format!("{l}:{c}") } else { format!("{f}:{l}:{c}") };
         format!("{}(at {place}){}", &head[..k], &rest[j + 1..])
     }
 
     /// Turns the leading `line:col:` (or `line:`) of an error into `file:line:col:`
-    fn relocate_head(&self, e: &str, source: Option<&str>) -> String {
+    fn relocate_head(&self, e: &str, source: Option<&str>, written: bool) -> String {
         let b = e.as_bytes();
         let mut i = 0;
         while i < b.len() && b[i].is_ascii_digit() {
@@ -432,11 +451,75 @@ impl SrcMap {
         }
         if j > i + 1 && j < b.len() && b[j] == b':' {
             let col: u32 = e[i + 1..j].parse().unwrap_or(0);
-            let (f, l, c) = self.diagnostic_position(line, col, source);
+            let (f, l, c) = self.diagnostic_position(line, col, source, written);
             return format!("{f}:{l}:{c}{}", &e[j..]);
         }
         let (f, l) = self.locate(line);
         format!("{f}:{l}{}", &e[i..])
+    }
+}
+
+/// The column of the combined text at the column written (both 0-based): written_col's, the other way
+pub fn lowered_col(fixes: &[(u32, u32, i32)], line: u32, col: u32) -> u32 {
+    let start = fixes.partition_point(|f| f.0 < line);
+    let shift = fixes[start..].iter().take_while(|f| f.0 == line)
+        .take_while(|f| i64::from(f.1) <= i64::from(col) + i64::from(f.2)).last().map_or(0, |f| f.2);
+    (i64::from(col) + i64::from(shift)).max(0) as u32
+}
+
+/// SrcMap::fix_col by the fixes with their lines in order (SrcMap::sorted_fixes)
+pub fn written_col(fixes: &[(u32, u32, i32)], line: u32, col: u32) -> u32 {
+    let end = fixes.partition_point(|f| f.0 <= line);
+    let shift = fixes[..end].iter().rev().take_while(|f| f.0 == line).find(|f| f.1 <= col).map_or(0, |f| f.2);
+    (i64::from(col) - i64::from(shift)).max(0) as u32
+}
+
+/// written_col's fixes for a saved program, which reads them back as one piece (a program with derives has thousands,
+/// and most builds from the cache look at few of them): each one's line, column and shift, four bytes of each
+#[derive(Clone, Default, Debug)]
+pub struct ColumnShifts(Vec<u8>);
+
+impl ColumnShifts {
+    const WIDTH: usize = 12;
+
+    pub fn new(mut fixes: Vec<(u32, u32, i32)>) -> Self {
+        if !fixes.is_sorted_by_key(|f| (f.0, f.1)) {
+            fixes.sort_by_key(|f| (f.0, f.1));
+        }
+        let mut bytes = Vec::with_capacity(fixes.len() * Self::WIDTH);
+        for (line, col, shift) in fixes {
+            bytes.extend_from_slice(&line.to_le_bytes());
+            bytes.extend_from_slice(&col.to_le_bytes());
+            bytes.extend_from_slice(&shift.to_le_bytes());
+        }
+        ColumnShifts(bytes)
+    }
+
+    fn at(&self, i: usize, field: usize) -> u32 {
+        let from = i * Self::WIDTH + field * 4;
+        u32::from_le_bytes(self.0[from..from + 4].try_into().unwrap())
+    }
+
+    /// written_col by these
+    pub fn written_col(&self, line: u32, col: u32) -> u32 {
+        let (mut lo, mut hi) = (0, self.0.len() / Self::WIDTH);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (self.at(mid, 0), self.at(mid, 1)) <= (line, col) { lo = mid + 1 } else { hi = mid }
+        }
+        let shift = if lo > 0 && self.at(lo - 1, 0) == line { self.at(lo - 1, 2) as i32 } else { 0 };
+        (i64::from(col) - i64::from(shift)).max(0) as u32
+    }
+}
+
+impl crate::penc::PEnc for ColumnShifts {
+    fn penc(&self, w: &mut Vec<u8>) {
+        crate::penc::put_var(w, self.0.len() as u64);
+        w.extend_from_slice(&self.0);
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        let n = r.len()?;
+        Some(ColumnShifts(r.take(n)?.to_vec()))
     }
 }
 

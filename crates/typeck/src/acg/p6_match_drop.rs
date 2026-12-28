@@ -1461,10 +1461,12 @@ impl Cx<'_> {
         let Some(cs) = self.prog.const_by_last.get(item) else { return false };
         let Ok(Ty::Struct(sid)) = self.parse_ty(q) else { return false };
         let base = self.prog.base_of(sid);
+        // (a trait written in a fn's block keeps the `__h<N>` that tells it from another block's of the same name)
         let tail = |s: &str| -> String {
             let s = s.split('<').next().unwrap_or(s).trim();
             let s = s.rsplit("::").next().unwrap_or(s);
-            s.rsplit("__").next().unwrap_or(s).to_string()
+            let plain = crate::lexer::unhoisted(s);
+            format!("{}{}", plain.rsplit("__").next().unwrap_or(plain), &s[plain.len()..])
         };
         let written = tail(&t.name);
         let depends = |c: u32| self.prog.const_generics.get(&c).is_some_and(|g| g.init_uses_params || g.value_ty.is_some());
@@ -2029,7 +2031,7 @@ impl Cx<'_> {
         // (a lowercase enum's variants the `use`s bring are known one by one (imported_variants): `use color::red as renamed;`
         // brings no `red`, so a `red` arm is still a binding)
         // (by the enum's own name, not a crate's flattened prefix: `cc__boundary__Boundary` is no lowercase enum)
-        let lower = name.rsplit("__").next().unwrap_or(name).starts_with(|c: char| c.is_ascii_lowercase());
+        let lower = crate::lexer::unhoisted(name).rsplit("__").next().unwrap_or(name).starts_with(|c: char| c.is_ascii_lowercase());
         // (a crate's enum under its flattened name, `cc__boundary__Boundary`, which a `use Boundary::*;` in a fn body
         // names by its own: convert_case's `Boundary::matches`)
         let named = |u: &String| u == name || name.strip_suffix(u.as_str()).is_some_and(|h| h.ends_with("__"));
@@ -3830,6 +3832,8 @@ impl Cx<'_> {
         if let Some((po, lo, e)) = self.vec_fields(sid) {
             let p = self.load_pointer_word(a, po as i32);
             let n = self.load_pointer_word(a, lo as i32);
+            // (a Vec or a String with no allocation has a null pointer, which an `Option<&[T]>` has for its None)
+            let p = self.slice_non_null_data(p, e);
             return Some((self.make_fat_v(p, n), Ty::Ref(m, intern(Ty::Slice(intern(e))))));
         }
         let sd = &self.prog.structs[sid as usize];

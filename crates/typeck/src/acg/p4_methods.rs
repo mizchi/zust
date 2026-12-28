@@ -8,10 +8,19 @@ const CHAR_PREDS: [&str; 7] = ["is_alphabetic", "is_alphanumeric", "is_numeric",
 impl Cx<'_> {
     pub(crate) fn slice_non_null_data(&mut self, data: Value, element: Ty) -> Value {
         // Empty slices can have no allocation. Their data pointer is still non-null and aligned.
+        // (no other pointer to an element is less than its alignment)
         let alignment = self.prog.size_align(element).1;
         let dangling = self.b.ins().iconst(PTR, i64::from(alignment));
-        let null = self.b.ins().icmp_imm_u(IntCC::Equal, data, 0);
-        self.b.ins().select(null, dangling, data)
+        self.b.ins().umax(data, dangling)
+    }
+
+    /// The data pointer of `base`, a sequence to take a slice of, as the slice's: a Vec with no allocation has a null
+    /// one, which an `Option<&[T]>` has for its None. A slice's and an array's are never null
+    pub(crate) fn vec_data(&mut self, base: &Expr, data: Value, element: Ty) -> Value {
+        match self.peek(base).map(|t| self.strip_refs(t)) {
+            Some(Ty::Slice(_) | Ty::Array(..)) => data,
+            _ => self.slice_non_null_data(data, element),
+        }
     }
 
     pub(crate) fn slice_to_array_ref(source: Ty, target: Ty) -> bool {
@@ -720,6 +729,7 @@ impl Cx<'_> {
                     }
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
+                let base = if vec_slice { self.slice_non_null_data(base, elem) } else { base };
                 let (fat, st) = (self.make_fat_v(base, len), Ty::Ref(m, intern(Ty::Slice(intern(elem)))));
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
@@ -988,6 +998,7 @@ impl Cx<'_> {
                 self.b.ins().brif(c, inb, &[], outb, &[]);
                 self.b.switch_to_block(inb);
                 self.store_tag(out, oi, some_vi);
+                let base = self.vec_data(&*mc_recv, base, elem);
                 let p = self.elem_addr(base, lo, elem);
                 let n = self.b.ins().isub(hi, lo);
                 let fat = self.make_fat_v(p, n);

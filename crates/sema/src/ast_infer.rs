@@ -8275,7 +8275,22 @@ impl Inf<'_> {
         (!methods.is_empty() && methods.iter().all(|&d| self.prog.sigs[d as usize].ret == Ty::Param(0))).then_some(ty)
     }
 
+    /// Program::call_place_guard for a call at `at`, where the program declares traits in blocks
+    #[inline]
+    fn call_place(&self, at: crate::parse::Pos) -> Option<crate::program::CallPlaceGuard> {
+        if self.prog.body_traits.is_empty() || !self.user || at.line == 0 {
+            return None;
+        }
+        self.source_origin.map(|(line_base, first_col)| {
+            self.prog.call_place_guard(line_base + at.line, at.col + if at.line == 1 { first_col } else { 0 })
+        })
+    }
+
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
+        let _place = match f {
+            Expr::Path(_, path) => self.call_place(path.pos),
+            _ => None,
+        };
         if matches!(f, Expr::Call(..)) && let Some(hint) = self.invoked_factory(f, args) {
             self.record_opaque_call_types(hint);
         }
@@ -10888,6 +10903,7 @@ impl Inf<'_> {
     }
 
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], at: crate::parse::Pos) -> u32 {
+        let _place = self.call_place(at);
         // (a callback of std's Option or Result, `x.and_then(|b| b.checked_mul(&p))` of `x: Option<T>`: its input is
         //  the receiver's T as written, so a method of T's bounds is the bound's, not the instance's inherent one; before
         //  the receiver's type is known, `T::try_from(b).ok().and_then(..)`)

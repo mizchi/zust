@@ -1438,6 +1438,27 @@ impl Options {
     }
 }
 
+/// The shifts of the columns (SrcMap::colfix) in the items out of whose bodies an item was moved (marks: hoist_marks'):
+/// the lines on which a rename of the hoist's can come between a call and the end of its block. Not a dependency's
+/// thousands, of its modules' names
+fn moved_column_shifts(colfix: &[(u32, u32, i32)], marks: &[(usize, usize)], items: &[SrcItem], src: &str) -> crate::srcmap::ColumnShifts {
+    let Some(&(first, _)) = marks.first().filter(|_| !colfix.is_empty()) else { return Default::default() };
+    let written = &items[..items.partition_point(|item| item.line < first)];
+    // (of the items that begin on the line each, and the one before them, which may end on it)
+    let mut around: Vec<usize> = marks.iter().flat_map(|&(_, line)| {
+        written.partition_point(|item| item.line < line).saturating_sub(1)..written.partition_point(|item| item.line <= line)
+    }).collect();
+    around.sort_unstable();
+    around.dedup();
+    let lines: Vec<(u32, u32)> = around.iter().map(|&i| {
+        let item = &written[i];
+        (item.line as u32, (item.line + lexer::count_newlines(&src.as_bytes()[item.start..item.end])) as u32)
+    }).collect();
+    crate::srcmap::ColumnShifts::new(colfix.iter().filter(|fix| {
+        lines.partition_point(|l| l.0 <= fix.0).checked_sub(1).is_some_and(|k| fix.0 <= lines[k].1)
+    }).copied().collect())
+}
+
 /// Whether a line of a crate's source (its own `ol` lines, then its dependencies) is the crate's own: in its lines, or
 /// in an item hoisted out of a fn body written in them (`marks`: prep::hoist_marks)
 fn own_line(marks: &[(usize, usize)], ol: usize, line: usize) -> bool {
@@ -2090,23 +2111,18 @@ impl Session {
     }
 
     /// The check's diagnostics at tokens of the program's own macros' expansions, at those tokens' places in the source
-    /// (place_in_expansion): whether each one was placed so. One in an item moved out of a fn body (past the program's
-    /// lines) only when `hoisted` says it holds there; none in a line of another file than the root (file_segs)
+    /// (place_in_expansion): whether each one was placed so, one in an item moved out of a fn body (past the program's
+    /// lines) too; none in a line of another file than the root (file_segs)
     #[cold]
-    fn place_in_expansions(&self, src0: &str, diags: &mut [Diagnostic], hoisted: &dyn Fn(&str) -> bool) -> Vec<bool> {
+    fn place_in_expansions(&self, src0: &str, diags: &mut [Diagnostic]) -> Vec<bool> {
         let mut placed = vec![false; diags.len()];
         if diags.is_empty() || self.front_key.is_none() {
             return placed;
         }
         let user_lines = crate::newlines::count(src0.as_bytes()) + 1;
-        // (an expansion is on the line of its call: none is on a line without a `!`, nor where an item moved out of a
-        // fn body does not hold. No expansion again for those)
+        // (an expansion is on the line of its call: none is on a line without a `!`. No expansion again for those)
         let candidate = |d: &Diagnostic| {
-            if d.line > user_lines {
-                hoisted(&d.msg)
-            } else {
-                src0.split('\n').nth(d.line.wrapping_sub(1)).is_some_and(|row| row.contains('!'))
-            }
+            d.line > user_lines || src0.split('\n').nth(d.line.wrapping_sub(1)).is_some_and(|row| row.contains('!'))
         };
         if !diags.iter().any(candidate) {
             return placed;
@@ -3423,7 +3439,7 @@ impl Session {
         // 宣言の指紋 (要約の符号のハッシュはアイテムのハッシュで覚える)
         // (src0's lines, split once for the scans that read them)
         let src0_lines = LazyLines::new(src0);
-        let item_cols = item_columns(&src, &src0_lines, &items[..user_src], &marks);
+        let item_cols = item_columns(&src, &src0_lines, &items[..user_src], &marks, &self.ctx.map.sorted_fixes());
         let written = expanded.as_deref().unwrap_or(src0);
         let mut binding_levels = if has_binding_lint { variant_binding_levels(written) } else { vec![] };
         if !binding_levels.is_empty() {
@@ -4666,9 +4682,10 @@ impl Session {
             if standalone && ol == 0 && let Some(e) = expr_lints::check(&src, src0, &items[..user_src], &marks) {
                 return Err(e);
             }
+            let fixes = self.ctx.map.sorted_fixes();
             for lint in ["unused_parens", "unused_braces"] {
                 let Some(around) = parens::levels_around(own0, offset, lint, true) else { continue };
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, lint, parens::crate_levels(own0, lint), &around,
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, &fixes, ol, lint, parens::crate_levels(own0, lint), &around,
                     &|| self.expansion_locations(src0).map(|(_, spans)| spans)) {
                     return Err(e);
                 }
@@ -4786,7 +4803,7 @@ impl Session {
         // something and the source names one of them or their group)
         if attrs_deny && lifetimes::named(src0) {
             let ol = self.ctx.own_lines as usize;
-            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition(), macro_spans.as_ref()) {
+            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition(), macro_spans.as_ref(), &self.ctx.map.sorted_fixes()) {
                 return Err(e);
             }
         }
@@ -5522,10 +5539,37 @@ impl Session {
                 prog.os_string_ext_item_cols.clone_from(&item_cols);
             }
         }
+        prog.written_columns = moved_column_shifts(&self.ctx.map.colfix, &marks, &items[..user.min(items.len())], &src);
         if let Some(&(first, _)) = marks.first() {
             let user = user.min(items.len()).min(sums.len());
             let first = items[..user].partition_point(|item| item.line < first);
             prog.hoisted_trait_declarations.extend(sums[first..user].iter().filter_map(|s| s.trait_decl.clone()));
+            if !prog.hoisted_trait_declarations.is_empty() {
+                prog.trait_import_hoists.clone_from(&marks);
+                // (each by its name and its lines as written, and the items whose text has the braces around it)
+                let written = |item: &SrcItem| {
+                    let line = crate::prep::hoisted_at(&marks, item.line).unwrap_or(item.line) as u32;
+                    (line, line + lexer::count_newlines(&src.as_bytes()[item.start..item.end]) as u32)
+                };
+                let braced = lexer::braced_traits(src0, src0_all_toks());
+                // (of two of one name on one line, `{ trait T {} } { trait T {} }`, the hoisted ones are in their order)
+                let mut taken = vec![false; braced.len()];
+                for (item, sum) in items[first..user].iter().zip(&sums[first..user]) {
+                    let Some(name) = &sum.trait_decl else { continue };
+                    let unmarked = crate::traits::unhoisted_msg(name.clone());
+                    let short = crate::program::trait_short_name(&unmarked);
+                    let (from, to) = written(item);
+                    let of = |i: &usize| braced[*i].0 == short && from <= braced[*i].1 && braced[*i].1 <= to;
+                    let Some(i) = (0..braced.len()).find(|i| !taken[*i] && of(i)).or_else(|| (0..braced.len()).find(of)) else { continue };
+                    taken[i] = true;
+                    let (_, _, lo, hi) = braced[i];
+                    let around = items[..user].iter().enumerate().filter(|(_, item)| {
+                        let (from, to) = written(item);
+                        from <= hi.0 && lo.0 <= to
+                    }).map(|(i, _)| i as u32).collect();
+                    prog.body_traits.insert(name.clone(), (lo, hi, around));
+                }
+            }
         }
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
@@ -5736,7 +5780,7 @@ impl Session {
         }
         // Private methods and fields use the same original module coordinates.
         let scoped_methods = fpriv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty());
-        if prog.tuple_field_priv.is_some() || (deref_members || scoped_methods) && !marks.is_empty() {
+        if prog.tuple_field_priv.is_some() || (deref_members || fpriv.is_some()) && !marks.is_empty() {
             prog.tuple_field_item_lines = items[..user_src].iter().map(|it| {
                 crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
             }).collect();
@@ -14288,8 +14332,43 @@ impl<'a> LazyLines<'a> {
     }
 }
 
-/// (original_lines: original's lines, read for the hoisted items)
-fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], marks: &[(usize, usize)]) -> Vec<u32> {
+/// Where on the line it was written on (line) an item moved out of a fn body starts, in bytes: its first line's (first)
+/// first 40 bytes, with the names the hoist changed as they are written
+fn hoisted_start(line: &str, first: &str) -> Option<usize> {
+    let mut end = first.floor_char_boundary(first.len().min(40));
+    let unhoisted;
+    let head = if first[..end].contains("__h") || first[end..].starts_with(|c: char| c == '_' || c.is_alphanumeric()) && first.contains("__h") {
+        // (not cut in a name)
+        end += first[end..].find(|c: char| c != '_' && !c.is_alphanumeric()).unwrap_or(first.len() - end);
+        unhoisted = crate::traits::unhoisted_msg(first[..end].to_owned());
+        unhoisted.as_str()
+    } else {
+        &first[..end]
+    };
+    if head.trim().is_empty() {
+        return None;
+    }
+    memchr::memmem::find(line.as_bytes(), head.as_bytes()).or_else(|| hoisted_start_before_change(line, head))
+}
+
+/// hoisted_start of an item whose text differs from the line's within its head: at an item of its own, moved out of it
+/// before (blank there), or at the name of the impl's type, which the line has as `Self` (lexer::self_ctors)
+#[cold]
+fn hoisted_start_before_change(line: &str, head: &str) -> Option<usize> {
+    let found = |text: &str| memchr::memmem::find(line.as_bytes(), text.as_bytes());
+    if let Some(at) = head.trim_start().find("  ").map(|n| n + head.len() - head.trim_start().len()).filter(|&n| n > 3).and_then(|n| found(&head[..n])) {
+        return Some(at);
+    }
+    if !line.contains("Self") {
+        return None;
+    }
+    head.match_indices(|c: char| !c.is_alphanumeric() && c != '_').map(|(n, c)| n + c.len()).filter(|&n| n > 3)
+        .find_map(|n| found(&format!("{}Self", &head[..n])))
+}
+
+/// (original_lines: original's lines, read for the hoisted items. fixes: where the names of src's lines are longer
+/// than the original's (SrcMap::sorted_fixes): a hoisted item's column is that of the prepared line it was moved from)
+fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], marks: &[(usize, usize)], fixes: &[(u32, u32, i32)]) -> Vec<u32> {
     // (a hoisted item's mark starts its first line, before the item: it is in the text between items, which is looked
     // at instead of the whole text, as for every program's analysis)
     let mut prev = 0;
@@ -14307,8 +14386,7 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
         if let Some(line) = crate::prep::hoisted_at(marks, it.line) {
             let text = &src[it.start..it.end];
             let first = text.split('\n').next().unwrap_or("");
-            let end = first.floor_char_boundary(first.len().min(40));
-            let head = &first[..end];
+            let head = &first[..first.floor_char_boundary(first.len().min(40))];
             if head.trim().is_empty() {
                 return 0;
             }
@@ -14320,8 +14398,8 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
                 written = original_lines.get(line.wrapping_sub(1)).unwrap_or("");
                 columns.clear();
             }
-            let column = || memchr::memmem::find(written.as_bytes(), head.as_bytes())
-                .map_or(0, |at| written[..at].chars().count() as u32);
+            let column = || hoisted_start(written, first)
+                .map_or(0, |at| crate::srcmap::lowered_col(fixes, line as u32, written[..at].chars().count() as u32));
             return if written.len() < 1024 { column() } else { *columns.entry(head).or_insert_with(column) };
         }
         // (most items start their line: no counting)
@@ -15015,26 +15093,24 @@ fn enum_inner_pub(text: &str) -> Option<usize> {
 
 /// The line and column, in the file as written (`orig`), of the byte at `off` in an item's text. An item hoisted out
 /// of a fn body is given the line it was written on; on its first line, whose indent the hoisted text does not keep,
-/// the column is found from that line as written
+/// the column is found from that line as written. The names the hoist changed count as they are written
 fn item_pos(src: &str, orig: &str, marks: &[(usize, usize)], it: &SrcItem, off: usize) -> (usize, usize) {
     let text = &src[it.start..it.end];
     let line = it.line + text[..off].matches('\n').count();
     // (columns count characters, as rustc's do)
     match crate::prep::hoisted_at(marks, line) {
         Some(at) => {
-            let col = text[text[..off].rfind('\n').map_or(0, |n| n + 1)..off].chars().count() + 1;
+            let chars = |t: &str| if t.contains("__h") { crate::traits::unhoisted_msg(t.to_owned()).chars().count() } else { t.chars().count() };
+            let col = chars(&text[text[..off].rfind('\n').map_or(0, |n| n + 1)..off]) + 1;
             if text[..off].contains('\n') {
                 return (at, col);
             }
             // (the item's first line, past a hoist mark, as it is in the line it was written on)
             let first = &text[..text.find('\n').unwrap_or(text.len())];
             let skip = first.find("*/").filter(|_| first.starts_with(crate::prep::HOIST_MARK)).map_or(0, |n| n + 2);
-            // (up to 40 bytes, cut at a character's boundary)
-            let end = (skip..=first.len().min(skip + 40)).rev().find(|&n| first.is_char_boundary(n)).unwrap_or(skip);
-            let head = &first[skip..end];
             let l = orig.split('\n').nth(at.wrapping_sub(1)).unwrap_or("");
-            let found = l.find(head).filter(|_| !head.trim().is_empty() && off >= skip);
-            (at, found.map_or(col, |f| l[..f].chars().count() + text[skip..off].chars().count() + 1))
+            let found = hoisted_start(l, &first[skip..]).filter(|_| off >= skip);
+            (at, found.map_or(col, |f| l[..f].chars().count() + chars(&text[skip..off]) + 1))
         }
         None => {
             let at = it.start + off;
@@ -15919,7 +15995,7 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
     type Trait<'s> = (Vec<&'s str>, Vec<Sup<'s>>, (usize, usize), Vec<&'s str>);
     let id = |&(a, b): &(u32, u32)| &src[a as usize..b as usize];
     // (a trait as rustc shows it: without the flattened modules' `a__` prefix and the renamer's `__u_`)
-    let plain = |n: &str, args: &str| format!("{}{}", n.rsplit("__").next().unwrap_or(n).trim_start_matches("u_"), args.replace("__u_", ""));
+    let plain = |n: &str, args: &str| format!("{}{}", crate::lexer::unhoisted(n).rsplit("__").next().unwrap_or(n).trim_start_matches("u_"), args.replace("__u_", ""));
     let mut traits: crate::fxhash::FxMap<&str, Option<Trait>> = Default::default();
     let mut header_of: crate::fxhash::FxMap<usize, &str> = Default::default();
     // (the defaults of a trait's type and const parameters, for a trait with any)
@@ -18666,7 +18742,7 @@ fn cross_kind_duplicate<'p>(prog: &'p Program, src: &str, items: &[SrcItem], sum
         }
     }
     // (the name as written: without the flattened modules' `a__` prefix and the renamer's `__u_`)
-    first.map(|(l, n)| format!("{l}:1: the name `{}` is defined multiple times (E0428)", n.rsplit("__").next().unwrap_or(n).trim_start_matches("u_")))
+    first.map(|(l, n)| format!("{l}:1: the name `{}` is defined multiple times (E0428)", crate::lexer::unhoisted(n).rsplit("__").next().unwrap_or(n).trim_start_matches("u_")))
 }
 
 /// What defines a name in a module, for the code of two definitions of one name: E0428 two items, E0252 two imports,
@@ -21727,10 +21803,16 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
     /// the tokens of the variant names of the enum whose name is token `at`
     fn variants_at(&self, at: usize, hi: usize) -> Vec<usize> {
         let mut out = vec![];
-        let mut k = at + 1;
-        while k < hi && self.t(k) != b"{" {
-            if matches!(self.t(k), b"(" | b"[" | b";") {
-                return out;
+        let (mut k, mut angles) = (at + 1, 0i32);
+        // (the body's `{`, not a const argument's, `enum E<T: Tr<{ 5 }>> { .. }`)
+        while k < hi {
+            match self.t(k) {
+                b"<" => angles += 1,
+                b">" if self.t(k - 1) != b"-" => angles -= 1,
+                b"{" if angles <= 0 => break,
+                b"(" | b"[" | b"{" if self.close[k] != usize::MAX => k = self.close[k],
+                b"(" | b"[" | b"{" | b";" => return out,
+                _ => {}
             }
             k += 1;
         }
@@ -21979,6 +22061,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                     d -= 1;
                 }
                 b")" | b"]" => d -= 1,
+                b"{" if close[k] != usize::MAX => k = close[k],
                 b"," if d == 0 => {
                     start = true;
                     k += 1;
@@ -22047,9 +22130,13 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 let mut consts = if body == 1 { vec![] } else { cx.consts.clone() };
                 consts.extend((lt + 1..j).filter(|&i| t(i - 1) == b"const" && own.contains(&t(i))).map(t));
                 // (the item's extent: its body's brace, or its `;`)
-                let mut open = usize::MAX;
+                // (past the braces of const arguments, `impl Tr<{ 0 }> for S {`; a `<` of a value may be a comparison)
+                let (mut open, mut angles) = (usize::MAX, 0i32);
                 while j < hi {
                     match t(j) {
+                        b"<" if kind != "value" => angles += 1,
+                        b">" if kind != "value" && t(j - 1) != b"-" => angles -= 1,
+                        b"{" if angles > 0 && close[j] != usize::MAX => j = close[j],
                         b"{" => {
                             open = j;
                             break;
@@ -23191,7 +23278,8 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
         });
         // Prepared text may prefix a name that shadows a prelude item. First
         // look for the literal name so user identifiers can use that prefix.
-        let original = crate::prelude::unrenamed(&f);
+        // (and a name moved out of a fn's body has the hoist's suffix)
+        let original = crate::lexer::unhoisted(crate::prelude::unrenamed(&f));
         let named = named(&f) || original != f && named(original)
             || bodies.iter().any(|body| body.contains('*') || body.contains('$') || body.contains("include!"));
         if !named {
@@ -23433,7 +23521,7 @@ fn first_bad_name<'a, 't>(
         };
         let word = |index: usize| tokens.get(index).filter(|t| t.0 == 0)
             .and_then(|&(_, a, b)| orig.get(a..b)).unwrap_or("");
-        let column = pos.col as usize + if pos.line == 1 { columns.get_or_init(|| item_columns(src, orig_lines, items, marks))[i] as usize } else { 0 };
+        let column = pos.col as usize + if pos.line == 1 { columns.get_or_init(|| item_columns(src, orig_lines, items, marks, &[]))[i] as usize } else { 0 };
         let offset = line.as_ptr() as usize - orig.as_ptr() as usize
             + line.char_indices().nth(column).map_or(line.len(), |(at, _)| at);
         let Some(binding) = line_tokens(line).filter(|&token| word(token) == "let")
@@ -23485,7 +23573,7 @@ fn first_bad_name<'a, 't>(
         }
         let kw = tw(k);
         let kw = if kw == "const" && tw(k + 1) == "fn" { "fn" } else { kw };
-        let nk = if tw(k) == "const" && tw(k + 1) == "fn" { k + 2 } else { k + 1 };
+        let nk = if tw(k) == "const" && tw(k + 1) == "fn" || kw == "static" && tw(k + 1) == "mut" { k + 2 } else { k + 1 };
         if nk >= t.len() {
             continue;
         }
@@ -23496,7 +23584,7 @@ fn first_bad_name<'a, 't>(
         while let Some(i) = raw.rfind("__h").filter(|&i| i > 0 && raw.len() > i + 3 && raw[i + 3..].chars().all(|c| c.is_ascii_digit())) {
             raw = &raw[..i];
         }
-        let name = raw.rsplit("__").next().unwrap_or(raw);
+        let name = crate::lexer::unhoisted(raw).rsplit("__").next().unwrap_or(raw);
         let name = if raw.contains("__") { name.trim_start_matches("u_") } else { raw };
         if name.is_empty() || name == "_" || name.starts_with("r#") {
             continue;
@@ -23710,7 +23798,8 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
             continue;
         }
         // (not a raw pointer's `*const T`)
-        let defn = k > 0 && matches!(word(k - 1), "fn" | "struct" | "enum" | "const" | "static" | "trait" | "union" | "type") && !(k > 1 && sym(k - 2, b'*'));
+        let defn = k > 0 && matches!(word(k - 1), "fn" | "struct" | "enum" | "const" | "static" | "trait" | "union" | "type") && !(k > 1 && sym(k - 2, b'*'))
+            || k > 1 && word(k - 1) == "mut" && word(k - 2) == "static";
         let impl_self = impl_header && k > 0 && (word(k - 1) == "impl" || word(k - 1) == "for" || sym(k - 1, b'>'));
         if !defn && !impl_self {
             if let Some(owner) = member_root {
@@ -23834,12 +23923,13 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
         if k + 1 >= t.len() {
             continue;
         }
-        let (kw, name) = (tw(k), tw(k + 1));
+        let kw = tw(k);
+        let name = if kw == "static" && tw(k + 1) == "mut" && k + 2 < t.len() { tw(k + 2) } else { tw(k + 1) };
         if kw == "trait" && used_traits.contains(name) {
             continue;
         }
         let is_public = (0..k).any(|j| tw(j) == "pub")
-            && !private_exports.contains(name.rsplit("__").next().unwrap_or(name));
+            && !private_exports.contains(crate::lexer::unhoisted(name).rsplit("__").next().unwrap_or(name));
         if is_public {
             if !check_pub || match item_lint_level(text, "dead_code_pub_in_binary") {
                 Some("allow" | "expect") => true,
@@ -23856,7 +23946,7 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
             continue;
         }
         // (the name as written: without the flattened modules' `a__` prefix and the renamer's `__u_`)
-        let shown = name.rsplit("__").next().unwrap_or(name).trim_start_matches("u_");
+        let shown = crate::lexer::unhoisted(name).rsplit("__").next().unwrap_or(name).trim_start_matches("u_");
         let shown = if name.contains("__") { shown } else { name };
         let what = match kw {
             "fn" => format!("function `{shown}` is never used"),
@@ -24869,6 +24959,10 @@ impl Session {
                 // Keep a dependency's cached body reusable when unrelated source
                 // edits shift its position within the combined program.
                 h.add(&a.prog.blanket_import_key_at_item(item, &a.src[a.items[item].start..a.items[item].end]));
+            }
+            if !a.prog.body_traits.is_empty() && item < pf {
+                let it = &a.items[item];
+                h.add(&a.prog.body_trait_key(item, it.line, lexer::count_newlines(&a.src.as_bytes()[it.start..it.end])));
             }
             if let Some(key) = a.trait_import_scope_key && item < pf {
                 let source = &a.src[a.items[item].start..a.items[item].end];
@@ -27287,7 +27381,7 @@ impl Session {
     #[cold]
     #[inline(never)]
     pub(crate) fn analysis_error_location(&self, src: &str, e: String) -> String {
-        let e = self.unhoist_analysis_err(src, e);
+        let e = self.unhoist_analysis_text(src, e, |text, e| self.written_err(src, text, e));
         if e.contains("is interpreted as a start of generic arguments") && src.contains("macro_rules!") {
             let d = Diagnostic::parse(&e);
             if let Some((l, c)) = macro_body_at(src, d.line, d.col, "<", self.edition()) {
@@ -27307,9 +27401,49 @@ impl Session {
     /// An error of the analysis at a line past the program's own (an item hoisted out of a fn body, prep::HOIST_MARK):
     /// at the line it was written on. The text is preprocessed again for it, only when there is such an error
     fn unhoist_analysis_err(&self, src0: &str, e: String) -> String {
+        self.unhoist_analysis_text(src0, e, |_, e| e)
+    }
+
+    /// The column (1-based) as written of a diagnostic at line:col of a program whose names the preparation changed on
+    /// that line (SrcMap::colfix). Most diagnostics are at a token of the prepared text (text): its column there is
+    /// moved back. A check of the source (src) itself gives one's column as it is: at a token of it, and at none of text.
+    /// (line: past the source's in an item moved out of a fn body)
+    fn written_column(&self, src: &str, text: &str, line: usize, col: usize) -> usize {
+        let moved = line > crate::newlines::count(src.as_bytes()) + 1;
+        let at = if moved { crate::prep::hoisted_line(text, line) } else { Some(line).filter(|&l| l > 0) };
+        let Some(at) = at else { return col };
+        let fixed = self.ctx.map.fix_col(at as u32, col.saturating_sub(1) as u32) as usize + 1;
+        if fixed == col || moved {
+            return fixed;
+        }
+        // (2 at a token's start, 1 at another character of one)
+        let at_token = |text: &str| {
+            let Some(row) = text.split('\n').nth(line - 1) else { return 0 };
+            let Some((at, c)) = row.char_indices().nth(col - 1) else { return 0 };
+            if crate::lexer::tokenize(row.as_bytes()).iter().any(|t| t.1 == at) { 2 } else { i32::from(!c.is_whitespace()) }
+        };
+        if at_token(src) > at_token(text) { col } else { fixed }
+    }
+
+    /// An error with its place, and those its message names, at the columns as written (written_column)
+    pub(crate) fn written_err(&self, src: &str, text: &str, e: String) -> String {
+        let d = Diagnostic::parse(&e);
+        if d.line == 0 || self.ctx.map.colfix.is_empty() || !e.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
+            return e;
+        }
+        let msg = msg_places(&d.msg, 0, |l, c| Some((l, self.written_column(src, text, l, c))));
+        let col = self.written_column(src, text, d.line, d.col);
+        if col == d.col && msg == d.msg { e } else { format!("{}:{col}: {msg}", d.line) }
+    }
+
+    /// unhoist_analysis_err's, after what placed makes of the error with the preprocessed text: of one past the
+    /// program's lines, or on a line whose names the preparation changed
+    fn unhoist_analysis_text(&self, src0: &str, e: String, placed: impl Fn(&str, String) -> String) -> String {
+        let e = crate::traits::unhoisted_msg(e);
         let d = Diagnostic::parse(&e);
         let user_lines = crate::newlines::count(src0.as_bytes()) + 1;
-        if d.line <= user_lines || !e.trim_start().starts_with(|c: char| c.is_ascii_digit()) || !hoisted_err_holds(&d.msg) {
+        let changed = self.ctx.map.colfix.iter().any(|f| f.0 as usize == d.line);
+        if d.line <= user_lines && !changed || !e.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
             return e;
         }
         // (the analysis's configuration: the crate's features, cfgs and env when it has them)
@@ -27324,83 +27458,14 @@ impl Session {
         crates.extend(self.ctx.lib.iter().cloned());
         crates.extend(self.ctx.externs.iter().cloned());
         let Ok(p) = crate::prep::prep_full(s, &crates, &mut vec![], Some(&cfg)) else { return e };
-        match crate::prep::hoisted_line(&crate::prep::marked(p), d.line) {
+        let text = crate::prep::marked(p);
+        let e = placed(&text, e);
+        // (not a line past the moved items)
+        match (d.line > user_lines && d.line <= crate::newlines::count(text.as_bytes())).then(|| crate::prep::hoisted_line(&text, d.line)).flatten() {
             Some(l) => with_line(&e, l),
             None => e,
         }
     }
-}
-
-/// An analysis error of a hoisted item that says what rustc says there: a name it cannot see (a type parameter or
-/// `Self` of the fn or impl around it, a local), an import, `_` in a signature, an item never used. Not what zustc
-/// does not read (`unsupported ..`, a parse error of syntax it does not know), nor a name the hoisting made (`X__h0`)
-fn hoisted_err_holds(msg: &str) -> bool {
-    let named = ["cannot find type `", "cannot find value `", "`Self` is only available in impls", "`self` is only allowed in impls", "unresolved import `", "the placeholder `_` is not allowed", "expected identifier, found keyword",
-        // (an item's own definition: a discriminant past its repr, a union's fields and derives)
-        "enum discriminant overflowed (E0370)", "field must implement `Copy`", "this trait cannot be derived for unions", "cannot find derive macro `",
-        // (an item's own syntax: `struct Test { Very\n Bad }` in a fn body; any `expected ..` of its text, which is
-        // moved as written: `expected `,` or `>` (found `=`)`)
-        "expected `", "free static item without body",
-        // (a type's syntax in a fn's signature: `Box<dyn X< : 32 >>` in a `const _: () = { .. }`'s block)
-        "expected a type (found `",
-        // (`#[test]` on an item in a fn body)
-        "the `test` attribute may only be used on a free function",
-        // (`const FOO = 1;` in a fn body)
-        "missing type for `",
-        // (an item's written types: an unsized type where a Sized one is needed, sized_error)
-        "the size for values of type `",
-        // (an impl's method against its trait's: an impl in a fn body is hoisted)
-        "impl has stricter requirements than trait",
-        // (a fn pointer type's binder in a local item's type: `type Bad = for<'a> fn() -> &'a u8;` in a fn body)
-        "return type references lifetime `",
-        // (a generic associated type's binding's lifetime that no binder of the item declares: an item in a fn body
-        // sees no lifetime of the fn's)
-        "use of undeclared lifetime name `",
-        // (a primitive's constant that is not one, in an array length of a local fn's signature:
-        // `fn f(a: [u8; u32::DOESNOTEXIST])` in a fn body (E0599))
-        "no associated function or constant named `"];
-    let unused = msg.starts_with("function `") && msg.contains("is never used") || msg.starts_with("type parameter `") && msg.ends_with("is never used (E0091)")
-        // (two variants or foreign items of one name, in the item itself)
-        || msg.starts_with("the name `") && msg.ends_with("is defined multiple times (E0428)");
-    // (an impl's associated type against its trait's bound (E0477): an impl in a fn body is hoisted)
-    let unmet = msg.starts_with("the type `") && msg.contains("does not fulfill the required lifetime");
-    // (a derive's field or a field's type without the bound it needs (derive_field_error, wf_error): a local
-    // `#[derive(Eq)] struct S(f64);` too)
-    let bounds = ["the trait bound `", "binary operation `==` cannot be applied to type `", "can't compare `"].iter().any(|n| msg.starts_with(n))
-        // (a local fn's `impl Trait` result against std's operator traits, `-> impl Add<u64>` of `1u8`
-        // (opaque_bound_error's scalar_bound), and the literal it makes of the one type with the bound)
-        || (msg.ends_with("(E0277)") && ["cannot add", "cannot subtract", "cannot multiply", "cannot divide", "cannot calculate ", "no implementation for `"].iter().any(|n| msg.starts_with(n)))
-        || msg.starts_with("literal out of range for `")
-        || (msg.starts_with('`') && (msg.contains("` doesn't implement `Debug`") || msg.contains("` is not an iterator")
-            // (std's messages of an unmet Send or Sync: `fn inner<F: Copy>(_: X<F>)` of a `struct X<T: Send>`)
-            || msg.contains("` cannot be sent between threads safely") || msg.contains("` cannot be shared between threads safely")));
-    !msg.contains("__h") && !msg.contains("unsupported") && (named.iter().any(|n| msg.starts_with(n)) || msg.ends_with("is not dyn compatible (E0038)") || (msg.starts_with("cannot find constant `") && !msg.starts_with("cannot find constant `_`")) || unused || bounds || unmet)
-}
-
-/// A type check's error in an item hoisted out of a fn body that holds wherever the item is: a type nothing declares,
-/// a local where a constant goes (E0435), a tuple pattern's fields (E0023) or one of a unit or struct variant (E0532,
-/// E0164), an unsafe call outside `unsafe` (E0133). Not one naming `Self` (of an impl around the item, which the
-/// hoisting leaves behind), a name the hoisting made, or what zustc does not read
-fn hoisted_check_err_holds(msg: &str) -> bool {
-    // A non-trailing statement without a semicolon must have type ().
-    // Resolving local imports at the original position cannot coerce
-    // a scalar result to unit.
-    if let Some(found) = msg.strip_prefix("mismatched types: expected `()`, found `").and_then(|m| m.strip_suffix('`'))
-        && (Ty::from_suffix(found).is_some() || matches!(found, "bool" | "char" | "f32" | "f64"))
-    {
-        return true;
-    }
-    const HOLDS: [&str; 8] = [
-        "reference to field of packed ",
-        "the placeholder `_` is not allowed",
-        "cannot find type `",
-        "attempt to use a non-constant value in a constant",
-        "this pattern has ",
-        "expected tuple struct or tuple variant, found ",
-        "call to unsafe function",
-        "pattern binding `",
-    ];
-    HOLDS.iter().any(|h| msg.starts_with(h)) && !msg.contains("Self") && !msg.contains("__h") && !msg.contains("unsupported")
 }
 
 /// Hoisted functions keep the lint level at their written declaration. Their own
@@ -31622,14 +31687,21 @@ fn with_line(e: &str, l: usize) -> String {
     format!("{l}{}", &lead[n..])
 }
 
-/// An error at a line of an item hoisted out of a fn body (prep::HOIST_MARK): at the line it was written on
+/// An error at a line of an item hoisted out of a fn body (prep::HOIST_MARK): at the line it was written on, with the
+/// names of such items as they are written
 pub(crate) fn unhoist_err(a: &Analysis, e: String) -> String {
-    let d = Diagnostic::parse(&e);
-    let lead = e.trim_start();
-    if d.line == 0 || !lead.starts_with(|c: char| c.is_ascii_digit()) || (a.prelude_line0 > 0 && d.line >= a.prelude_line0) {
+    if !crate::prep::has_hoist_mark(&a.src) {
         return e;
     }
-    match crate::prep::hoisted_line(&a.src, d.line) {
+    let e = crate::traits::unhoisted_msg(e);
+    let written = |line: usize| if a.prelude_line0 > 0 && line >= a.prelude_line0 { None } else { crate::prep::hoisted_line(&a.src, line) };
+    // (and the places it names, `(moved at 14:22)`)
+    let e = msg_places(&e, 0, |l, c| Some((written(l)?, c)));
+    let d = Diagnostic::parse(&e);
+    if d.line == 0 || !e.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
+        return e;
+    }
+    match written(d.line) {
         Some(l) => with_line(&e, l),
         None => e,
     }
@@ -32105,7 +32177,7 @@ impl Session {
                 if let Some(errors) = Diagnostic::delimiter_errors(src) { return errors; }
                 let e = diff_marker_first(src, e);
                 let mut placed = Diagnostic::parse(&e);
-                let d = if self.place_in_expansions(src, std::slice::from_mut(&mut placed), &hoisted_err_holds)[0] {
+                let d = if self.place_in_expansions(src, std::slice::from_mut(&mut placed))[0] {
                     placed
                 } else {
                     Diagnostic::parse(&self.analysis_error_location(src, e))
@@ -32166,6 +32238,7 @@ impl Session {
                 keep
             });
             self.type_table = rec.table(&a);
+            rec.fix_columns(&self.ctx.map, &mut self.type_table);
         }
         self.chk_took = n_memo > 0;
         errs.extend(std::mem::take(&mut a.item_region_errors));
@@ -32182,19 +32255,23 @@ impl Session {
             return errors;
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
-        let placed = self.place_in_expansions(src, &mut d, &|m| {
-            acg::borrow_check_error(m) || hoisted_check_err_holds(m) || m.starts_with("mismatched types:")
-        });
+        let placed = self.place_in_expansions(src, &mut d);
+        if !self.ctx.map.colfix.is_empty() {
+            let written = |l: usize, c: usize| self.written_column(src, &a.src, l, c);
+            for (x, &placed) in d.iter_mut().zip(&placed) {
+                if !placed {
+                    x.col = written(x.line, x.col);
+                }
+                // (of a placed error, those the placement left past the source's lines)
+                x.msg = msg_places(&x.msg, if placed { user_lines } else { 0 }, |l, c| Some((l, written(l, c))));
+            }
+        }
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
         // at the argument, as rustc)
         for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
             (x.line, x.col) = const_error_position(src, x.line, x.col, &x.msg);
             if let Some(pos) = borrow_expression_position(src, x) {
                 (x.line, x.col) = pos;
-            }
-            // Pattern positions are measured after qualifying imported variants.
-            if x.msg.ends_with("(E0408)") {
-                x.col = self.ctx.map.fix_col(x.line as u32, x.col.saturating_sub(1) as u32) as usize + 1;
             }
             if x.msg.ends_with("(E0005)") && let Some(row) = src.lines().nth(x.line.saturating_sub(1))
                 && let Some((offset, _)) = row.char_indices().nth(x.col.saturating_sub(1))
@@ -32211,29 +32288,28 @@ impl Session {
                 }
             }
         }
-        // (an item moved out of a fn body (`fn main() { fn helper() { .. } }`) is past the source's last line: its borrow
-        // and region checks' errors are at the lines it was moved from, and the type errors that hold wherever it is
-        // (hoisted_check_err_holds). Not its other errors: typeck does not know all such an item may name where it was
-        // (`Self` of the impl around it), so they are left out as before)
+        // (an item moved out of a fn body (`fn main() { fn helper() { .. } }`) is past the source's last line: its errors
+        // are at the lines it was moved from, as the build's are (unhoist_err), and its names as they are written)
         // (and a place its message names that placement left past them (`(at 17:62)` of a token placement could not
         // find), at the line it was moved from, its error placed or not)
-        let holds = |m: &str| acg::borrow_check_error(m) || hoisted_check_err_holds(m);
-        let past = |x: &Diagnostic| holds(&x.msg) && (x.line > user_lines || msg_places_past(&x.msg, user_lines));
+        let past = |x: &Diagnostic| x.line > user_lines || msg_places_past(&x.msg, user_lines);
         if d.iter().any(past) {
             if let Some(moved) = self.moved_lines(src) {
                 for x in &mut d {
                     if past(x) {
-                        if x.line <= user_lines {
-                            x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
-                        } else if let Some(l) = moved_line(&moved, user_lines, x.line) {
+                        if x.line > user_lines {
+                            let Some(l) = moved_line(&moved, user_lines, x.line) else { continue };
                             x.line = l;
-                            x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
                         }
+                        x.msg = moved_msg_lines(&x.msg, &moved, user_lines);
                     }
                 }
             }
         }
         d.retain(|d| d.line <= user_lines);
+        for x in &mut d {
+            x.msg = crate::traits::unhoisted_msg(std::mem::take(&mut x.msg));
+        }
         // (a std collection named with no `use` of it: looked for beside another error, or when one may be)
         if !d.is_empty() || collection_unimported_hint(src, &a.prog) {
             if let Some(u) = undeclared_std_collection(src) {
@@ -32338,13 +32414,21 @@ impl Session {
         let cast_probe_prefix = (a.prog.deny_trivial_casts != (false, false) && !self.const_lines.is_empty())
             .then_some(self.const_fn.as_str());
         let mut wave: Vec<u32> = (0..n)
-            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from))
+            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from
+                && !(a.prog.unmeetable_where(i as u32) && a.items[ii as usize].idents.iter().any(|&(s, e)| &a.src[s as usize..e as usize] == "clone"))))
             .filter(|&i| !a.is_ext(i as u32) || cast_probe_prefix.is_some_and(|prefix| {
                 a.prog.names[i].strip_prefix(prefix).and_then(|index| index.parse::<usize>().ok())
                     .is_some_and(|index| index < self.const_lines.len())
             }))
             .map(|i| i as u32)
             .collect();
+        // (what a where clause no call meets (Program::unmeetable_where) decides in a body that takes it as given and does
+        // not clone by it, which the wave leaves out: a move of a `&mut` that is Copy there, a call whose bound it meets)
+        let by_clause = |id: u32, e: &str| {
+            (["(E0382)", "(E0499)", "(E0502)", "(E0505)", "(E0506)", "(E0507)"].iter().any(|code| e.trim_end().ends_with(code))
+                || e.contains(": Clone` is not satisfied") || e.contains(": Copy` is not satisfied"))
+                && a.prog.unmeetable_where(id)
+        };
         // (then, once: the program's generic fns nothing instantiated, with a placeholder type for each type
         // parameter: acg keeps only the borrow and region checks' errors of such an instance)
         let mut placeholders = !check_only || std::env::var_os("ZUSTC_NO_PLACEHOLDERS").is_some();
@@ -32453,6 +32537,10 @@ impl Session {
                                 self.put(if check_only { kc } else { k }, e);
                             }
                             Some(req)
+                        }
+                        Err(e) if by_clause(id, &e) => {
+                            ok = false;
+                            Some(vec![])
                         }
                         Err(e) => {
                             // (a fn that reads a constant: its type errors are the constant's, at its line; what
@@ -33866,8 +33954,10 @@ fn const_init_eq(src: &str, name: &str, item_line: Option<usize>, value: Option<
     let toks = lexer::tokenize(b);
     let token = |i: usize| toks.get(i).map_or("", |t| &src[t.1..t.2]);
     let ends = delimiter_ends(b, &toks);
-    let name = name.rsplit("::").next().unwrap_or(name);
+    let name = crate::lexer::unhoisted(name.rsplit("::").next().unwrap_or(name));
     let leaf = name.rsplit("__").next().unwrap_or(name);
+    let value = value.map(|v| crate::traits::unhoisted_msg(v.to_owned()));
+    let value = value.as_deref();
     let line = item_line.and_then(|l| {
         let start = crate::session::line_start_at(src, l.checked_sub(1)?)?;
         Some(start..start + src[start..].find('\n').unwrap_or(src.len() - start))
@@ -34828,16 +34918,14 @@ struct RecState {
     merged: FxMap<String, (std::sync::Arc<str>, std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>)>,
     /// The top-level fns whose bodies' records changed since `merged` was made
     dirty: FxSet<String>,
-    /// (a check_workspace) By top-level fn: its entries with the columns of its file, where the combined source's
-    /// differ on some of its lines (SrcMap::colfix): the merged entries they were made of, and those lines' fixes
-    /// (from the part's first line). Made again only when either changed
-    #[cfg_attr(not(feature = "build"), allow(dead_code))]
+    /// By top-level fn: its entries with the columns of its file, where the combined source's differ on some of its
+    /// lines (SrcMap::colfix): the merged entries they were made of, and those lines' fixes (from the part's first
+    /// line). Made again only when either changed
     fixed: FxMap<std::sync::Arc<str>, ColFixed>,
 }
 
 /// RecState::fixed's entry: (the merged entries, the column fixes (line from the part's first, column, shift), the
 /// entries so fixed)
-#[cfg_attr(not(feature = "build"), allow(dead_code))]
 type ColFixed = (std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>, Vec<(u32, u32, i32)>, std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>>);
 
 impl RecState {
@@ -34880,6 +34968,37 @@ impl RecState {
         }
         seg_sort(&mut out);
         out
+    }
+
+    /// The entries of the table's parts at the columns as written, where the combined source's differ from them
+    /// (SrcMap::colfix: a moved item's name, a module's), kept for the next check
+    fn fix_columns(&mut self, map: &crate::srcmap::SrcMap, table: &mut [TypeSeg]) {
+        let colfix = map.sorted_fixes();
+        let mut seen: FxSet<std::sync::Arc<str>> = FxSet::default();
+        for s in table {
+            let (lo, hi) = (colfix.partition_point(|x| x.0 < s.start), colfix.partition_point(|x| x.0 <= s.end));
+            if lo == hi {
+                continue;
+            }
+            let fixes: Vec<(u32, u32, i32)> = colfix[lo..hi].iter().map(|&(l, c, cum)| (l - s.start, c, cum)).collect();
+            seen.insert(s.root.clone());
+            // (the item's own column on its first line, moved too by the names before it there)
+            let from = s.col0;
+            s.col0 = crate::srcmap::written_col(&fixes, 0, from);
+            let hit = self.fixed.get(&s.root).filter(|e| std::sync::Arc::ptr_eq(&e.0, &s.ents) && e.1 == fixes).map(|e| e.2.clone());
+            s.ents = hit.unwrap_or_else(|| {
+                // (the combined source's column of an entry of the item's first line counts from the line's start;
+                // kept from the item's start, as TypeSeg's are)
+                let e: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>> = std::sync::Arc::new(s.ents.iter().map(|(l, c, ty)| {
+                    let (sh, to) = if *l == 1 { (from, s.col0) } else { (0, 0) };
+                    let line = (*l as i64 + s.off) as u32 - s.start;
+                    (*l, crate::srcmap::written_col(&fixes, line, c + sh).saturating_sub(to), ty.clone())
+                }).collect());
+                self.fixed.insert(s.root.clone(), (s.ents.clone(), fixes, e.clone()));
+                e
+            });
+        }
+        self.fixed.retain(|r, _| seen.contains(r));
     }
 }
 
@@ -44698,7 +44817,7 @@ fn hoisted_columns_reuse_only_the_first_match_on_the_same_line() {
     );
     let items = crate::lexer::split(source).unwrap();
     let marks = crate::prep::hoist_marks(source);
-    assert_eq!(item_columns(source, &LazyLines::new(&original), &items, &marks), [2, 2, 0, 2048, 2, 2]);
+    assert_eq!(item_columns(source, &LazyLines::new(&original), &items, &marks, &[]), [2, 2, 0, 2048, 2, 2]);
 }
 
 #[cfg(test)]

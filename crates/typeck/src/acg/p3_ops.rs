@@ -1998,7 +1998,7 @@ impl Cx<'_> {
 
     /// An explicit PartialOrd bound matching `want`, or a unique RHS type for inference.
     #[cold]
-    fn placeholder_order_rhs(&self, bounds: &[String], want: Option<Ty>) -> Option<Ty> {
+    pub(crate) fn placeholder_order_rhs(&self, bounds: &[String], want: Option<Ty>) -> Option<Ty> {
         let mut found = None;
         for bound in bounds {
             if let Some((name, args)) = crate::ast_summary::bound_args(bound)
@@ -4405,6 +4405,7 @@ impl Cx<'_> {
         self.panic_unless_at(c1, 5, expr_start(rg), Some("slice index starts after it ends".into()));
         let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
         self.panic_unless_at(c2, 5, expr_start(rg), Some("slice end index out of range".into()));
+        let ptr = self.vec_data(base, ptr, elem);
         let start = self.elem_addr(ptr, lo, elem);
         let n = self.b.ins().isub(hi, lo);
         let fat = self.make_fat_v(start, n);
