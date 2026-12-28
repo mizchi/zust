@@ -117,26 +117,29 @@ git worktree remove "$work/tree"
 Keep the build variant, CPU allocation and baseline commit with each result.
 Compare instruction counts and disk usage separately from elapsed times.
 
-The [local dashboard snapshot](site/dashboard/profiled.json) from 2026-12-27
-compares the `--static-cli` build of [1d925453d](https://github.com/mizchi/zust/commit/1d925453d757e35bc899eb2d6058c47e1b5adc0b)
+The [local dashboard snapshot](site/dashboard/profiled.json) from 2026-12-28
+compares the `--static-cli` build of [142661e6f](https://github.com/mizchi/zust/commit/142661e6f390aff9884d2cdb954993c56f853f29)
 with a standard release of `39b8953a0`. Both ran on a Ryzen 7 7700 with
 Rust 1.101.0 and Valgrind 3.22.0. All 29 metrics improved at least fivefold
-against this baseline. The smallest factor was 5.717× for a traits build
-after adding a line
+against this baseline. The smallest factor was 5.717× for a traits build after adding a line
 (270.575 million instructions down to 47.326 million). The service app edit
-went from 6,535.849 million instructions to 286.816 million. The LSP session
-went from 4.4465 billion to 0.5220 billion, and the gen5000 cache shrank
+went from 6,535.849 million instructions to 286.576 million. The LSP session
+went from 4.4465 billion to 0.5198 billion, and the gen5000 cache shrank
 from 2015.0 to 282.1 KiB.
 Counts include process startup and reflect the change in CLI linkage.
 Both measurements used the benchmark scripts from `1cc0ba84d` and the
 same four cores with both hardware threads enabled.
 
-The [CI history](bench/kpi_log.md) uses standard releases. At `1d925453d`,
+The [CI history](bench/kpi_log.md) uses standard releases. At `a460be32b`,
 20 of the 23 measurements with a baseline at `39b8953a0` improved at least fivefold.
 The other three were the gen5000 no-op build (1.15×), the cratebench no-op builds
-(1.12×) and the cratebench app edits (3.38×). Six line-edit measurements were added
+(1.11×) and the cratebench app edits (3.37×). Six line-edit measurements were added
 later. The optimized comparison includes fresh runs of those six workloads
 on both revisions.
+For the three builds after inserting a line, the local static CLI used
+62.547, 47.326 and 44.814 million instructions for gen5000, traits and patterns.
+The standard release on CI used 61.222, 44.648 and 42.308 million respectively.
+The two series use different hosts and linkages.
 
 The profiled zago built all 300 crates in the local survey from an empty
 artifact store with both proc macros and build scripts restricted to zustc.
@@ -154,16 +157,16 @@ supply the measured commits, date and host details. The command below uses
 the metadata from this run.
 
 ```sh
-python3 scripts/retro/profiled.py --date 2026-12-27 \
+python3 scripts/retro/profiled.py --date 2026-12-28 \
     --env 'Ryzen 7 7700 · Rust 1.101.0 · Valgrind 3.22.0' \
-    --baseline 39b8953a0 baseline.log --optimized 1d925453d optimized.log \
+    --baseline 39b8953a0 baseline.log --optimized 142661e6f optimized.log \
     > profiled.json && mv profiled.json site/dashboard/
 ```
 
 ### Building similarity-rs
 
 The [application snapshot](site/dashboard/similarity.json) compares Cargo with
-a profiled zago on the same host. Each round builds the
+a profiled zago on the same WSL2 host. Each round builds the
 [pinned CLI](https://github.com/mizchi/similarity/commit/8fa7879ac88e80f2c98c00e331f8ad19aa1a33bc)
 offline from fresh source, target and tool cache directories. The registry
 and OS page cache stay warm. The harness alternates which tool runs first.
@@ -185,22 +188,61 @@ jq --arg commit "$(git rev-parse HEAD)" --arg date "$(date -u +%F)" \
 ```
 
 The timings below use the median of six paired runs per tool. Each
-no-change run uses the median of three builds. On this WSL host we
-checked for backward clock jumps outside the timers. Cargo recompiled on
-a no-change step once. We discarded that pair and measured both tools
-again from scratch. No concurrent builds ran during these measurements.
+no-change run uses the median of three builds. No concurrent builds
+ran during these measurements.
 
-At [1cc0ba84d](https://github.com/mizchi/zust/commit/1cc0ba84d1418ccef1a478f0a6b2627b05a17859)
-zago matched or beat Cargo on 5 of 5 steps. Both tools ran with
+At [142661e6f](https://github.com/mizchi/zust/commit/142661e6f390aff9884d2cdb954993c56f853f29)
+zago matched or beat Cargo on 4 of 5 steps. Both tools ran with
 four jobs on a Ryzen 7 7700.
 
 | similarity-rs step | Cargo (ms) | zago (ms) | Cargo / zago |
 | --- | ---: | ---: | ---: |
-| Cold build | 15,576.27 | 14,804.53 | 1.05× |
-| No change | 79.71 | 21.17 | 3.77× |
-| Message edit | 558.07 | 98.24 | 5.68× |
-| Threshold edit | 558.47 | 383.38 | 1.46× |
-| Undo | 554.81 | 83.59 | 6.64× |
+| Cold build | 14,100.71 | 14,150.26 | 0.9965× |
+| No change | 80.01 | 21.18 | 3.78× |
+| Message edit | 412.49 | 92.10 | 4.48× |
+| Threshold edit | 410.57 | 360.00 | 1.14× |
+| Undo | 408.33 | 78.26 | 5.22× |
+
+### Building the Dioxus counter
+
+The [Dioxus snapshot](site/dashboard/dioxus.json) measures a native release
+build of the [0.7.10 counter](cratebench/ui/apps/dioxus) with the web
+feature enabled. The harness replaces the browser launch with a headless
+VirtualDom render and compares its output with Cargo after each step.
+The timings cover builds only. They exclude rendering, browser startup,
+WebAssembly generation and JavaScript bindings.
+
+Each of the six alternating pairs starts with fresh sources, target
+directories and tool caches. The registry and OS page cache stay warm.
+The first repeat after the cold build took a median of 124.45 ms with
+Cargo and 32.38 ms with zago. Cargo rebuilt code in 0 of 6 repeats,
+zago in 0 of 6. The no-change measurement takes the median of the next
+three builds, all without recompilation. All 25 build scripts and 20 proc
+macros used zustc.
+
+Fetch the fixture's locked dependencies first, then use the same
+profiled tools and CPU allocation as for similarity-rs.
+
+```sh
+taskset -c 0-3,8-11 python3 bench/dioxus_bench.py \
+    --jobs 4 --reps 6 --zago target/profiled/bin/zago --json samples.json
+jq --arg commit "$(git rev-parse HEAD)" --arg date "$(date -u +%F)" \
+    --arg env 'Ryzen 7 7700 · Rust 1.101.0 · PGO zago' \
+    '{date: $date, commit: $commit, env: $env} + .' samples.json \
+    > dioxus.json && mv dioxus.json site/dashboard/
+```
+
+At [142661e6f](https://github.com/mizchi/zust/commit/142661e6f390aff9884d2cdb954993c56f853f29)
+zago matched or beat Cargo on 3 of 5 steps. Both tools ran with
+four jobs on a Ryzen 7 7700.
+
+| Dioxus counter step | Cargo (ms) | zago (ms) | Cargo / zago |
+| --- | ---: | ---: | ---: |
+| Cold build | 20,595.32 | 40,607.44 | 0.51× |
+| No change | 124.37 | 31.32 | 3.97× |
+| Label edit | 346.60 | 252.64 | 1.37× |
+| Initial value edit | 346.90 | 592.58 | 0.59× |
+| Undo | 350.07 | 83.57 | 4.19× |
 
 ## Against rustc, every week (real crates and apps included)
 
@@ -215,14 +257,14 @@ of the development loop on real code, zago against cargo:
   and a proc-macro crate of its own).
 
 The [live dashboard](https://mizchi.github.io/zust/compare/) shows the most recent measurements.
-The [run on 2026-12-27](https://github.com/mizchi/zust/actions/runs/52186475608) measured the standard release of
-[`0b414734`](https://github.com/mizchi/zust/commit/0b414734) against rustc 1.101.0.
-The runner had 4 logical CPUs on an AMD EPYC 9V45 96-Core Processor. The generated program and repeated edits
+The [run on 2026-12-28](https://github.com/mizchi/zust/actions/runs/52195313220) measured the standard release of
+[`142661e6`](https://github.com/mizchi/zust/commit/142661e6) against rustc 1.101.0.
+The runner had 4 logical CPUs on an AMD EPYC 9V74 80-Core Processor. The generated program and repeated edits
 use medians of 3 runs. Each application has one cold build per tool.
 
 **zustc and zago matched or beat rustc and Cargo on 147 of 147 timed paths.**
 Each ratio divides rustc or Cargo time by zustc or zago time. The lowest ratio was the
-service cold build at 1.077× (6,383.4 ms for zago and 6,877.5 ms for Cargo).
+derive cold build at 1.054× (3,603.2 ms for zago and 3,799.0 ms for Cargo).
 Small margins can change on shared runners.
 
 The [regression check](bench/rustc_ratio.py) passed. It uses a minimum
@@ -231,17 +273,17 @@ The table and dashboard use the measured times.
 
 | Scenario | Paths | Cold | No-op | Edit app | Enable feature | Disable feature | Check | Test |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| gen1000 | 3 | 10.11× | 146.11× | — | — | — | — | — |
-| deps | 5 | 1.77× | 18.00× | 5.05× | — | — | — | — |
-| base64 | 14 | 2.91× | 9.24× | 4.55× | — | — | 5.44× | 6.92× |
-| hashbrown | 14 | 1.82× | 10.67× | 8.70× | — | — | 4.09× | 5.10× |
-| rand | 14 | 1.21× | 9.73× | 5.54× | — | — | 4.10× | 5.67× |
-| syn | 14 | 1.41× | 8.61× | 4.09× | — | — | 5.27× | 8.34× |
-| async | 11 | 1.25× | 10.15× | 10.86× | — | — | 8.64× | 1.49× |
-| derive | 16 | 1.15× | 8.72× | 18.66× | 3.88× | 3.96× | 33.93× | 3.13× |
-| errors | 11 | 1.40× | 8.94× | 12.95× | — | — | 13.23× | 4.79× |
-| service | 21 | 1.08× | 10.68× | 9.41× | 3.15× | 3.17× | 10.34× | 3.11× |
-| workspace | 24 | 1.09× | 11.21× | 7.29× | 3.01× | 3.04× | 4.83× | 2.61× |
+| gen1000 | 3 | 10.49× | 187.95× | — | — | — | — | — |
+| deps | 5 | 1.81× | 21.00× | 5.14× | — | — | — | — |
+| base64 | 14 | 3.07× | 9.78× | 5.04× | — | — | 5.75× | 7.57× |
+| hashbrown | 14 | 1.76× | 11.14× | 10.04× | — | — | 4.04× | 5.08× |
+| rand | 14 | 1.15× | 12.06× | 5.77× | — | — | 4.07× | 5.73× |
+| syn | 14 | 1.28× | 10.80× | 4.65× | — | — | 4.89× | 7.90× |
+| async | 11 | 1.14× | 12.86× | 11.05× | — | — | 9.10× | 1.53× |
+| derive | 16 | 1.05× | 10.89× | 19.19× | 4.74× | 4.78× | 38.47× | 3.09× |
+| errors | 11 | 1.26× | 10.68× | 14.26× | — | — | 15.19× | 5.20× |
+| service | 21 | 1.15× | 13.63× | 9.02× | 3.71× | 3.74× | 11.23× | 3.24× |
+| workspace | 24 | 1.06× | 12.84× | 7.17× | 3.19× | 3.24× | 14.88× | 2.56× |
 
 The path count includes all measured operations in each scenario. The table shows selected operations.
 A dash means the scenario does not exercise that operation. The [published data](site/compare/data/rustc_ratio.json)

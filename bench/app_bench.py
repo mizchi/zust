@@ -99,6 +99,16 @@ def arguments(description, checkout=False):
     return args
 
 
+def speedup(ratio):
+    if ratio == 1:
+        return "1x"
+    for digits in (2, 4):
+        value = f"{ratio:.{digits}f}"
+        if float(value) != 1:
+            return value + "x"
+    return "<1x" if ratio < 1 else ">1x"
+
+
 def compare(args, revision, phases, prepare, probe, hosts, **options):
     expected, rows = {}, []
     tools = ("cargo", "zago")
@@ -112,7 +122,7 @@ def compare(args, revision, phases, prepare, probe, hosts, **options):
     medians = {tool: {k: median(r[k] for r in rows if r["tool"] == tool) for k in phases} for tool in tools}
     for tool, metrics in medians.items():
         print("median", tool, *(round(metrics[k], 2) for k in phases))
-    print("cargo/zago", *(f"{medians['cargo'][k] / medians['zago'][k]:.2f}x" for k in phases))
+    print("cargo/zago", *(speedup(medians["cargo"][k] / medians["zago"][k]) for k in phases))
     if args.json:
         args.json.write_text(json.dumps({"revision": revision, "jobs": args.jobs, "unit": "ms",
                                          "runs": rows, "medians": medians}, indent=2) + "\n")

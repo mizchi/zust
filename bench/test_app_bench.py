@@ -11,6 +11,14 @@ import dioxus_bench
 
 
 class AppBenchTest(unittest.TestCase):
+    def test_close_ratios_do_not_round_to_a_tie(self):
+        self.assertEqual(app_bench.speedup(2.1251), "2.13x")
+        self.assertEqual(app_bench.speedup(0.9965), "0.9965x")
+        self.assertEqual(app_bench.speedup(1.0001), "1.0001x")
+        self.assertEqual(app_bench.speedup(1.000001), ">1x")
+        self.assertEqual(app_bench.speedup(0.999999), "<1x")
+        self.assertEqual(app_bench.speedup(1), "1x")
+
     def test_host_build_counts_two_versions_without_accepting_a_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
