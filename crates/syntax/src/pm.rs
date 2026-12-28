@@ -784,6 +784,15 @@ impl<'a> Scope<'a> {
         {
             return None;
         }
+        // Most attributes and bang invocations in generated code aren't
+        // procedural macros. Without a direct export, a re-export or the
+        // first hop of a rename, no import scope can give this name a
+        // proc macro. Avoid allocating a path or walking all the globs.
+        if !self.libs.iter().any(|l| l.has(last, kind) || l.via.iter().any(|(_, a, _)| a == last))
+            && !self.renames.iter().any(|(_, a)| a == last)
+        {
+            return None;
+        }
         // (the name, and the names it renames, to their end)
         let mut names = vec![last.to_string()];
         let mut k = 0;
@@ -1721,6 +1730,21 @@ second"#] struct S;"##,
             let scope = Scope::new(&libs, b, &toks);
             assert_eq!(scope.resolve(&["Encode"], Kind::Derive).unwrap().0.name, "old_macros", "{src}");
         }
+    }
+
+    #[test]
+    fn macro_candidates_include_renamed_imports_and_reexports() {
+        let mut lib = dylib_lib("macros", Path::new(""), vec![("actual".into(), Kind::Bang)]);
+        lib.via.push(("api".into(), "exposed".into(), "actual".into()));
+        let libs = [lib];
+        let src = b"use api::exposed as local; use macros::actual as indirect; use indirect as final_name;";
+        let tokens = crate::lexer::tokenize(src);
+        let scope = Scope::new(&libs, src, &tokens);
+        for path in [&["api", "exposed"][..], &["local"], &["final_name"], &["r#actual"]] {
+            assert_eq!(scope.resolve(path, Kind::Bang).map(|(_, name)| name).as_deref(), Some("actual"), "{path:?}");
+            assert!(scope.resolve(path, Kind::Attr).is_none());
+        }
+        assert!(scope.resolve(&["api", "missing"], Kind::Bang).is_none());
     }
 
     #[test]
