@@ -27974,3 +27974,39 @@ fn an_import_names_an_item_of_its_own_module_of_the_name() {
     let errors = check(&source("V"));
     assert!(errors.iter().any(|e| e.line == 7 && e.msg.contains("(E0432)")), "{errors:?}");
 }
+
+/// `use std::io::Read;` where another module, or a crate the program uses, has a trait of the name with a method of
+/// the name for the type, as ciborium_io's `impl<R: std::io::Read + ?Sized> Read for R` (criterion's TcpStream): the
+/// import is std's trait alone, and the call is not ambiguous (E0034)
+#[test]
+fn an_import_of_a_std_trait_is_not_one_of_another_trait_of_its_name() {
+    let traits = [
+        ("std::io::Read", "fn read_exact(&mut self, b: &mut [u8]) -> Result<(), ()> { Ok(()) }", "std::io::Cursor::new(vec![1u8, 2])",
+            "std::io::Cursor<Vec<u8>>", "let mut b = [0u8; 2]; x.read_exact(&mut b)"),
+        ("std::io::Write", "fn write_all(&mut self, b: &[u8]) -> Result<(), ()> { Ok(()) }", "Vec::<u8>::new()", "Vec<u8>", "x.write_all(&[1])"),
+        ("std::fmt::Write", "fn write_str(&mut self, s: &str) -> Result<(), ()> { Ok(()) }", "String::new()", "String", "x.write_str(\"a\")"),
+        ("std::ops::Add", "fn add(self, o: i32) -> i32 where Self: Sized { 7 }", "W(1)", "crate::W", "x.add(1)"),
+    ];
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (path, method, value, ty, call) in traits {
+        let name = path.rsplit("::").next().unwrap();
+        let own = format!("impl {name} for {ty} {{}}");
+        let blanket = format!("pub trait B {{}} impl B for {ty} {{}} impl<T: B> {name} for T {{}}");
+        for item in [&own, &blanket] {
+            let source = |module: &str, body: &str| format!(
+                "#![allow(unused)]\npub struct W(i32);\nimpl std::ops::Add<i32> for W {{ type Output = i32; fn add(self, o: i32) -> i32 {{ self.0 + o }} }}\n\
+                mod dep {{ pub trait {name} {{ {method} }} {item} }}\n{module}\nfn main() {{\n    {body}\n    let mut x = {value};\n    {call};\n}}\n"
+            );
+            for (module, body) in [(path, ""), ("", path), (&*format!("{path} as _"), "")] {
+                let import = |path: &str| if path.is_empty() { String::new() } else { format!("use {path};") };
+                let source = source(&import(module), &import(body));
+                let errors = check(&source);
+                assert!(errors.is_empty(), "{source}{errors:?}");
+            }
+        }
+    }
+    // (with both traits in scope it is)
+    let both = "#![allow(unused)]\nuse std::ops::Add as _;\nuse dep::Plus;\nstruct W;\nimpl std::ops::Add<i32> for W { type Output = i32; fn add(self, o: i32) -> i32 { 1 } }\nmod dep { pub trait Plus { fn add(self, o: i32) -> i32; } impl Plus for crate::W { fn add(self, o: i32) -> i32 { 7 } } }\nfn main() {\n    W.add(1);\n}\n";
+    let errors = check(both);
+    assert!(errors.iter().any(|e| e.line == 8 && e.msg.contains("(E0034)")), "{errors:?}");
+}

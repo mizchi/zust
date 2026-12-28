@@ -6302,7 +6302,8 @@ impl Session {
         let beside = prog.std_traits_beside_namesakes(&src[..user_end]);
         if !beside.is_empty() {
             let names: Vec<&str> = beside.iter().map(|(tr, _)| tr.as_str()).collect();
-            prog.std_trait_scopes = lexer::std_trait_scopes(src0, src0_toks.as_deref(), &names);
+            let shared = names.iter().take(63).enumerate().fold(0, |mask, (i, name)| mask | u64::from(prog.std_trait_name_shared(name)) << i);
+            prog.std_trait_scopes = lexer::std_trait_scopes(src0, src0_toks.as_deref(), &names, shared);
             prog.std_trait_scope_names = beside;
             prog.trait_import_hoists.clone_from(&marks);
             prog.trait_import_item_cols.clone_from(&item_cols);

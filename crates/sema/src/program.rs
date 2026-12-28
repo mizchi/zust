@@ -13905,10 +13905,22 @@ impl Program {
     fn std_trait_imported_at(&self, tr: &str, at: (u32, u32)) -> Option<bool> {
         let bit = self.std_trait_scope_names.iter().position(|(name, _)| name == tr)?;
         let &(_, _, mask) = self.std_trait_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)?;
-        if mask & 1 << bit != 0 {
+        let imported = mask & 1 << bit != 0;
+        // (a trait of the program's of the name may be in scope beside it)
+        if imported && !self.std_trait_name_shared(tr) {
             return Some(true);
         }
-        (mask & crate::lexer::ANY_TRAIT_IMPORT == 0).then_some(false)
+        (mask & crate::lexer::ANY_TRAIT_IMPORT == 0).then_some(imported)
+    }
+
+    /// Whether the program or a crate it uses has a trait of the name of std's trait tr (`ciborium_io::Read`)
+    pub fn std_trait_name_shared(&self, tr: &str) -> bool {
+        self.user_traits.iter().any(|t| Self::named_as_std(t, tr))
+    }
+
+    /// Whether the program's trait t is written by the name of std's trait tr (`__FWr` is fmt's `Write`)
+    fn named_as_std(t: &str, tr: &str) -> bool {
+        trait_short_name(t) == if tr == "__FWr" { "Write" } else { tr }
     }
 
     /// std's traits that its prelude does not have, of those whose method a type of the program's has another of the
@@ -23642,8 +23654,15 @@ impl Program {
         // (the type's other methods of the name: each with its trait, None an inherent one)
         let owner_trait = owner.and_then(|id| self.sigs[id as usize].impl_trait.as_deref().or(self.sigs[id as usize].trait_of.as_deref()))
             .map(|t| t.split('<').next().unwrap_or(t).trim());
-        // (of two traits of one name the one in scope: struct_trait_hidden goes by the name)
-        let visible = |t: &str| owner_trait == Some(t) || !self.struct_trait_hidden(t) && !self.colliding_trait_hidden(t);
+        let of_prelude = matches!(tr, "Clone" | "ToOwned" | "PartialEq" | "PartialOrd" | "Ord" | "Drop" | "Iterator" | "DoubleEndedIterator"
+            | "IntoIterator" | "Extend" | "AsRef" | "AsMut" | "Into" | "ToString")
+            || tr == "TryInto" && owner.map_or(self.edition, |id| self.edition_of_fn(id)) >= 2021;
+        let in_scope = of_prelude || owner_trait.is_some_and(|t| t == tr || t.path_tail() == Some(tr)) || self.std_trait_imported_at(tr, at()?)?;
+        // (of two traits of one name the one in scope: struct_trait_hidden goes by the name. So does a `use` of std's
+        // trait beside one of the program's of its name, `use std::io::Read;` in a crate that uses ciborium_io)
+        let visible = |t: &str| owner_trait == Some(t)
+            || !(in_scope && Self::named_as_std(t, tr)) && !self.struct_trait_hidden(t) && !self.colliding_trait_hidden(t);
+        if of_prelude && declaring.iter().any(|d| owner_trait != Some(d.0) && Self::named_as_std(d.0, tr)) { return None; }
         // (trait_scopes are of lines: not where one begins or ends on the item's)
         if !self.trait_scopes.is_empty() && SCOPE_ITEM.with(|c| c.get()).and_then(|item| self.item_lines.get(item as usize)).is_some_and(|line| {
             self.trait_scopes.iter().any(|(lo, hi, all)| (lo == line || hi == line) && declaring.iter().any(|d| all.iter().any(|n| n == d.0)))
@@ -23675,10 +23694,6 @@ impl Program {
         // (those whose impls are not all of the type itself: a step one of them may be for is not decided here)
         let open: Vec<(&str, u8)> = declaring.iter().filter(|&&(t, how, _)| !own.iter().any(|o| o.1 == Some(t))
             && (sid.is_none() || how == 3 || self.blanket_traits.contains(t) || self.ref_impls_trait(t))).map(|d| (d.0, d.1)).collect();
-        let of_prelude = matches!(tr, "Clone" | "ToOwned" | "PartialEq" | "PartialOrd" | "Ord" | "Drop" | "Iterator" | "DoubleEndedIterator"
-            | "IntoIterator" | "Extend" | "AsRef" | "AsMut" | "Into" | "ToString")
-            || tr == "TryInto" && owner.map_or(self.edition, |id| self.edition_of_fn(id)) >= 2021;
-        let in_scope = of_prelude || owner_trait.is_some_and(|t| t == tr || t.path_tail() == Some(tr)) || self.std_trait_imported_at(tr, at()?)?;
         // (whether std's trait is x's, a type on the way to base)
         let holds = |x: Ty| {
             let mut x = x;
