@@ -5402,6 +5402,35 @@ fn review68_supertraits_equations_defaults() {
     }
 }
 
+#[test]
+fn impl_arguments_obey_later_and_prelude_trait_bounds() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (implementation, missing) in [
+        ("Fit<Good>", None),
+        ("Fit<Bad>", Some("Bad: Marker")),
+        ("CopyFit<u8>", None),
+        ("CopyFit<String>", Some("String: Copy")),
+    ] {
+        let src = format!(r#"
+struct Good;
+struct Bad;
+struct Reader;
+impl {implementation} for Reader {{}}
+trait Fit<T: Marker> {{}}
+trait CopyFit<T: Copy> {{}}
+trait Marker {{}}
+impl Marker for Good {{}}
+fn main() {{}}
+"#);
+        let errors = session.check(&src);
+        if let Some(bound) = missing {
+            assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains(bound)), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
 /// A struct field or an impl's self type naming a struct of the program's with a bounded parameter: the bound is held
 /// by the enclosing item's own bound, a where clause, a supertrait, a bound with arguments, an impl for a concrete
 /// argument, or a parameter's implicit `Sized`, and then nothing is reported
