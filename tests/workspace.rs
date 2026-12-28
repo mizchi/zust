@@ -5762,3 +5762,108 @@ fn main() {
     assert_eq!(want.lines().last(), Some("32 [7, 7, 7, 7] 40 65"));
     assert_eq!(got, want);
 }
+
+/// Two crates' traits with a method of one name for one type (tracing-core's Subscriber and tracing-subscriber's Layer),
+/// in the impl of the one that the module does not import: it is in scope there, so a call may be of either
+#[test]
+fn a_method_of_the_trait_being_implemented() {
+    let (got, want) = zustc_and_rustc(
+        "own_trait_method",
+        &[
+            ("ws.txt", "lib ev ev.rs edition=2021\nlib sub sub.rs ev edition=2021\nbin app app.rs ev sub edition=2021\n"),
+            ("ev.rs", r#"pub trait Subscriber {
+    fn enabled(&self, level: u32) -> bool;
+    fn hint(&self) -> Option<u32> {
+        None
+    }
+}
+"#),
+            ("sub.rs", r#"pub mod layer {
+    use ev::Subscriber;
+
+    pub struct Context(pub u32);
+
+    pub trait Layer<S: Subscriber> {
+        fn enabled(&self, level: u32, context: Context) -> bool {
+            level > context.0
+        }
+        fn hint(&self) -> Option<u32> {
+            Some(100)
+        }
+    }
+
+    pub struct Layered<L, I> {
+        pub layer: L,
+        pub inner: I,
+    }
+
+    impl<L: Layer<S>, S: Subscriber> Subscriber for Layered<L, S> {
+        fn enabled(&self, level: u32) -> bool {
+            self.layer.enabled(level, Context(2)) && self.inner.enabled(level)
+        }
+        fn hint(&self) -> Option<u32> {
+            self.inner.hint().map(|hint| hint + 1)
+        }
+    }
+
+    impl<S: Subscriber, A: Layer<S>, B: Layer<S>> Layer<S> for Layered<A, B> {
+        fn enabled(&self, level: u32, context: Context) -> bool {
+            self.layer.enabled(level, Context(context.0)) || self.inner.enabled(level, context)
+        }
+        fn hint(&self) -> Option<u32> {
+            self.layer.hint()
+        }
+    }
+}
+
+pub mod fmt {
+    use crate::layer::{Layer as _, Layered};
+
+    pub struct Formatter;
+
+    impl ev::Subscriber for Formatter {
+        fn enabled(&self, level: u32) -> bool {
+            level < 9
+        }
+        fn hint(&self) -> Option<u32> {
+            Some(9)
+        }
+    }
+
+    pub struct Filter;
+
+    impl<S: ev::Subscriber> crate::layer::Layer<S> for Filter {}
+
+    pub struct Subscriber<F = Filter> {
+        inner: Layered<F, Formatter>,
+    }
+
+    pub fn subscriber() -> Subscriber {
+        Subscriber { inner: Layered { layer: Filter, inner: Formatter } }
+    }
+
+    impl<F> ev::Subscriber for Subscriber<F>
+    where
+        Layered<F, Formatter>: ev::Subscriber,
+    {
+        fn enabled(&self, level: u32) -> bool {
+            self.inner.enabled(level)
+        }
+        fn hint(&self) -> Option<u32> {
+            self.inner.hint()
+        }
+    }
+}
+"#),
+            ("app.rs", r#"fn main() {
+    use ev::Subscriber;
+    let subscriber = sub::fmt::subscriber();
+    println!("{} {} {}", subscriber.enabled(1), subscriber.enabled(5), subscriber.enabled(10));
+    println!("{:?}", subscriber.hint());
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "false true false\nSome(10)\n");
+    assert_eq!(got, want);
+}

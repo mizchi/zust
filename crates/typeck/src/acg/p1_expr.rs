@@ -10756,6 +10756,26 @@ impl Cx<'_> {
                     [s, a] if s.name == "Self" && plain(s) && plain(a) => (format!("Self::{}", a.name), m, assoc(&a.name)?),
                     _ => return None,
                 },
+                // (`<<C as Arith>::Point>::from(x)` with `type Point: From<Self::Affine>` in Arith: of `From<C::Affine>`,
+                // as Self is C there)
+                PTy::Path(Some(base), qp) if matches!(m.name.as_str(), "from" | "try_from") => {
+                    let (PTy::Path(None, base), [.., tr, a]) = (&**base, qp.segs.as_slice()) else { return None };
+                    let [base] = base.segs.as_slice() else { return None };
+                    if !plain(base) || !plain(tr) || !plain(a) || param(&base.name).is_none() {
+                        return None;
+                    }
+                    let of = Path { segs: qp.segs[..qp.segs.len() - 1].to_vec(), ..qp.clone() };
+                    let own = format!("<{} as {}>", base.name, crate::parse::path_text(&of));
+                    let bounds = self.prog.assoc_bounds_of(&tr.name, &a.name)?.iter().map(|bound| {
+                        crate::parse::rewrite_tokens(bound, &mut |i, tokens| (tokens[i].text == "Self").then(|| {
+                            let of_trait = tokens.get(i + 2).is_some_and(|name| {
+                                tokens[i + 1].text == "::" && self.prog.assoc_bounds.contains_key(&(tr.name.clone(), name.text.to_string()))
+                            });
+                            if of_trait { own.clone() } else { base.name.clone() }
+                        })).unwrap_or_else(|| bound.clone())
+                    }).collect();
+                    (crate::parse::ty_text(qt), m, bounds)
+                }
                 _ => return None,
             },
             _ => return None,
@@ -10769,6 +10789,8 @@ impl Cx<'_> {
                 "partial_cmp" | "lt" | "le" | "gt" | "ge" => &["PartialOrd"],
                 "cmp" | "max" | "min" | "clamp" => &["Ord"],
                 "from" => &["From"],
+                // (`T::try_from(x)` is read elsewhere)
+                "try_from" if q.as_deref().is_some_and(|q| matches!(q, PTy::Path(Some(_), _))) => &["TryFrom"],
                 "into" => &["Into"],
                 "hash" => &["Hash"],
                 "to_string" => &["ToString"],

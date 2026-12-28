@@ -4200,6 +4200,8 @@ impl ReferenceImplAlias {
 thread_local! {
     /// The item whose body is being compiled, for blanket_method's choice by the traits in scope there
     static SCOPE_ITEM: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The fn of SCOPE_ITEM's item that is compiled (scope_guard)
+    static SCOPE_FN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// The innermost explicit call in this item. A method may use a trait
     /// imported in its block, invisible at the beginning of the item.
     static BLANKET_CALL: std::cell::Cell<Option<(u32, (u32, u32))>> = const { std::cell::Cell::new(None) };
@@ -4213,11 +4215,12 @@ impl Drop for BlanketCallGuard {
     }
 }
 
-/// Program::scope_guard's: the item before it is put back when this is dropped
-pub struct ScopeGuard(Option<u32>);
+/// Program::scope_guard's: the item and the fn before it are put back when this is dropped
+pub struct ScopeGuard(Option<u32>, Option<u32>);
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
         SCOPE_ITEM.with(|c| c.set(self.0));
+        SCOPE_FN.with(|c| c.set(self.1));
     }
 }
 
@@ -4266,7 +4269,13 @@ impl Program {
             b = cd.parent;
         }
         let ii = self.item_of.get(b as usize).copied().flatten();
-        Some(ScopeGuard(SCOPE_ITEM.with(|c| c.replace(ii))))
+        Some(ScopeGuard(SCOPE_ITEM.with(|c| c.replace(ii)), SCOPE_FN.with(|c| c.replace(Some(b)))))
+    }
+
+    /// The trait whose impl, or whose default method, is being compiled: it is in scope there without an import, `impl
+    /// tracing_core::Subscriber for Subscriber<N>`'s `self.inner.enabled(meta)`
+    fn scope_fn_trait(&self) -> Option<&str> {
+        SCOPE_FN.with(|c| c.get()).and_then(|id| self.blanket_trait_head(id))
     }
 
     pub fn set_hoisted_trait_scopes(&mut self, src: &str, items: &[SrcItem]) {
@@ -4597,7 +4606,7 @@ impl Program {
         } else {
             self.struct_trait_scope_bits(source, short).is_some_and(|(bits, bit)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
-        hidden && !self.trait_renamed_or_in_macro(source, short)
+        hidden && self.scope_fn_trait() != Some(tr) && !self.trait_renamed_or_in_macro(source, short)
     }
 
     fn trait_renamed_or_in_macro(&self, source: &str, short: &str) -> bool {
@@ -14819,12 +14828,13 @@ impl Program {
     fn unique_imported_blanket(&self, item: usize, candidates: impl Iterator<Item = u32>) -> Option<u32> {
         let call = BLANKET_CALL.with(|c| c.get()).filter(|&(caller, _)| caller as usize == item);
         let visible = self.blanket_imports_at_item(item, call.map(|(_, at)| at))?;
-        if visible.is_empty() {
+        let own = self.scope_fn_trait();
+        if visible.is_empty() && own.is_none() {
             return None;
         }
         let mut imported = candidates.filter_map(|id| {
             let tr = self.blanket_trait_head(id)?;
-            visible.iter().any(|name| name == tr).then_some((id, tr))
+            (own == Some(tr) || visible.iter().any(|name| name == tr)).then_some((id, tr))
         });
         let (first, trait_name) = imported.next()?;
         imported.all(|(_, tr)| tr == trait_name).then_some(first)

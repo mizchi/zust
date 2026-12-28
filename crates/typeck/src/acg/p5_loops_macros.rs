@@ -5514,7 +5514,12 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.assoc_bounds_of(&trait_segment.name, &assoc.name)?;
-        let mut declarations = bounds.iter().filter_map(|bound| {
+        // (std's `From<Self::Affine>`: the prelude's declaration has no parameter for the argument, and its `from` takes
+        // a Self)
+        let argument_unread = |bound: &str| crate::ast_summary::bound_args(bound).is_some_and(|(name, args)| {
+            !args.is_empty() && !self.prog.user_traits.contains(&name) && self.prog.trait_ngen.get(&name).is_none_or(|&count| count == 1)
+        });
+        let mut declarations = bounds.iter().filter(|bound| !argument_unread(bound)).filter_map(|bound| {
             self.method_in_bounds(std::slice::from_ref(bound), &method.name)
         });
         let id = declarations.next()?;
