@@ -1174,7 +1174,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 
 /// The prelude's iterator and view types: raw pointers into what they were made from, so they hold the loan of it
 const VIEWS: &[&str] = &[
-    "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
+    "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "RwLockReadGuard", "RwLockWriteGuard", "Ref", "RefMut", "PeekMut", "HmIter",
     "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "DqIterMut", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "__MatchIndicesFn", "__MatchesFn", "__RSplitFn", "__SplitInclusiveFn", "__SplitInclusiveStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
     "__LinkedListIter", "__VecDrain", "__VecSplice", "StrDrain",
 ];
@@ -5413,6 +5413,52 @@ impl Cx<'_> {
         self.bk_confine_held(c, local, None);
     }
 
+    /// A callback can pair a borrowed input with a value copied through a
+    /// cursor. Its environment needs the cursor, but the pair does not.
+    /// Check every use of the root, including in editions that capture it whole.
+    pub(crate) fn bk_copies_capture_fields(&self, c: &Expr, name: &str, root: Ty) -> bool {
+        let Expr::Closure(_, params, _, body, _) = c else { return false };
+        let body = strip_paren(body);
+        if !matches!(body, Expr::Tuple(_) | Expr::Struct(_, _, None))
+            || params.iter().any(|(p, _)| crate::ast_closure::pat_binds_name_pub(p, name))
+        {
+            return false;
+        }
+        // Only built-in references and declared fields. In particular a
+        // user-defined Deref can return a view of a different type.
+        fn field(prog: &Program, expr: &Expr, name: &str, root: Ty, depth: u32) -> Option<Ty> {
+            if depth > 32 { return None; }
+            match strip_paren(expr) {
+                Expr::Path(None, p) if super::ident_of(p) == Some(name) => Some(root),
+                Expr::Field(base, f, _) => {
+                    let mut t = field(prog, base, name, root, depth + 1)?;
+                    while let Ty::Ref(_, inner) = t { t = *inner; }
+                    let Ty::Struct(sid) = t else { return None };
+                    Some(prog.field(sid, f)?.0)
+                }
+                Expr::Unary(op, x, _) if op == "*" => {
+                    let Ty::Ref(_, t) = field(prog, x, name, root, depth + 1)? else { return None };
+                    Some(*t)
+                }
+                _ => None,
+            }
+        }
+        let mut seen = false;
+        let mut copied = |expr: &Expr| {
+            if has_macro(expr) { return false; }
+            if !mentions(expr, name) { return true; }
+            let Some(t) = field(self.prog, expr, name, root, 0) else { return false };
+            seen = true;
+            is_proven_copy(self.prog, t) && !has_refs(self.prog, t, 0)
+        };
+        let all = match body {
+            Expr::Tuple(xs) => xs.iter().all(&mut copied),
+            Expr::Struct(_, fs, None) => fs.iter().all(|(_, x)| copied(x)),
+            _ => false,
+        };
+        all && seen
+    }
+
     pub(crate) fn bk_called_capture(&mut self, c: &Expr, local: u32, name: &str, loan: Option<u32>, sid: u32) -> bool {
         let Some(&out) = self.bk.closure_results.get(&local) else { return false };
         if !crate::ast_closure::capture_uses_only(c, name, &[], false, &|_, mode| {
@@ -6598,7 +6644,9 @@ impl Cx<'_> {
     /// loan (object's `if let Some(member) = &next_member { file.names = member.data(data)?; next_member = .. }`). Not where the result has an elided region (it is self's), one the
     /// checker does not follow, a projection, or where self's region is declared to outlive another
     pub(crate) fn bk_ret_skips_self_region(&self, id: u32) -> bool {
-        self.prog.sigs[id as usize].has_self && self.bk_ret_skips_reference_region(id, 0)
+        let sig = &self.prog.sigs[id as usize];
+        sig.has_self && (self.bk_ret_skips_reference_region(id, 0)
+            || sig.regions.is_none() && self.bk_ret_skips_argument_region(id, 0))
     }
 
     /// A temporary struct can carry independent loans into a shared method
@@ -6663,13 +6711,37 @@ impl Cx<'_> {
             // signature has no slot for the loan of Sections itself.
             // Preserve the contents of the argument like an explicit
             // dereference, even when R is instantiated with a reference.
-            if !sig.has_self && sig.ret_from == 1 << 63
+            // An associated type of an existing receiver parameter can
+            // carry the parameter's loans, but cannot capture the outer
+            // borrow of self. For example, Value<R, R::Offset> can be
+            // cloned from &Attr<R> even when R itself is a reference.
+            let projected_field = || {
+                let (true, 0, Ty::Struct(s)) = (sig.has_self, index, sig.ret) else { return false };
+                let base = self.prog.base_of(s);
+                if self.prog.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty())
+                    || self.prog.closure_of_struct.contains_key(&base)
+                {
+                    return false;
+                }
+                self.prog.structs[s as usize].args.iter().all(|&arg| {
+                    let param = match arg {
+                        Ty::Param(k) => k,
+                        Ty::Assoc(a) if !crate::ast_types::split_trait_assoc(&a.name).0.starts_with('#') => {
+                            let Ty::Param(k) = a.base else { return false };
+                            k
+                        }
+                        _ => return false,
+                    };
+                    super::names_param(self.prog, sig.params[index], param, 0)
+                })
+            };
+            if (!sig.has_self || index == 0) && sig.ret_from == 1 << 63
                 && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
                 && matches!(sig.params[index], Ty::Ref(false, Ty::Struct(_)))
                 && (0..sig.generics.len().min(64) as u8).any(|k|
                     super::names_param(self.prog, sig.params[index], k, 0) && super::names_param(self.prog, sig.ret, k, 0))
                 && super::regionck::count(self.prog, sig.params[index], 0) == Some(1)
-                && super::regionck::count(self.prog, sig.ret, 0) == Some(0)
+                && (super::regionck::count(self.prog, sig.ret, 0) == Some(0) || projected_field())
                 && !contains_view(self.prog, sig.ret, 0)
             {
                 return true;

@@ -5433,6 +5433,9 @@ impl Cx<'_> {
         // A qualified method item may fix the receiver without fixing
         // every impl parameter. As for a call, its callable bounds can
         // supply the remaining inputs and output of that receiver.
+        if let Some(alias) = alias_owner && sol.contains(&None) {
+            self.complete_alias_self(&sig0, alias, &mut sol);
+        }
         if q.is_some() && sig0.impl_trait.is_some() && sol.contains(&None) {
             self.solve_from_fn_bounds(&sig0, &mut sol);
             // Selecting a callable by arity alone cannot override the

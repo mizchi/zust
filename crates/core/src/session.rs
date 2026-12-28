@@ -5163,9 +5163,16 @@ impl Session {
         {
             return Err(error);
         }
-        if !prog.tdb.user.is_empty() || has_impl && (memchr::memmem::find(src0.as_bytes(), b"Iterator").is_some()
-            || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some())
-        {
+        let required_members = !prog.tdb.user.is_empty() || has_impl && (memchr::memmem::find(src0.as_bytes(), b"Iterator").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some());
+        let bounds_key = disk_key.zip(members_key)
+            .filter(|_| user == user_src && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_none())
+            .map(|keys| declaration_checks_key(keys, &src, &items[..user], &sums[..user], &ext_items, required_members));
+        let bounds_checked = bounds_key.is_some_and(|key| self.get_bytes(key) == Some(b"ok"));
+        if bounds_checked && std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
+            eprintln!("program: reused declaration checks");
+        }
+        if !bounds_checked && required_members {
             check_required_trait_members(Some(&prog), &src, &items[..user_src], &sums[..user_src], &ext_items)?;
         }
         if cfg.test_harness {
@@ -6346,7 +6353,7 @@ impl Session {
         // `struct Hoge<K> { s: S<K> }` with `struct S<T: Tr>`)
         // (only when one of them has a bounded parameter)
         // (or a trait of the program's with a bounded parameter: `trait Getter<T: Clone2>`)
-        if sums[..user.min(sums.len())].iter().any(|s| !s.adt_bounds.is_empty() || (s.trait_decl.is_some() && s.trait_generics.iter().any(|g| !g.0.starts_with('#') && g.0 != "Self" && !g.1.is_empty()))) {
+        if !bounds_checked && sums[..user.min(sums.len())].iter().any(|s| !s.adt_bounds.is_empty() || (s.trait_decl.is_some() && s.trait_generics.iter().any(|g| !g.0.starts_with('#') && g.0 != "Self" && !g.1.is_empty()))) {
             if let Some(e) = wf_error(&prog, &sums, &src, &items, user, &ext_items) {
                 return Err(e);
             }
@@ -6373,8 +6380,13 @@ impl Session {
         if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
-        if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
-            return Err(e);
+        if !bounds_checked {
+            if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
+                return Err(e);
+            }
+            if let Some(key) = bounds_key {
+                self.put(key, b"ok".to_vec());
+            }
         }
         if let Some(e) = adt_proj_wf_error(&src, &items, user.min(sums.len()), &ext_items) {
             return Err(e);
@@ -28736,10 +28748,43 @@ struct MemberChecks<'a> {
     traits: Option<TraitMembers<'a>>,
 }
 
+// The program key covers the summaries, owners, item kinds and options.
+// member_source_key covers all raw impl and trait text. Include the remaining
+// declarations read by wf_error, plus the dependency boundary and the switch
+// for checking required members. Body checks have their own inputs.
+fn declaration_checks_key(keys: (Key, Key), src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool], required: bool) -> Key {
+    let mut h = KeyHasher::new();
+    h.add("declaration checks 1");
+    h.add(&(keys, required));
+    h.add(ext);
+    for (i, item) in items.iter().enumerate() {
+        if item.kind != ItemKind::Normal {
+            continue;
+        }
+        let sm = &sums[i];
+        // Of dependencies, wf_error also reads defaults and supertraits.
+        if ext.get(i) == Some(&true) && sm.adt_defaults.is_empty() && sm.trait_decl.is_none() {
+            continue;
+        }
+        let mut text = &src[item.start..item.end];
+        // A free function is checked up to the first brace, both before
+        // and after blanking comments. Retain ambiguous headers in full.
+        if sm.fns.len() == 1 && sm.impl_self_ty.is_none() && sm.trait_decl.is_none()
+            && sm.structs.is_empty() && sm.enums.is_empty()
+            && let Some((head, _)) = text.split_once('{') && !head.contains('/')
+        {
+            text = &text[..head.len() + 1];
+        }
+        h.add(&i);
+        h.add(text);
+    }
+    h.finish()
+}
+
 fn member_source_key(compiler: Key, src: &str, items: &[SrcItem]) -> Key {
     use crate::lexer::ItemKind as K;
     let mut h = KeyHasher::new();
-    h.add("associated names and projection cycles 1");
+    h.add("associated names and projection cycles 2");
     h.add(&compiler);
     for (i, it) in items.iter().enumerate() {
         let (tag, owner) = match it.kind {
@@ -28752,6 +28797,11 @@ fn member_source_key(compiler: Key, src: &str, items: &[SrcItem]) -> Key {
         // Item order, adjacency and ownership matter. Keep the raw text
         // too since some checks read whitespace and attributes directly.
         h.add(&(i, tag, owner));
+        // impl_proj_wf_error reads the entire span from the header
+        // through its last contiguous member, including comments between.
+        if matches!(it.kind, K::ImplMember(_)) && i != 0 {
+            h.add(src.get(items[i - 1].end..it.start).unwrap_or(""));
+        }
         h.add(&src[it.start..it.end]);
     }
     h.finish()
@@ -41094,6 +41144,9 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             bounded_names.push(name.as_str());
         }
     }
+    // The first declaration is in source order. Filtering its index
+    // keeps prelude traits out of the checks on impls, defaults and supertraits.
+    let user_trait = |tr: &str| declarations.get(tr).filter(|&&ii| ii < user).map(|&ii| &sums[ii]);
     // (the first need that fails, with the enclosing item's parameters (names, bounds) and its text)
     let failing = |ns: &[(Ty, String)], gens: &[String], bounds: &dyn Fn(&str) -> Vec<String>, text: &str| -> Option<String> {
         for (a, tr) in ns {
@@ -41141,7 +41194,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     }
                     let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit) || matches!(a, Ty::Struct(x) if prog.structs[x as usize].base.is_none() && prog.structs[x as usize].generics.is_empty());
                     let prelude = !own && judged && declaration.is_some();
-                    if (own || prelude) && !prog.bound_holds(sums, user, a, tr, 0) {
+                    if (own || prelude) && !prog.bound_holds(a, tr) {
                         let n = prog.tn(a).replace("__u_", "");
                         // (std's message for Iterator: `u8` is not an iterator)
                         return Some(if tr == "Iterator" { format!("`{n}` is not an iterator (E0277)") } else { format!("the trait bound `{n}: {tr}` is not satisfied (E0277)") });
@@ -41209,7 +41262,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         // (`trait Getter<T: Clone2>` with `impl Getter<isize> for isize` needs `isize: Clone2`), for a trait of the
         // program's)
         let tr = sm.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-        let decl = tr.and_then(|tr| declarations.get(tr)).filter(|&&ii| ii < user).map(|&ii| &sums[ii]);
+        let decl = tr.and_then(user_trait);
         let tparams: Vec<&(String, Vec<String>)> = decl.map(|d| d.trait_generics.iter().filter(|g| !g.0.starts_with('#') && g.0 != "Self").collect()).unwrap_or_default();
         for (k, a) in sm.impl_trait_args.iter().enumerate() {
             let Ok(a) = prog.resolve_g(a, &gn) else { continue };
@@ -41413,8 +41466,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // declaration puts on its parameters (`trait Base<T>: Super<T>` of `trait Super<T: Copy>`). Only the program's
     // traits and the marker traits are judged: a default of std's types (`S: BuildHasher = RandomState`) has impls
     // the prelude may leave out)
-    let own_trait = |tr: &str| sums[..user.min(sums.len())].iter().any(|s| s.trait_decl.as_deref() == Some(tr));
-    let judged = |ns: &mut Vec<(Ty, String)>| ns.retain(|(_, tr)| own_trait(tr) || matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin"));
+    let judged = |ns: &mut Vec<(Ty, String)>| ns.retain(|(_, tr)| user_trait(tr).is_some() || matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin"));
     let plain = |b: &&String| !b.starts_with(crate::types::CONST_GENERIC) && !b.contains(['<', '(', '\'', '?', '=']);
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let is_trait = sm.trait_decl.is_some();
@@ -41470,7 +41522,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let gens: Vec<String> = tps.iter().map(|s| s.to_string()).collect();
         for s in supers {
             let Some((tr, args)) = crate::ast_summary::bound_args(s) else { continue };
-            let Some(decl) = sums[..user.min(sums.len())].iter().find(|x| x.trait_decl.as_deref() == Some(tr.as_str())) else { continue };
+            let Some(decl) = user_trait(&tr) else { continue };
             let tparams: Vec<&(String, Vec<String>)> = decl.trait_generics.iter().filter(|g| !g.0.starts_with(['#', '\'']) && g.0 != "Self").collect();
             if tparams.len() != args.len() || tparams.iter().any(|g| g.1.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))) {
                 continue;

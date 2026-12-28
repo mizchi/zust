@@ -6527,6 +6527,14 @@ impl Cx<'_> {
                         // given a borrow: the closure's value is made of none of it, also through a reference (`this.used`
                         // of `this: &mut G`, captured as `(*this).used`))
                         if lo.capture {
+                            if !lo.mutable
+                                && let Some(l) = self.bk.locals.get(lo.place.local as usize)
+                                && matches!(l.ty, Ty::Ref(true, _))
+                                && self.bk_copies_capture_fields(c, &l.name, l.ty)
+                            {
+                                self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                                continue;
+                            }
                             let fields = lo.place.proj.iter().skip_while(|x| matches!(x, borrowck::Proj::Deref(_)));
                             if fields.clone().all(|x| matches!(x, borrowck::Proj::Field(_)))
                                 && let Some(l) = self.bk.locals.get(lo.place.local as usize)

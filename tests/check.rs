@@ -3996,6 +3996,83 @@ fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
 }
 
 #[test]
+fn callbacks_can_copy_fields_but_keep_borrows_of_the_cursor() {
+    let source = include_str!("acg/copied_cursor_field.rs");
+    let pair = source.replace("Option<Row<'a>>", "Option<(&'a str, u8)>")
+        .replace("Row { name, code: entry.meta.code }", "(name, entry.meta.code)")
+        .replace("row.name, row.code", "row.0, row.1");
+    let borrowed = source.replace("name: &'a str, code: u8", "name: &'a str, code: u8, extra: &'a u8")
+        .replace("Option<Row<'a>>", "Option<Row<'_>>")
+        .replace("code: entry.meta.code", "code: entry.meta.code, extra: &entry.count");
+    let deferred = source.replace("let out = entry.name.take().map(|name| Row { name, code: entry.meta.code });",
+        "let read = |name| Row { name, code: entry.count };")
+        .replace("\n        out", "\n        Some(read(\"deferred\"))");
+    for edition in [2018, 2021] {
+        let check = |s: &str| Session::new(Options { jobs: 1, edition, ..Options::default() }).check(s);
+        for s in [source, &pair] {
+            let ds = check(s);
+            assert!(ds.is_empty(), "edition {edition}: {ds:?}");
+        }
+        // Before disjoint capture, borrowing a field from the callback
+        // can already fail because the entire cursor would escape.
+        let ds = check(&borrowed);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506") || edition == 2018 && d.msg.contains("E0373")),
+            "edition {edition}: {ds:?}");
+        let ds = check(&deferred);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506")), "edition {edition}: {ds:?}");
+    }
+}
+
+#[test]
+fn owned_method_results_preserve_referent_borrows() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/owned_method_projection.rs");
+    let plain = source.replace("R: Reader, O = <R as Reader>::Offset>(R, O)", "R: Reader>(R)")
+        .replace("self.0.clone(), self.0.offset()", "self.0.clone()");
+    for src in [source, plain.as_str()] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{ds:?}");
+        let leak = src.replace("read<R: Clone + Reader>(mut cursor: Cursor<R>) -> Result<Option<R>, ()> {",
+            "read<'a>() -> Result<Option<&'a str>, ()> { let local = String::new(); let mut cursor = Cursor(local.as_str());")
+            .replace("read(Cursor(text.as_str()))", "read()");
+        let ds = check(&leak);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{ds:?}");
+    }
+    let ds = check("struct Holder<T>(T);
+        struct View<'a, T>(&'a T);
+        impl<T> Holder<T> { fn view(&self) -> View<'_, T> { View(&self.0) } }
+        fn leak<'a, T>(h: Holder<T>) -> View<'a, T> { let r = &h; r.view() }
+        fn main() { let _ = leak(Holder(42)); }");
+    assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{ds:?}");
+}
+
+#[test]
+fn rwlock_guards_keep_the_generic_receiver_borrowed() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let read = "use std::sync::{RwLock, RwLockReadGuard};
+    struct Holder<T>(RwLock<T>);
+    impl<T> Holder<T> {
+        fn view(&self) -> RwLockReadGuard<'_, T> { self.0.read().unwrap() }
+    }
+    fn main() {
+        let mut h = Holder(RwLock::new(12));
+        let guard = h.view();
+        h = Holder(RwLock::new(34));
+        assert_eq!(*guard, 12);
+        drop(h);
+    }";
+    let write = read.replace("ReadGuard", "WriteGuard").replace(".read()", ".write()");
+    for src in [read, write.as_str()] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506")), "{ds:?}");
+        let ok = src.replace("h = Holder(RwLock::new(34));", "drop(guard); h = Holder(RwLock::new(34));")
+            .replace("assert_eq!(*guard, 12);", "");
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
 fn owned_generic_results_keep_loans_in_the_referent() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for result in ["parse(r)", "parse(&x)", "let u = parse(r); u", "let u = parse(&x); u"] {
@@ -5443,6 +5520,38 @@ fn review68_supertraits_equations_defaults() {
     assert_eq!(s.check(long).iter().map(|d| d.line).collect::<Vec<_>>(), vec![12], "{:?}", s.check(long));
     for ok in ["trait A8<U>: std::ops::Deref<Target = U> {}\ntrait A7<U>: A8<U> {}\ntrait A6<U>: A7<U> {}\ntrait A5<U>: A6<U> {}\ntrait A4<U>: A5<U> {}\ntrait A3<U>: A4<U> {}\ntrait A2<U>: A3<U> {}\ntrait A1<U>: A2<U> {}\ntrait A0<U>: A1<U> {}\nfn project<T: A0<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "trait View<U> where Self: std::ops::Deref<Target = U> {}\nfn project<T: View<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "trait Num where Self: Copy {}\nfn repeat<T: Num>(x: T) -> [T; 3] {\n    [x; 3]\n}\nfn main() {}\n", "trait View<U>: std::ops::Deref<Target = U> {}\nfn project<T: View<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "enum E<T, U = ()> {\n    V(T, U),\n}\nfn main() {\n    let e = E::<u8, ()>::V(1, ());\n    match e {\n        E::<u8>::V(..) => {}\n    }\n}\n"] {
         assert!(s.check(ok).is_empty(), "{:?}", s.check(ok));
+    }
+}
+
+#[test]
+fn defaults_supertraits_and_statics_obey_later_trait_bounds() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (item, missing) in [
+        ("struct Wrapper<T: Marker = Good>(T);", None),
+        ("struct Wrapper<T: Marker = Bad>(T);", Some("Bad: Marker")),
+        ("trait Child: Parent<Good> {}", None),
+        ("trait Child: Parent<Bad> {}", Some("Bad: Marker")),
+        ("trait Child: CopyParent<String> {}", Some("String: Copy")),
+        ("static S: Wrap<Good> = Wrap(Good);", None),
+        ("static S: Wrap<Bad> = Wrap(Bad);", Some("Bad: Marker")),
+    ] {
+        let src = format!(r#"
+{item}
+struct Good;
+struct Bad;
+trait Marker {{}}
+impl Marker for Good {{}}
+trait Parent<T: Marker> {{}}
+trait CopyParent<T: Copy> {{}}
+struct Wrap<T: Marker>(T);
+fn main() {{}}
+"#);
+        let errors = session.check(&src);
+        if let Some(bound) = missing {
+            assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains(bound)), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
     }
 }
 
@@ -21778,6 +21887,25 @@ fn main() { println!("{:?} {:?}", by_value(M(3)), by_ref(M(3))); }
     let wrong = source.replacen("Clone + Add<Output = X> + ", "Clone + ", 1);
     let diagnostics = session.check(&wrong);
     assert!(diagnostics.first().is_some_and(|d| d.line == 7), "{diagnostics:?}");
+}
+
+#[test]
+fn aliases_infer_dependent_impl_arguments_and_keep_constraints() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let source = include_str!("acg/alias_dependent_owner.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&source.replace("Once::new(self)", "Rows::new(self)"));
+    assert!(ds.iter().any(|d| d.msg.contains("cannot infer type parameter `P`")), "{ds:?}");
+    let bad = source.replace("trait Program", "type Bad<R, O> = Rows<R, R, O>; trait Program")
+        .replace("Once::new(self)", "Bad::new(self)");
+    let ds = check(&bad);
+    assert!(ds.iter().any(|d| d.msg.contains("E0277") && d.msg.contains("Program")), "{ds:?}");
+    let ds = check("struct Pair<A, B>(A, B);
+        type Tagged<A> = Pair<A, Option<A>>;
+        impl<A, B> Pair<A, B> { fn new(a: A, b: B) -> Self { Pair(a, b) } }
+        fn main() { let _ = Tagged::new(1u8, Some(2u16)); }");
+    assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{ds:?}");
 }
 
 #[test]
