@@ -19332,7 +19332,7 @@ impl Cx<'_> {
                 && matches!(strip_paren(a), Expr::Path(None, _))
                 && let Some((place, Some(Ty::Ref(false, inner)))) = self.bk_place(a)
                 && place.proj.is_empty()
-                && (matches!(pt, Ty::Ref(false, pointee) if sig0.regions.is_some() || matches!(pointee, Ty::Param(_)))
+                && (matches!(pt, Ty::Ref(false, _))
                     && !store_args.contains(&(i + skip))
                     && self.bk_ret_skips_argument_region(id, i + skip)
                     || exp.is_some_and(|expected| {
@@ -19467,6 +19467,11 @@ impl Cx<'_> {
                 for source in srcs {
                     if source == from {
                         let copied = self.bk_copy_out_of(local, inner);
+                        if !sig0.has_self && sig0.regions.is_none() && matches!(pt, Ty::Ref(false, Ty::Struct(_)))
+                            && self.bk_ret_skips_argument_region(id, i + skip)
+                        {
+                            self.bk.returned_calls.insert(*a as *const Expr as usize, vec![borrowck::Src::Local(copied)]);
+                        }
                         self.bk.src(borrowck::Src::Local(copied));
                     } else {
                         self.bk.src(source);
