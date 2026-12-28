@@ -21841,6 +21841,25 @@ fn main() { println!("{:?} {:?}", by_value(M(3)), by_ref(M(3))); }
 }
 
 #[test]
+fn aliases_infer_dependent_impl_arguments_and_keep_constraints() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let source = include_str!("acg/alias_dependent_owner.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&source.replace("Once::new(self)", "Rows::new(self)"));
+    assert!(ds.iter().any(|d| d.msg.contains("cannot infer type parameter `P`")), "{ds:?}");
+    let bad = source.replace("trait Program", "type Bad<R, O> = Rows<R, R, O>; trait Program")
+        .replace("Once::new(self)", "Bad::new(self)");
+    let ds = check(&bad);
+    assert!(ds.iter().any(|d| d.msg.contains("E0277") && d.msg.contains("Program")), "{ds:?}");
+    let ds = check("struct Pair<A, B>(A, B);
+        type Tagged<A> = Pair<A, Option<A>>;
+        impl<A, B> Pair<A, B> { fn new(a: A, b: B) -> Self { Pair(a, b) } }
+        fn main() { let _ = Tagged::new(1u8, Some(2u16)); }");
+    assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{ds:?}");
+}
+
+#[test]
 fn a_struct_literal_through_an_alias_converts_by_its_instance() {
     // (rsa's `SubjectPublicKeyInfoRef { .. }.try_into()` of `type SubjectPublicKeyInfoRef<'a> =
     // SubjectPublicKeyInfo<AnyRef<'a>, BitStringRef<'a>>`: the literal's type, which the target's conversions are
