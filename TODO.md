@@ -18,17 +18,17 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-28 07:51 UTC on `9aba794`: 685 of 887 crates build (90.4% of their downloads); 7243 errors in 186 packages.
+Survey of 2026-12-28 14:49 UTC on `5dd9d38`: 685 of 887 crates build (90.4% of their downloads); 7290 errors in 187 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.7% | 13 |
+| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.7% | 12 |
 | 2 | unsupported expression in constant | none yet | 0.7% | 6 |
 | 3 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.7% | 3 |
 | 4 | type annotations needed for an empty array | none yet | 0.3% | 0 |
 | 5 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 5 |
 | 6 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.3% | 4 |
-| 7 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.3% | 2 |
+| 7 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.3% | 1 |
 | 8 | `…` needs a turbofish: `…` | none yet | 0.3% | 0 |
 | 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.2% | 0 |
 | 10 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.2% | 0 |
