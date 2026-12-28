@@ -1,0 +1,13 @@
+203
+core::option::Option<&&(u8, &str)> Some((1, "a"))
+core::option::Option<&(u8, &str)> Some((1, "a"))
+core::option::Option<u8> Some(7)
+core::option::Option<&&(u8, &str)> Some((1, "a"))
+core::option::Option<&(u8, &str)> Some((1, "a"))
+core::option::Option<&&(u8, &str)> Some((1, "a"))
+core::option::Option<&(u8, &str)> Some((1, "a"))
+core::option::Option<&(u8, &str)> Some((1, "a"))
+core::option::Option<(u8, &str)> Some((1, "a"))
+alloc::vec::Vec<&&(u8, &str)> [(1, "a"), (1, "a"), (1, "a")]
+alloc::vec::Vec<&(u8, &str)> [(1, "a"), (1, "a"), (1, "a")]
+alloc::vec::Vec<&(u8, &str)> [(1, "a")]

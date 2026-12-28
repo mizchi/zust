@@ -21877,9 +21877,20 @@ impl Program {
         if let Some((root, ty)) = declared.filter(|(_, ty)| self.has_param(*ty)) {
             let generics = &self.sigs.get(root as usize)?.generics;
             let args: Vec<Ty> = generics.iter().enumerate().map(|(i, (name, bounds))| Ty::Struct(self.placeholder(root, i as u32, name, bounds))).collect();
-            written = self.subst(ty, &args);
-            generic = true;
-            root_of = Some(root);
+            let ty = self.subst(ty, &args);
+            // (an associated type, `x: I::Item` with `I::Item: Clone`: the value itself, here a copy of the reference it is
+            // in this instance. Not in std's own bodies as the prelude writes them, whose bounds do not say what the type
+            // is: the items of `Cloned`'s `I: Iterator` are the `&T` that `Some(x) => Some(x.clone())` clones the T of)
+            let projection = matches!(ty, Ty::Assoc(_)) || matches!(ty, Ty::Struct(sid) if self.assoc_placeholder_of(sid).is_some());
+            let of_std = || self.item_of.get(root as usize).copied().flatten().is_some_and(|item| item >= self.prelude_from);
+            if projection && !of_std() {
+                return matches!(receiver, Ty::Ref(false, _)).then_some(receiver);
+            }
+            if !projection {
+                written = ty;
+                generic = true;
+                root_of = Some(root);
+            }
         }
 
         while let (Ty::Ref(true, written_inner), Ty::Ref(_, inner)) = (written, receiver) {
@@ -26016,13 +26027,11 @@ impl Program {
         let of_std = tr.map(|tr| tr.path_tail().unwrap_or(tr))
             .filter(|tr| std_traits_declaring(name).contains(tr) && !self.user_traits.contains(*tr));
         for (a, ex) in exact.chain(rest) {
-            if a.name == name && of_std.is_some_and(|tr| a.trait_name != tr && self.user_traits.contains(&a.trait_name)) {
-                continue;
-            }
             // (a generic associated type without its arguments (`<() as Outer>::Ty` of a qualified path): its value
             // when that does not use its own parameters)
             if a.name != name || declared.as_ref().is_some_and(|(_, tr)| a.trait_name != *tr)
                 || (a.ngat != 0 && self.uses_params_from(a.value, a.ngen as u8))
+                || of_std.is_some_and(|tr| a.trait_name != tr && self.user_traits.contains(&a.trait_name))
             {
                 continue;
             }

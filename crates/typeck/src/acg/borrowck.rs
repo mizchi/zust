@@ -4616,27 +4616,12 @@ impl Cx<'_> {
                 }
                 // (a `Drop` of a type that holds no reference sees no loan: `Token` in `(Cell<Option<&i32>>, Token)`,
                 // whose drop needs nothing the cell borrows alive, as rustc's drop check requires only its parameters)
-                // (nor does a field declared to own a trait object with no lifetime, `Option<Box<dyn Fn(u8) + Send>>`: the
-                // object is 'static there, whatever the struct's parameters borrow (zune-jpeg's `JpegDecoder<T>`). Not
-                // `Box<dyn Read + 'a>`, which names a region of the struct's)
-                let declared = &prog.structs[base as usize];
-                let regions = prog.adt_regions.get(&base);
-                // (index: the field's place among all variants' fields)
-                let owned = |f: Option<&(String, Ty, u32)>, index: usize| {
-                    f.is_some_and(|f| super::owned_param(prog, f.1, 0))
-                        && regions.and_then(|r| r.fields.get(index)).is_none_or(|slots| slots.iter().all(|&slot| slot >= crate::types::R_STATIC))
-                };
-                if prog.impls.contains(&(base, "Drop".to_string())) && has_refs(prog, t, 0)
-                    || sd.fields.iter().enumerate().any(|(i, f)| self.dropck(f.1, depth + 1) && !owned(declared.fields.get(i), i))
-                {
-                    return true;
-                }
-                let mut index = 0;
-                sd.variants.iter().enumerate().any(|(k, v)| v.fields.iter().enumerate().any(|(i, f)| {
-                    let at = index;
-                    index += 1;
-                    self.dropck(f.1, depth + 1) && !owned(declared.variants.get(k).and_then(|v| v.fields.get(i)), at)
-                }))
+                // (nor does a field that owns a 'static trait object: field_owns_static_object)
+                (prog.impls.contains(&(base, "Drop".to_string())) && has_refs(prog, t, 0))
+                    || sd.fields.iter().enumerate().any(|(i, f)| self.dropck(f.1, depth + 1) && !self.field_owns_static_object(base, None, i))
+                    || sd.variants.iter().enumerate().any(|(k, v)| {
+                        v.fields.iter().enumerate().any(|(i, f)| self.dropck(f.1, depth + 1) && !self.field_owns_static_object(base, Some(k), i))
+                    })
             }
             Ty::Box(i) | Ty::Array(i, _) => self.dropck(*i, depth + 1),
             // (a trait object's drop is not known: it may use all it borrows (`Box<dyn FnMut()>` of a closure that
@@ -4644,6 +4629,21 @@ impl Cx<'_> {
             Ty::Dyn(_) => true,
             _ => false,
         }
+    }
+
+    /// Whether a field (of a variant) of the struct base is declared to own a trait object with no lifetime,
+    /// `Option<Box<dyn Fn(u8) + Send>>`: the object is 'static there, whatever the struct's parameters borrow
+    /// (zune-jpeg's `JpegDecoder<T>`). Not `Box<dyn Read + 'a>`, which names a region of the struct's
+    #[cold]
+    fn field_owns_static_object(&self, base: u32, variant: Option<usize>, field: usize) -> bool {
+        let declared = &self.prog.structs[base as usize];
+        let (fields, before) = match variant {
+            Some(k) => (declared.variants.get(k).map(|v| &v.fields), declared.variants.iter().take(k).map(|v| v.fields.len()).sum()),
+            None => (Some(&declared.fields), 0),
+        };
+        fields.and_then(|fields| fields.get(field)).is_some_and(|f| super::owned_param(self.prog, f.1, 0))
+            && self.prog.adt_regions.get(&base).and_then(|r| r.fields.get(before + field))
+                .is_none_or(|slots| slots.iter().all(|&slot| slot >= crate::types::R_STATIC))
     }
 
     /// `*x` through an overloaded `Deref` with no `DerefMut` (`*rc`): what it reaches is shared, as through a `&`
