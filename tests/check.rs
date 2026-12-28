@@ -3996,6 +3996,34 @@ fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
 }
 
 #[test]
+fn callbacks_can_copy_fields_but_keep_borrows_of_the_cursor() {
+    let source = include_str!("acg/copied_cursor_field.rs");
+    let pair = source.replace("Option<Row<'a>>", "Option<(&'a str, u8)>")
+        .replace("Row { name, code: entry.meta.code }", "(name, entry.meta.code)")
+        .replace("row.name, row.code", "row.0, row.1");
+    let borrowed = source.replace("name: &'a str, code: u8", "name: &'a str, code: u8, extra: &'a u8")
+        .replace("Option<Row<'a>>", "Option<Row<'_>>")
+        .replace("code: entry.meta.code", "code: entry.meta.code, extra: &entry.count");
+    let deferred = source.replace("let out = entry.name.take().map(|name| Row { name, code: entry.meta.code });",
+        "let read = |name| Row { name, code: entry.count };")
+        .replace("\n        out", "\n        Some(read(\"deferred\"))");
+    for edition in [2018, 2021] {
+        let check = |s: &str| Session::new(Options { jobs: 1, edition, ..Options::default() }).check(s);
+        for s in [source, &pair] {
+            let ds = check(s);
+            assert!(ds.is_empty(), "edition {edition}: {ds:?}");
+        }
+        // Before disjoint capture, borrowing a field from the callback
+        // can already fail because the entire cursor would escape.
+        let ds = check(&borrowed);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506") || edition == 2018 && d.msg.contains("E0373")),
+            "edition {edition}: {ds:?}");
+        let ds = check(&deferred);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506")), "edition {edition}: {ds:?}");
+    }
+}
+
+#[test]
 fn owned_generic_results_keep_loans_in_the_referent() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for result in ["parse(r)", "parse(&x)", "let u = parse(r); u", "let u = parse(&x); u"] {
