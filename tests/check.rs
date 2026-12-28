@@ -16706,6 +16706,33 @@ fn recursive_box_assignments_point_to_unification() {
 }
 
 #[test]
+fn many_trait_inputs_preserve_open_impls_and_the_first_conflict() {
+    let header = "trait Conv<T> {} struct Reader; struct A;\n";
+    let mut many = String::new();
+    for i in 0..40 {
+        many.push_str(&format!("struct In{i}; impl Conv<In{i}> for Reader {{}}\n"));
+    }
+    let concrete = "impl Conv<A> for Reader {}\n";
+    let blanket = "trait Marker {} impl Marker for A {} impl<T: Marker> Conv<T> for Reader {}\n";
+    let check = |body: String| Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{header}{body}\nfn main() {{}}"));
+    let valid = check(format!("{many}{blanket}"));
+    assert!(valid.is_empty(), "{valid:?}");
+    // An open impl remains visible when the index is created, added
+    // afterwards or itself being checked against a concrete input.
+    for (body, line) in [
+        (format!("{blanket}{many}{concrete}"), 43),
+        (format!("{many}{blanket}{concrete}"), 43),
+        (format!("{many}{concrete}{blanket}"), 43),
+        (format!("{many}impl<T> Conv<A> for T {{}}\n{concrete}"), 43),
+        (format!("{many}impl Conv<In3> for Reader {{}}\nimpl Conv<In2> for Reader {{}}"), 42),
+        (format!("{many}type Alias = In3; impl Conv<Alias> for Reader {{}}"), 42),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains("conflicting implementations")), "{errors:?}");
+    }
+}
+
+#[test]
 fn auto_object_sets_and_blanket_conversions_check_for_overlap() {
     let check = |src: &str| Session::new(Options::default()).check(src);
     for src in [
