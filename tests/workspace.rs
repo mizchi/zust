@@ -828,6 +828,13 @@ pub use api::*;
     assert!(error.contains("no method named `explain`"), "{error}");
     build("use facade::Hint as _;").unwrap();
     assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
+    // Changing the dependency must invalidate the alias candidates.
+    std::fs::write(dir.join("facade.rs"), "pub mod empty {} // pub use detail::Explain as Advice;\n").unwrap();
+    let error = build("use facade::*;").unwrap_err();
+    assert!(error.contains("no method named `explain`"), "{error}");
+    std::fs::write(dir.join("facade.rs"), "pub use detail::Explain as Advice;\n").unwrap();
+    build("use facade::Advice;").unwrap();
+    assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
     let _ = std::fs::remove_dir_all(dir);
 }
 
