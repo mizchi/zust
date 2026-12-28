@@ -1722,8 +1722,20 @@ pub fn prune_cuts(its: &[StubItem], keep: &[bool]) -> Vec<(usize, usize)> {
     let mut out = vec![];
     let mut last = 0;
     for (k, it) in its.iter().enumerate() {
-        if keep.get(k).copied().unwrap_or(true) || it.is_use || it.start < last {
+        if it.start < last || it.is_use {
             continue;
+        }
+        if keep.get(k).copied().unwrap_or(true) {
+            // Only an inherent impl and a trait can have their members
+            // split out below the parent. An inherent impl with every
+            // member removed contributes nothing to a caller. Keep the
+            // complete line range for diagnostics, as for other cuts.
+            let empty = it.is_impl && its.get(k + 1).is_some_and(|m| m.parent == Some(k))
+                && its[k + 1..].iter().take_while(|m| m.parent == Some(k))
+                    .enumerate().all(|(i, _)| keep.get(k + 1 + i) == Some(&false));
+            if !empty {
+                continue;
+            }
         }
         out.push((it.start, it.end));
         last = it.end;
@@ -2157,6 +2169,30 @@ impl std::ops::Neg for X { type Output = X; }
 ");
         let open: Vec<Option<&str>> = assoc.iter().map(|it| it.open_trait.as_deref()).collect();
         assert_eq!(open, [None, None, Some("Nb"), None]);
+    }
+
+    #[test]
+    fn prune_unused_inherent_impls_but_keep_trait_definitions() {
+        let src = concat!(
+            "impl A {\n    pub fn a() {}\n    const K: usize = 1;\n}\n",
+            "impl B { pub fn b() {} }\n",
+            "trait C { fn c() {} }\n",
+            "impl C for A {}\n",
+        );
+        let full = items(src);
+        let encoded = encode_items(&full).unwrap();
+        for its in [full, decode_item_ranges(&encoded).unwrap()] {
+            let keep: Vec<_> = its.iter().map(|it| it.parent.is_none()).collect();
+            let out = prune(src, &its, &keep);
+            assert!(!out.contains("impl A") && !out.contains("impl B"), "{out}");
+            assert!(out.contains("trait C") && out.contains("impl C for A"), "{out}");
+            assert_eq!(out.lines().count(), src.lines().count());
+            let mut partial = keep.clone();
+            partial[2] = true;
+            let out = prune(src, &its, &partial);
+            assert!(out.contains("impl A") && out.contains("const K") && !out.contains("fn a"), "{out}");
+            assert_eq!(prune(src, &its, &[]), src);
+        }
     }
 
     /// An inherent impl's fns and consts are items of their own after it (StubItem::parent), the impl's identifiers
