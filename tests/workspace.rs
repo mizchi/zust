@@ -430,6 +430,55 @@ fn dependency_deny_warnings_does_not_deny_consumer_imports() {
 }
 
 #[test]
+fn registry_objects_follow_features_and_keep_editable_dependency_caches() {
+    use zustc::session::{read_workspace, Options, Session};
+    let dir = std::env::temp_dir().join(format!("zustc_registry_edits_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target");
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib fixed fixed.rs\nlib local local.rs\nlib bridge bridge.rs local\nbin app app.rs fixed bridge\n").unwrap();
+    std::fs::write(dir.join("fixed.rs"), r#"
+#[cfg(feature = "extra")]
+pub fn value() -> i32 { 10 }
+#[cfg(not(feature = "extra"))]
+pub fn value() -> i32 { 1 }
+"#).unwrap();
+    let local = dir.join("local.rs");
+    std::fs::write(&local, "pub fn value() -> i32 { 2 }\n").unwrap();
+    std::fs::write(dir.join("bridge.rs"), "pub fn pass() -> i32 { local::value() }\n").unwrap();
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", fixed::value() + bridge::pass()); }\n").unwrap();
+    let mut crates = read_workspace(&ws).unwrap();
+    for c in &mut crates {
+        c.shared = matches!(c.name.as_str(), "fixed" | "bridge");
+        // A lint cap alone does not make a local dependency immutable.
+        c.cap_lints = c.name == "local";
+    }
+    let build = |crates: &[_], expected: &str| {
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        let report = session.build_workspace(crates, &target).unwrap();
+        assert_eq!(run(&target.join("app"), &dir, 0).0, expected);
+        report
+    };
+    build(&crates, "3\n");
+    assert!(target.join("fixed.o").is_file());
+    assert!(target.join("fixed.fp").is_file());
+    for suffix in ["pspec", "prog", "front-deps", "sum-keys"] {
+        assert!(!target.join(format!("fixed.{suffix}")).exists(), "{suffix}");
+    }
+    assert!(target.join("bridge.pspec").is_file());
+    assert!(target.join("local.pspec").is_file());
+    let fresh = build(&crates, "3\n");
+    assert_eq!(fresh.objects_written, 0);
+    assert_eq!(fresh.linked, 0);
+    crates[0].features.push("extra".to_owned());
+    build(&crates, "12\n");
+    std::fs::write(&local, "pub fn value() -> i32 { 7 }\n").unwrap();
+    build(&crates, "17\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn workspace_matches_rustc_and_rebuilds_incrementally() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
