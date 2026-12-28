@@ -466,6 +466,21 @@ mod p_s3 {
     impl Two<{ 2 }, { 1 + { 3 } }> for S { fn two() -> i32 { fn b() -> S { Self(5) } b().0 } }
     pub fn main() { println!("{:?} {:?} {}", S::a(), <S as Made<2>>::made(), <S as Two<2, 4>>::two()); }
 }
+mod p_s4 {
+    // (const arguments in braces in the heads of a fn's structs and enums)
+    trait At<const N: usize> { fn at(&self) -> usize { N } }
+    struct S;
+    impl At<{ 5 }> for S {}
+    pub fn main() {
+        struct W<const N: usize = { 1 + 2 }>(i32);
+        impl<const N: usize> W<N> { fn n(&self) -> usize { N + self.0 as usize } }
+        struct H<T: At<{ 5 }>> { t: T }
+        impl<T> H<T> where T: At<{ 5 }>, { fn g(&self) -> usize { self.t.at() } }
+        enum E<T> where T: At<{ 5 }>, { A(T), B }
+        fn f(w: W) -> usize { w.n() }
+        println!("{} {} {}", f(W(10)), H { t: S }.g(), [E::A(S), E::B].iter().map(|e| if let E::A(s) = e { s.at() } else { 1 }).sum::<usize>());
+    }
+}
 fn main() {
     p_closure_param::main();
     p_field::main();
@@ -522,4 +537,5 @@ fn main() {
     p_q1::main();
     p_s2::main();
     p_s3::main();
+    p_s4::main();
 }

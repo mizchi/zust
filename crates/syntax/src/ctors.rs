@@ -88,11 +88,11 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
                 k = j;
                 continue;
             }
-            while j < toks.len() && !is_sym(j, b'{') {
-                j += 1;
-            }
-            if j >= toks.len() {
-                break;
+            // (past the braces of const arguments, `enum E<T> where T: Tr<{ 5 }>, { A(T) }`)
+            j = declaration_end(j, s, toks);
+            if j >= toks.len() || !is_sym(j, b'{') {
+                k = j;
+                continue;
             }
             let end = count(j).1;
             defs.push((j, end));

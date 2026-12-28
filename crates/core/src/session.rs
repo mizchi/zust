@@ -21803,10 +21803,16 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
     /// the tokens of the variant names of the enum whose name is token `at`
     fn variants_at(&self, at: usize, hi: usize) -> Vec<usize> {
         let mut out = vec![];
-        let mut k = at + 1;
-        while k < hi && self.t(k) != b"{" {
-            if matches!(self.t(k), b"(" | b"[" | b";") {
-                return out;
+        let (mut k, mut angles) = (at + 1, 0i32);
+        // (the body's `{`, not a const argument's, `enum E<T: Tr<{ 5 }>> { .. }`)
+        while k < hi {
+            match self.t(k) {
+                b"<" => angles += 1,
+                b">" if self.t(k - 1) != b"-" => angles -= 1,
+                b"{" if angles <= 0 => break,
+                b"(" | b"[" | b"{" if self.close[k] != usize::MAX => k = self.close[k],
+                b"(" | b"[" | b"{" | b";" => return out,
+                _ => {}
             }
             k += 1;
         }
@@ -22055,6 +22061,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                     d -= 1;
                 }
                 b")" | b"]" => d -= 1,
+                b"{" if close[k] != usize::MAX => k = close[k],
                 b"," if d == 0 => {
                     start = true;
                     k += 1;
@@ -22123,9 +22130,13 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 let mut consts = if body == 1 { vec![] } else { cx.consts.clone() };
                 consts.extend((lt + 1..j).filter(|&i| t(i - 1) == b"const" && own.contains(&t(i))).map(t));
                 // (the item's extent: its body's brace, or its `;`)
-                let mut open = usize::MAX;
+                // (past the braces of const arguments, `impl Tr<{ 0 }> for S {`; a `<` of a value may be a comparison)
+                let (mut open, mut angles) = (usize::MAX, 0i32);
                 while j < hi {
                     match t(j) {
+                        b"<" if kind != "value" => angles += 1,
+                        b">" if kind != "value" && t(j - 1) != b"-" => angles -= 1,
+                        b"{" if angles > 0 && close[j] != usize::MAX => j = close[j],
                         b"{" => {
                             open = j;
                             break;

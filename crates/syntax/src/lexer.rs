@@ -6275,10 +6275,7 @@ fn enum_variant_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usiz
     let mut k = 0;
     while k + 1 < toks.len() {
         if is_id(k, b"enum") && toks[k + 1].0 == 0 {
-            let mut j = k + 2;
-            while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
-                j += 1;
-            }
+            let j = body_open(s, toks, k + 2, toks.len());
             if j < toks.len() && is_sym(j, b'{') {
                 let mut d = 0i32;
                 let mut expect = true;
@@ -6308,6 +6305,26 @@ fn enum_variant_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usiz
         k += 1;
     }
     variant_toks
+}
+
+/// The `{` of the body of the item whose head goes on at token k, or its `;`, or end: past the braces of the head's
+/// const arguments, `impl Tr<{ 0 }> for S {`
+fn body_open(s: &[u8], toks: &[(u8, usize, usize)], mut k: usize, end: usize) -> usize {
+    let mut depth = 0i32;
+    while k < end {
+        if toks[k].0 == 1 {
+            match s[toks[k].1] {
+                b'{' | b';' if depth <= 0 => break,
+                b'<' | b'(' | b'[' => depth += 1,
+                b'>' if s[toks[k].1 - 1] == b'-' => {}
+                b'>' | b')' | b']' => depth -= 1,
+                b'{' => k = brace_close(s, toks, k),
+                _ => {}
+            }
+        }
+        k += 1;
+    }
+    k.min(end)
 }
 
 /// The token of the `}` that closes the `{` at token k (the last token when it is not closed)
@@ -6654,9 +6671,9 @@ fn hoist_parts_at(
                 let semi_only = matches!(t, b"const" | b"static" | b"type" | b"use");
                 let mut j = ik + 1;
                 let mut d = 0i32;
-                // (an impl's / a trait's head may hold a block in its generic arguments, `impl Tr<S, {1}> for S {`:
-                // its body is the `{` outside `<..>`, as below)
-                let angled = matches!(t, b"impl" | b"trait");
+                // (a head may hold a block in its generic arguments, `impl Tr<S, {1}> for S {`: its body is the `{`
+                // outside `<..>`, as below)
+                let angled = !semi_only;
                 let mut ang = 0i32;
                 while j < toks.len() {
                     if angled && d == 0 && is_sym(j, b"<") {
@@ -6700,8 +6717,9 @@ fn hoist_parts_at(
                 let semi_only = matches!(t, b"static" | b"type" | b"use") || (t == b"const" && !matches!(tok(ik + 1), b"fn" | b"unsafe" | b"extern" | b"async"));
                 // (an impl's / a trait's head may hold a block in its generic arguments, `impl Tr<{ N }> for S {`
                 // (zerocopy's `HasField<C, f, { ID }, { ident_id!(f) }>`, #374): its body is the `{` outside `<..>`)
-                // (a fn's signature too, `fn h() -> Result<ArrayVec<F, { N }>, E> { .. }` (naga))
-                let angled = matches!(t, b"impl" | b"trait" | b"fn");
+                // (a fn's signature too, `fn h() -> Result<ArrayVec<F, { N }>, E> { .. }` (naga), and a struct's or an
+                // enum's, `struct W<const N: usize = { 1 + 2 }>(i32);`)
+                let angled = !semi_only;
                 let mut ang = 0i32;
                 while j < toks.len() {
                     if toks[j].0 == 1 {
@@ -7570,19 +7588,7 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
         match tok(k) {
             // (`impl` begins an item after another one, an attribute or `unsafe`: elsewhere it is a type, `-> impl Tr`)
             word @ (b"impl" | b"trait") if word == b"trait" || [b"{", b"}", b";", b"]"].iter().any(|c| sym(k - 1, *c)) || tok(k - 1) == b"unsafe" => {
-                // (to its body's `{`, past those of const arguments, `impl Tr<{ 0 }> for S {`)
-                let mut depth = 0i32;
-                while k < item.1 && !(depth == 0 && sym(k, b"{")) {
-                    match tok(k)[0] {
-                        b'<' | b'(' | b'[' => depth += 1,
-                        b'>' if !sym(k - 1, b"-") => depth -= 1,
-                        b')' | b']' => depth -= 1,
-                        b'{' => k = brace_close(s, toks, k),
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                k = brace_close(s, toks, k);
+                k = brace_close(s, toks, body_open(s, toks, k, item.1));
             }
             b"Self" => {
                 // (a value where the tokens around it say so: a type is never before a `(`)
@@ -11390,10 +11396,7 @@ fn rename_module_collisions_pass(
     let mut k = 0;
     while k + 1 < toks.len() {
         if is_id(k, b"enum") && toks[k + 1].0 == 0 {
-            let mut j = k + 2;
-            while j < toks.len() && !is_sym(j, b'{') && !is_sym(j, b';') {
-                j += 1;
-            }
+            let j = body_open(s, &toks, k + 2, toks.len());
             if j < toks.len() && is_sym(j, b'{') {
                 let first_variant = variant_toks.len();
                 let mut d = 0i32;
