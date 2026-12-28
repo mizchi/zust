@@ -21319,13 +21319,21 @@ impl Cx<'_> {
     fn declared_type_bounds(&self, ty: Ty) -> Option<&[String]> {
         match ty {
             Ty::Param(index) => Some(&self.prog.sigs.get(self.root as usize)?.generics.get(index as usize)?.1),
-            Ty::Assoc(projection) => self.declared_type_bounds(projection.base)?.iter().find_map(|bound| {
-                let head = bound.split('<').next().unwrap_or(bound).trim();
-                self.prog.assoc_bounds_of(head, &projection.name).or_else(|| {
-                    let (_, short) = head.rsplit_once("::")?;
-                    self.prog.assoc_bounds_of(short, &projection.name)
-                }).map(Vec::as_slice)
-            }),
+            Ty::Assoc(projection) => {
+                let (name, owner) = crate::ast_types::split_trait_assoc(&projection.name);
+                // A qualified projection names its declaring trait. A different
+                // bound on the same base can have an unrelated member of this name.
+                if let Some(owner) = owner {
+                    return self.prog.assoc_bounds_of(owner, name).map(Vec::as_slice);
+                }
+                self.declared_type_bounds(projection.base)?.iter().find_map(|bound| {
+                    let head = bound.split('<').next().unwrap_or(bound).trim();
+                    self.prog.assoc_bounds_of(head, name).or_else(|| {
+                        let (_, short) = head.rsplit_once("::")?;
+                        self.prog.assoc_bounds_of(short, name)
+                    }).map(Vec::as_slice)
+                })
+            }
             _ => None,
         }
     }
