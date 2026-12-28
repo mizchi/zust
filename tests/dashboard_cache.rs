@@ -906,6 +906,49 @@ fn main() { println!("{}", value()); }
 }
 
 #[test]
+fn workspace_declaration_checks_keep_headers_separate_from_body_errors() {
+    let dir = scratch("workspace-declaration-checks");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 9;\n").unwrap();
+    let source = r#"trait Marker {}
+struct Good;
+impl Marker for Good {}
+struct Wrap<T: Marker = Good>(T);
+trait Get { type Value; }
+impl Get for Good { type Value = u32; }
+fn main() { let x: u32 = dep::N + 1; println!("{}", x); }
+"#;
+    let run = |src: &str, reused: bool, error: &str| {
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(trace.contains("program: reused declaration checks"), reused, "{src}: {trace}");
+        assert_eq!(result.status.success(), error.is_empty(), "{trace}");
+        assert!(trace.contains(error), "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "-j", "1", "--no-cache"]);
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    run(source, false, "");
+    run(&source.replace("+ 1", "- 1"), true, "");
+    run(&source.replace("dep::N + 1", "false"), true, "mismatched types");
+    run(&source.replace("= Good>", "= u32>"), false, "E0277");
+    run(&source.replace("impl Marker for Good {}", ""), false, "E0277");
+    run(&source.replace("type Value = u32;", ""), false, "E0046");
+    run(&source.replace("fn main()", "fn main() /* { */"), false, "");
+    run(&source.replace("fn main()", "fn main() /* { */").replace("+ 1", "- 1"), false, "");
+    run(&source.replace("type Value =", "/* marker */ type Value ="), false, "");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn workspace_impl_members_revalidate_owners_declarations_and_cycles() {
     let dir = scratch("workspace-impl-members");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();

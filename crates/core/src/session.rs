@@ -5155,9 +5155,16 @@ impl Session {
         {
             return Err(error);
         }
-        if !prog.tdb.user.is_empty() || has_impl && (memchr::memmem::find(src0.as_bytes(), b"Iterator").is_some()
-            || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some())
-        {
+        let required_members = !prog.tdb.user.is_empty() || has_impl && (memchr::memmem::find(src0.as_bytes(), b"Iterator").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some());
+        let bounds_key = disk_key.zip(members_key)
+            .filter(|_| user == user_src && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_none())
+            .map(|keys| declaration_checks_key(keys, &src, &items[..user], &sums[..user], &ext_items, required_members));
+        let bounds_checked = bounds_key.is_some_and(|key| self.get_bytes(key) == Some(b"ok"));
+        if bounds_checked && std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
+            eprintln!("program: reused declaration checks");
+        }
+        if !bounds_checked && required_members {
             check_required_trait_members(Some(&prog), &src, &items[..user_src], &sums[..user_src], &ext_items)?;
         }
         if cfg.test_harness {
@@ -6324,7 +6331,7 @@ impl Session {
         // `struct Hoge<K> { s: S<K> }` with `struct S<T: Tr>`)
         // (only when one of them has a bounded parameter)
         // (or a trait of the program's with a bounded parameter: `trait Getter<T: Clone2>`)
-        if sums[..user.min(sums.len())].iter().any(|s| !s.adt_bounds.is_empty() || (s.trait_decl.is_some() && s.trait_generics.iter().any(|g| !g.0.starts_with('#') && g.0 != "Self" && !g.1.is_empty()))) {
+        if !bounds_checked && sums[..user.min(sums.len())].iter().any(|s| !s.adt_bounds.is_empty() || (s.trait_decl.is_some() && s.trait_generics.iter().any(|g| !g.0.starts_with('#') && g.0 != "Self" && !g.1.is_empty()))) {
             if let Some(e) = wf_error(&prog, &sums, &src, &items, user, &ext_items) {
                 return Err(e);
             }
@@ -6351,8 +6358,13 @@ impl Session {
         if let Some(e) = qpath_bound_error(&prog, &sums, &src, &items, user, &ext_items) {
             return Err(e);
         }
-        if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
-            return Err(e);
+        if !bounds_checked {
+            if let Some(e) = impl_proj_wf_error(&sums, &src, &items, user) {
+                return Err(e);
+            }
+            if let Some(key) = bounds_key {
+                self.put(key, b"ok".to_vec());
+            }
         }
         if let Some(e) = adt_proj_wf_error(&src, &items, user.min(sums.len()), &ext_items) {
             return Err(e);
@@ -28706,10 +28718,43 @@ struct MemberChecks<'a> {
     traits: Option<TraitMembers<'a>>,
 }
 
+// The program key covers the summaries, owners, item kinds and options.
+// member_source_key covers all raw impl and trait text. Include the remaining
+// declarations read by wf_error, plus the dependency boundary and the switch
+// for checking required members. Body checks have their own inputs.
+fn declaration_checks_key(keys: (Key, Key), src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool], required: bool) -> Key {
+    let mut h = KeyHasher::new();
+    h.add("declaration checks 1");
+    h.add(&(keys, required));
+    h.add(ext);
+    for (i, item) in items.iter().enumerate() {
+        if item.kind != ItemKind::Normal {
+            continue;
+        }
+        let sm = &sums[i];
+        // Of dependencies, wf_error also reads defaults and supertraits.
+        if ext.get(i) == Some(&true) && sm.adt_defaults.is_empty() && sm.trait_decl.is_none() {
+            continue;
+        }
+        let mut text = &src[item.start..item.end];
+        // A free function is checked up to the first brace, both before
+        // and after blanking comments. Retain ambiguous headers in full.
+        if sm.fns.len() == 1 && sm.impl_self_ty.is_none() && sm.trait_decl.is_none()
+            && sm.structs.is_empty() && sm.enums.is_empty()
+            && let Some((head, _)) = text.split_once('{') && !head.contains('/')
+        {
+            text = &text[..head.len() + 1];
+        }
+        h.add(&i);
+        h.add(text);
+    }
+    h.finish()
+}
+
 fn member_source_key(compiler: Key, src: &str, items: &[SrcItem]) -> Key {
     use crate::lexer::ItemKind as K;
     let mut h = KeyHasher::new();
-    h.add("associated names and projection cycles 1");
+    h.add("associated names and projection cycles 2");
     h.add(&compiler);
     for (i, it) in items.iter().enumerate() {
         let (tag, owner) = match it.kind {
@@ -28722,6 +28767,11 @@ fn member_source_key(compiler: Key, src: &str, items: &[SrcItem]) -> Key {
         // Item order, adjacency and ownership matter. Keep the raw text
         // too since some checks read whitespace and attributes directly.
         h.add(&(i, tag, owner));
+        // impl_proj_wf_error reads the entire span from the header
+        // through its last contiguous member, including comments between.
+        if matches!(it.kind, K::ImplMember(_)) && i != 0 {
+            h.add(src.get(items[i - 1].end..it.start).unwrap_or(""));
+        }
         h.add(&src[it.start..it.end]);
     }
     h.finish()
