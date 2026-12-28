@@ -2259,14 +2259,7 @@ impl<T: Clone> Vec<T> {
         self.push(value);
     }
     pub fn fill(&mut self, value: T) {
-        let mut i = 0;
-        while i < self.len {
-            unsafe {
-                __exr_drop_in_place(self.ptr.add(i));
-                self.ptr.add(i).write(<T as Clone>::clone(&value));
-            }
-            i += 1;
-        }
+        __exr_slice_fill(self.as_mut_slice(), value);
     }
     pub fn to_vec(&self) -> Vec<T> {
         __exr_slice_to_vec(self.as_slice())
@@ -3884,15 +3877,22 @@ fn __exr_slice_fill_with<T, F: FnMut() -> T>(s: &mut [T], mut make: F) {
         *value = make();
     }
 }
+// (std's: a clone in each element but the last, which takes x itself)
 fn __exr_slice_fill<T: Clone>(s: &mut [T], x: T) {
     let n = s.len();
+    if n == 0 {
+        return;
+    }
     let p = s.as_mut_ptr();
-    let mut i = 0;
+    let mut i = 1;
     while i < n {
         unsafe {
-            *p.add(i) = x.clone();
+            *p.add(i - 1) = <T as Clone>::clone(&x);
         }
         i += 1;
+    }
+    unsafe {
+        *p.add(n - 1) = x;
     }
 }
 // (`s.copy_within(src, dest)`: the range's elements to dest, as memmove, so the two may overlap; std's panics for a

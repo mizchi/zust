@@ -1735,7 +1735,7 @@ impl Cx<'_> {
         let Ty::Struct(s) = t else { return Ok(()) };
         // (first its own `impl Drop`, with `&mut self` the (data, metadata) pair, then its fields)
         if self.prog.drop_impls.contains(&self.prog.base_of(s)) {
-            if let Some(m) = self.prog.method(s, "drop") {
+            if let Some(m) = self.prog.std_method(s, "drop") {
                 let recv = [Ty::Ref(true, intern(t))];
                 let mut fid = m;
                 let ms = &self.prog.sigs[m as usize];
@@ -5767,7 +5767,7 @@ impl Cx<'_> {
             Ty::Struct(sid) => {
                 // 先に `impl Drop` の drop(&mut self)、それからフィールド
                 if self.prog.drop_impls.contains(&self.prog.base_of(sid)) {
-                    if let Some(m) = self.prog.method(sid, "drop") {
+                    if let Some(m) = self.prog.std_method(sid, "drop") {
                         let recv = [Ty::Ref(true, intern(t))];
                         let mut fid = m;
                         let ms = &self.prog.sigs[m as usize];

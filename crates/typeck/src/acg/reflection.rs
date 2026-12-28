@@ -76,8 +76,9 @@ impl Cx<'_> {
 
     fn reflected_item(&self, name: &str, depth: usize) -> String {
         if let Some((_, owner)) = self.prog.type_name_owners.iter().find(|(n, _)| n == name) {
-            return format!("{}::{name}", self.reflected_fn(*owner, depth + 1));
+            return format!("{}::{}", self.reflected_fn(*owner, depth + 1), crate::traits::unhoisted(name));
         }
+        let name = crate::traits::unhoisted(name);
         self.prog
             .type_name_crate
             .as_ref()

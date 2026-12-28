@@ -1427,7 +1427,7 @@ impl<'p> Solver<'p> {
                     let Some(&cid) = self.prog.closure_of_struct.get(&b) else {
                         // A call through Deref<Target = dyn Fn(T)> constrains the
                         // receiver's T even before its initializer has a concrete type.
-                        let d = self.prog.method(b, "deref")?;
+                        let d = self.prog.std_method(b, "deref")?;
                         let sig = &self.prog.sigs[d as usize];
                         let Ty::Ref(false, target @ Ty::Dyn(_)) = sig.ret else { return None };
                         if sig.impl_trait.as_deref()?.rsplit("::").next()? != "Deref" { return None; }
@@ -1775,7 +1775,7 @@ impl<'p> Solver<'p> {
         let receiver = Ty::Struct(prog.instantiate(base, parameters).ok()?);
         let iter = prog.std_into_iter_assoc(receiver, "IntoIter")?;
         if iter == receiver {
-            let next = &prog.sigs[prog.method(base, "next")? as usize];
+            let next = &prog.sigs[prog.std_method(base, "next")? as usize];
             let blanket_iterator = next.impl_trait.as_deref() == Some("Iterator")
                 && !prog.user_traits.contains("Iterator")
                 && next.self_ty.is_some_and(|ty| {
@@ -3385,7 +3385,7 @@ impl<'p> Solver<'p> {
             return self.with(Shape::Slc(*element));
         }
         // (a type with a Deref impl, `*b` of a `Ref<T>`: its target, as field_at takes it (`let p; p = &*b;`))
-        let d = self.prog.method(sid, "deref");
+        let d = self.prog.std_method(sid, "deref");
         match d.map(|d| self.prog.sigs[d as usize].ret) {
             Some(Ty::Ref(_, t)) if !self.prog.has_param(*t) && *t != Ty::Struct(sid) => self.known(*t),
             // (a target that names the impl's parameters, `impl<A: Array> Deref for SmallVec<A> { type Target =
@@ -3468,7 +3468,7 @@ impl<'p> Solver<'p> {
         match self.prog.field(b, name).filter(|_| self.prog.inaccessible_field(b, name, None).is_none()) {
             Some((ft, _)) => (self.field_var(ft, &vars), self.prog.field_path(b, name)),
             // (フィールドがなく Deref を実装した型 (`self.prog` で self: &Inf → Solver): deref の先のフィールド)
-            None => match self.prog.method(sid, "deref").map(|d| (d, self.prog.sigs[d as usize].ret)) {
+            None => match self.prog.std_method(sid, "deref").map(|d| (d, self.prog.sigs[d as usize].ret)) {
                 // (not to itself: `impl Deref for Foo { type Target = Foo }` would never end)
                 Some((_, Ty::Ref(_, t))) if depth < 128 && !self.prog.has_param(*t) && !matches!(t, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) && *t != Ty::Struct(sid) => {
                     let k = self.known(*t);

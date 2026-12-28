@@ -27680,3 +27680,79 @@ fn main() {}
         assert!(errors.len() == 1 && errors[0].msg.contains("E0596") && errors[0].line == line, "{source}\n{errors:?}");
     }
 }
+
+/// What std calls by a trait's name (an operator, a `for`, a derive, a collection, `Tr::m(..)`, a bound) is the
+/// trait's method, whatever inherent method or method of another trait of that name the type has; `w.m(..)` is the
+/// type's own; and a type with only such a method has no impl of std's trait (the programs that are run: tests/acg's
+/// std_method_beside_*_namesake, std_operator_beside_namesake and own_method_beside_std_impl)
+#[test]
+fn a_method_of_a_std_trait_is_not_taken_for_the_types_other_method_of_the_name() {
+    // (each: the body of a type W's inherent impl, the items beside it, and main's statement, an error by its code)
+    let operators = [
+        ("add", "+", "Add"), ("sub", "-", "Sub"), ("mul", "*", "Mul"), ("div", "/", "Div"), ("rem", "%", "Rem"), ("bitand", "&", "BitAnd"),
+        ("bitor", "|", "BitOr"), ("bitxor", "^", "BitXor"), ("shl", "<<", "Shl"), ("shr", ">>", "Shr"),
+    ];
+    let mut programs: Vec<(String, String, String, &str)> = vec![];
+    for (method, symbol, _) in operators {
+        programs.push((format!("fn {method}(self, o: W) -> u8 {{ 9 }}"), String::new(), format!("let _ = W(1) {symbol} W(2);"), ""));
+        programs.push((format!("fn {method}_assign(&mut self, o: W) {{}}"), String::new(), format!("let mut x = W(1); x {symbol}= W(2);"), ""));
+    }
+    for (inherent, items, statement, message) in [
+        ("fn neg(self) -> u8 { 9 }", "", "let _ = -W(1);", ""),
+        ("fn not(self) -> u8 { 9 }", "", "let _ = !W(1);", ""),
+        ("fn deref(&self) -> &i32 { &self.0 }", "", "let _ = *W(1);", "type `W` cannot be dereferenced"),
+        ("fn deref(&self) -> &i32 { &self.0 }", "", "let w = W(1); let _ = *w;", "type `W` cannot be dereferenced"),
+        ("fn index(&self, i: usize) -> &i32 { &self.0 }", "", "let _ = W(1)[0];", ""),
+        ("fn eq(&self, o: &W) -> bool { true }", "", "let _ = W(1) == W(2);", ""),
+        ("fn cmp(&self, o: &W) -> std::cmp::Ordering { std::cmp::Ordering::Less }", "", "vec![W(1)].sort();", ""),
+        ("fn clone(&self) -> W { W(1) }", "", "let _ = vec![W(1); 3];", "the trait bound `W: Clone` is not satisfied"),
+        ("fn clone(&self) -> W { W(1) }", "#[derive(Clone)] struct S { a: W }", "", ""),
+        ("fn clone(&self) -> W { W(1) }", "", "let v = Some(W(1)); let _ = v.clone();", "the method `clone` exists for enum `Option<W>`"),
+        ("fn default() -> W { W(1) }", "#[derive(Default)] struct S { a: W }", "", ""),
+        ("fn from(x: i32) -> W { W(x) }", "fn f() -> Result<(), W> { Err(1)?; Ok(()) }", "", ""),
+        ("fn next(&mut self) -> Option<i32> { None }", "", "for x in W(1) {}", "`W` is not an iterator"),
+        ("fn into_iter(self) -> std::ops::Range<i32> { 0..1 }", "", "for x in W(1) {}", "`W` is not an iterator"),
+        ("fn iter(&self) -> std::ops::Range<i32> { 0..1 }", "", "for x in &W(1) {}", "`&W` is not an iterator"),
+        ("fn iter_mut(&mut self) -> std::ops::Range<i32> { 0..1 }", "", "let mut w = W(1); for x in &mut w {}", "`&mut W` is not an iterator"),
+        ("fn into_iter(self) -> std::ops::Range<i32> { 0..1 }", "", "let _ = (0..1).zip(W(1));", "the trait bound `W: Iterator` is not satisfied"),
+        ("fn write_str(&mut self, x: &str) -> std::fmt::Result { Ok(()) }", "", "use std::fmt::Write; let mut w = W(1); write!(w, \"{}\", 1);", ""),
+        ("", "", "let _ = vec![W(1); 3];", "the trait bound `W: Clone` is not satisfied"),
+        ("", "fn f<T>(t: T) -> Vec<T> { vec![t; 3] }", "f(1);", "the trait bound `T#: Clone` is not satisfied"),
+        ("", "struct S<T>(T); impl<T: std::fmt::Debug> S<T> { fn c(self) -> Vec<Option<T>> { vec![Some(self.0); 2] } }", "S(1).c();", "the trait bound `Option<T#>: Clone` is not satisfied"),
+    ] {
+        programs.push((inherent.into(), items.into(), statement.into(), message));
+    }
+    for (inherent, items, statement, message) in programs {
+        let source = format!("#![allow(warnings)]\nstruct W(i32);\nimpl W {{ {inherent} }}\n{items}\nfn main() {{ {statement} }}\n");
+        let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source);
+        assert!(errors.len() == 1 && matches!(errors[0].line, 4 | 5) && errors[0].msg.contains(message), "{source}\n{errors:?}");
+    }
+    // (`vec![x; n]` of a parameter whose bounds, or a where clause, give Clone)
+    let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(r#"trait Dup: Clone {}
+impl Dup for i32 {}
+fn a<T: Dup>(t: T) -> Vec<T> { vec![t; 3] }
+fn b<T>(t: T) -> Vec<T> where Option<T>: Clone { let v = vec![Some(t); 1]; v.into_iter().flatten().collect() }
+fn c<I: Iterator>(mut i: I) -> Vec<I::Item> where I::Item: Clone { let x = i.next().unwrap(); vec![x; 2] }
+fn d<T>(t: &T) -> Vec<&T> { vec![t; 2] }
+fn e<F: Fn() -> i32 + Clone>(f: F) -> Vec<F> { vec![f; 2] }
+fn f<T: Copy>(t: T) -> Vec<(T, i32)> { vec![(t, 1); 2] }
+fn main() { a(1); b(1); c([1].into_iter()); d(&1); e(|| 1); f(1); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A type of a fn body is moved out with the attributes on its line, and its Debug and type_name have its written name
+/// where several bodies have a type of the name (tests/acg/derived_types_of_fn_bodies)
+#[test]
+fn a_derived_type_of_a_fn_body_keeps_its_name() {
+    for (body, line) in [
+        ("    #[derive(Debug)] struct S { a: i32 }\n    println!(\"{:?}\", S { a: 3 });\n", 0),
+        ("    #[derive(Debug, Clone)] #[allow(dead_code)] enum E { A, B(u8) }\n    println!(\"{:?}\", E::A.clone());\n", 0),
+        ("    #[inline] fn h() -> i32 { 1 }\n    h();\n", 0),
+        ("    #[derive(Debug)] struct S { a: i32 }\n    println!(\"{:?}\", S { b: 3 });\n", 3),
+    ] {
+        let source = format!("fn main() {{\n{body}}}\n");
+        let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source);
+        assert!(errors.len() == usize::from(line > 0) && errors.first().is_none_or(|e| e.line == line), "{source}\n{errors:?}");
+    }
+}

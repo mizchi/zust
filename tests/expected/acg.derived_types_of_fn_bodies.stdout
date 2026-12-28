@@ -1,0 +1,46 @@
+-- a
+S { a: 1 }
+S
+S { a: 1 }
+-- b
+S { a: 1 }
+S { a: 1 }
+-- c
+S { a: 1 }
+S(1) A B(S(2))
+S
+-- f2
+S { a: 3 }
+-- f5
+x
+S { a: 3 }
+-- g3
+S { a: 3 }
+-- a1
+Conf { name: "a", n: Some(1) } Conf {
+    name: "",
+    n: None,
+} true
+Conf
+[A, B { x: 1 }, C(1, 2)] Some(C(1, 2))
+Conf
+-- a2
+B { a: A(8) } 8 9 X 3
+-- a3
+S { a: 1 } S("x") S
+S(1)
+-- a4
+Foo { v: 1 } Bar { v: 1 } Tmp(2) Tmp(2)
+-- a5
+Wrap { inner: 1 } Wrap(1) P(1)
+-- a6
+Item { i: 0 }
+Item('a')
+Item { i: 1 }
+M
+M { z: 0 } 1
+-- a7
+A { x: 1 } B C D
+-- a8
+Ok(1) Err(Bad("x"))
+Bad

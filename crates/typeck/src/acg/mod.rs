@@ -8519,7 +8519,7 @@ impl Cx<'_> {
                         // `Deref` is found (`v[0].f` with `Output = MyPtr<Foo>`))
                         // (of the program's own types: the prelude's (`Vec`) are read where they are lowered)
                         Ty::Struct(sid) if self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i < self.prog.prelude_from) => {
-                            let id = self.prog.method(sid, "index")?;
+                            let id = self.prog.std_method(sid, "index")?;
                             // (not where it has several (`Index<usize>` and `Index<&str>`): which one the index takes is
                             // not known here)
                             let gname = &self.prog.names[id as usize];
@@ -9060,6 +9060,12 @@ impl Cx<'_> {
                 return None;
             }
             let i = self.overload_for_exact_self(by_ty(t, &m)?, t);
+            // (`<W as ToString>::to_string(&w)` of a W that is ToString by its Display: no fn of W's own of the name)
+            if let [.., tr, _] = p.segs.as_slice()
+                && self.prog.std_path_beside_namesake(&tr.name, &m) && !self.prog.may_be_std_method(i, &m)
+            {
+                return None;
+            }
             return Some((i, &self.prog.sigs[i as usize]));
         }
         // (`T::A::m(..)`: a fn of the associated type A of the type parameter T; or of Self's, in an impl,
@@ -9482,9 +9488,10 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
         prog.user_traits.contains(bound.split('<').next().unwrap_or(bound).trim())
     }));
     // (or a Display or Debug bound: `self.0.fmt(f)` of a `D: Debug` field calls the bound's fmt, whatever the instance's
-    // type also implements (fmt_method, #1339))
+    // type also implements (fmt_method, #1339); or a Write bound: `write!(w, ..)` of a `w: &mut W` is the bound's
+    // write_fmt, not an inherent one of the instance's type)
     let fmt_bound = || rs.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
-        matches!(bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next(), Some("Display" | "Debug"))
+        matches!(bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next(), Some("Display" | "Debug" | "Write" | "__FWr"))
     }));
     let into_bound = || rs.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
         bound.split_once('<').is_some_and(|(name, _)| name.trim().rsplit("::").next() == Some("Into"))

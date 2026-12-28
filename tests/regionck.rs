@@ -674,7 +674,7 @@ fn main() {}
     let inherent = base.replace("impl Deref for Text {
     type Target = str;", "impl Text {");
     let errors = check(&format!("{inherent}fn bytes(owner: &Owner) -> usize {{ owner.text.len() }}"));
-    assert!(errors.iter().any(|(_, error)| error.contains("no method `len`")), "{errors:?}");
+    assert!(errors.iter().any(|(_, error)| error.contains("no method named `len` found")), "{errors:?}");
 
     for (source, message) in [
         ("fn bytes(text: Box<Text>) -> &'static [u8] { text.as_bytes() }", "cannot return value referencing local variable"),

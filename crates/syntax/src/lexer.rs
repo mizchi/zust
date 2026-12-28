@@ -4557,6 +4557,31 @@ fn hoist_kws(c: u8) -> &'static [&'static str] {
     }
 }
 
+/// Whether an item's keyword (hoist_kws) starts a line's rest t, after attributes on the same line too:
+/// `#[inline] fn f() {}`, `#[derive(Debug)] struct S;`
+#[inline]
+fn starts_item(t: &str) -> bool {
+    match t.as_bytes().first() {
+        Some(b'#') => attributed_item(t),
+        Some(&c) => hoist_kws(c).iter().any(|k| t.starts_with(k)),
+        None => false,
+    }
+}
+
+/// starts_item of a rest that starts with an attribute
+fn attributed_item(mut t: &str) -> bool {
+    while let Some(rest) = t.strip_prefix('#').and_then(|rest| rest.trim_start_matches([' ', '\t']).strip_prefix('[')) {
+        let Some(end) = rest.find(']') else { return false };
+        // (an attribute with a string or brackets in it (`#[doc = "]"]`) is not followed: taken as an item, the
+        // full preparation decides)
+        if rest[..end].contains(['"', '[', '\'']) {
+            return true;
+        }
+        t = rest[end + 1..].trim_start_matches([' ', '\t']);
+    }
+    t.as_bytes().first().is_some_and(|&c| hoist_kws(c).iter().any(|k| t.starts_with(k)))
+}
+
 /// An item keyword right after a brace or a `;` on a line (`f({ fn inner() {} })`), which hoist_parts_at's quick
 /// check looks for besides indented ones. A text check: it also answers yes for a comment, a string or a one-line impl
 /// (`impl T for u8 { fn f() {} }`), which only costs the tokenizing that check would skip
@@ -4572,18 +4597,7 @@ pub fn has_inline_item(src: &str) -> bool {
         if j >= b.len() || !(b[j].is_ascii_lowercase() || b[j] == b'#') {
             return false;
         }
-        let mut t = &src[j..];
-        // (after attributes on the same line too: `{ #[inline] fn f() {} }`)
-        while let Some(rest) = t.strip_prefix('#').and_then(|rest| rest.trim_start_matches([' ', '\t']).strip_prefix('[')) {
-            let Some(end) = rest.find(']') else { break };
-            // (an attribute with a string or brackets in it (`#[doc = "]"]`) is not followed: taken as an item, the
-            // full preparation decides)
-            if rest[..end].contains(['"', '[', '\'']) {
-                return true;
-            }
-            t = rest[end + 1..].trim_start_matches([' ', '\t']);
-        }
-        t.as_bytes().first().is_some_and(|&c| hoist_kws(c).iter().any(|k| t.starts_with(k)))
+        starts_item(&src[j..])
     };
     // (each of the three looked for alone: str::find of an ASCII char is a memchr)
     for c in ['{', ';', '}'] {
@@ -6315,10 +6329,9 @@ pub(crate) fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<b
 fn hoist_gate(src: &str) -> bool {
     // (速く飛ばす: 字下げした行頭の `fn ` などがなければ入れ子のアイテムはない)
     // (by the first letter: most lines start with none of them, and a line is tried against that letter's only)
-    let kws = hoist_kws;
     let indented = src.split('\n').any(|l| {
         let t = l.trim_start();
-        t.len() < l.len() && t.as_bytes().first().is_some_and(|&c| kws(c).iter().any(|k| t.starts_with(k)))
+        t.len() < l.len() && starts_item(t)
     });
     // (a proc macro's output is one line, marked (PM_MARK): the items in its bodies, `{#[link(..)] extern "C" {..}`,
     // are not at a line's start. Looked for only once this process expanded one)

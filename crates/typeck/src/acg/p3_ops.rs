@@ -148,13 +148,25 @@ impl Cx<'_> {
         }
     }
 
-    /// sid's type has an inherent method `m` of `self` beside its other impls' (`impl S { fn add(&self, u8) }` beside
-    /// `impl Add for S`): an operator's desugared call then names its trait (Program::self_method_at)
-    fn inherent_beside(&self, sid: u32, m: &str) -> bool {
+    /// sid's type has a method `m` of `self` beside those of the operator's trait tr, an inherent one (`impl S { fn
+    /// add(&self, u8) }` beside `impl Add for S`) or another trait's: an operator's desugared call then names its trait
+    /// (Program::self_method_at)
+    fn method_beside_operator(&self, sid: u32, m: &str, tr: &str) -> bool {
         let key = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
         self.prog.overloads.get(&key).is_some_and(|g| {
-            g.iter().any(|&c| self.prog.sigs[c as usize].has_self && self.prog.sigs[c as usize].impl_trait.is_none())
+            g.iter().any(|&c| {
+                let sig = &self.prog.sigs[c as usize];
+                sig.has_self && sig.impl_trait.as_deref().is_none_or(|t| t.split('<').next().unwrap_or(t).trim() != tr)
+            })
         })
+    }
+
+    /// Keeps the call that `[]`, a `for` or std's glue makes of std's method on a receiver of type t to std's trait,
+    /// where the type has another method of the name (Program::std_beside_namesake)
+    pub(crate) fn keep_to_std(&mut self, call: &Expr, t: Ty) {
+        if let Expr::MethodCall(_, name, ..) = call && let Some(tr) = self.prog.std_beside_namesake(t, name) {
+            self.explicit_traits.insert(call as *const Expr as usize, tr.to_string());
+        }
     }
 
     pub(crate) fn unary(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
@@ -166,11 +178,11 @@ impl Cx<'_> {
             let bound = self.placeholder_method(sid, m).is_some_and(|id| {
                 self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, _)| owner == tr)
             });
-            if bound || self.prog.method(sid, m).is_some() {
+            if bound || self.prog.std_method(sid, m).is_some() {
                 let ne = mcall(paren(x), m, vec![]);
                 let ne = self.keep_expr(ne);
-                // (the operator's trait where an inherent `neg(&self)` is a candidate too, as binary ones do)
-                if self.inherent_beside(sid, m) {
+                // (the operator's trait where another `neg` is a candidate too, as binary ones do)
+                if self.method_beside_operator(sid, m, tr) {
                     self.explicit_traits.insert(ne as *const Expr as usize, tr.to_string());
                 }
                 return self.expr(ne, expected);
@@ -997,7 +1009,7 @@ impl Cx<'_> {
                 _ => ("", None),
             };
             let by_bound = trait_name.filter(|_| !self.env.params.is_empty() && self.prog.any_placeholder());
-            let has_method = !m.is_empty() && self.prog.method(sid, m).is_some();
+            let has_method = !m.is_empty() && self.prog.std_method(sid, m).is_some();
             if by_bound.is_some() || has_method {
                 let method = mcall(paren(left), m, vec![right.clone()]);
                 if let Some(trait_name) = by_bound
@@ -1020,9 +1032,9 @@ impl Cx<'_> {
                         };
                         format!("{cap}Assign")
                     });
-                    // (only where an inherent method of the name is a candidate too: among the trait's own impls
-                    // (`Add<usize>` / `Add<LengthHint>`) the ordinary choice by the operands stays)
-                    if self.inherent_beside(sid, m) {
+                    // (only where another method of the name is a candidate too: among the trait's own impls (`Add<usize>` /
+                    // `Add<LengthHint>`) the ordinary choice by the operands stays)
+                    if self.method_beside_operator(sid, m, &tr) {
                         self.explicit_traits.insert(method as *const Expr as usize, tr);
                     }
                     // A compound assignment reserves its mutable borrow while evaluating the right operand.
@@ -1606,8 +1618,8 @@ impl Cx<'_> {
                     }
                 }
                 if !self.prog.is_tuple(self.prog.base_of(sid))
-                    && self.prog.method(sid, "partial_cmp").is_some()
-                    && self.prog.method(sid, "cmp").is_none()
+                    && self.prog.std_method(sid, "partial_cmp").is_some()
+                    && self.prog.std_method(sid, "cmp").is_none()
                     && self.prog.index.contains_key("__exr_pord_code")
                 {
                     let rr = Ty::Ref(false, intern(t));
@@ -1616,6 +1628,7 @@ impl Cx<'_> {
                     self.bind("__exr_cb".into(), rr, Some(ra));
                     let ne = crate::parse::parse_expr("__exr_pord_code::<()>(&__exr_ca.partial_cmp(__exr_cb))")?;
                     let ne = self.keep_expr(ne);
+                    self.keep_comparison_to_std(ne, t);
                     let (c, _) = self.expr(ne, Some(Ty::I32))?;
                     self.scopes.pop();
                     let e = self.ord_code_test(c.unwrap(), op);
@@ -2129,7 +2142,7 @@ impl Cx<'_> {
             // (PartialEq's `eq(&self, other) -> bool`, where the name's first fn is another `eq`: crypto-bigint's
             // associated `SignedInt::eq(a: &Self, b: &Self) -> Choice` beside its PartialEq impl)
             // (and with no fn of the name, a program's `impl<Rhs> PartialEq<Rhs> for S`, which compares S with itself too)
-            let found = match self.prog.method(sid, "eq") {
+            let found = match self.prog.std_method(sid, "eq") {
                 Some(id) if self.prog.sigs[id as usize].has_self && self.prog.sigs[id as usize].ret == Ty::Bool => Some(id),
                 named => self.partial_eq_beside(sid, t, named.is_some()),
             };
@@ -3675,7 +3688,7 @@ impl Cx<'_> {
                     return Some(t);
                 }
                 // (a field behind Deref)
-                let d = self.prog.method(sid, "deref")?;
+                let d = self.prog.std_method(sid, "deref")?;
                 let Ty::Ref(_, Ty::Struct(ts)) = self.prog.sigs[d as usize].ret else { return None };
                 self.prog.field(*ts, name).map(|(t, _)| t)
             }
@@ -3701,8 +3714,8 @@ impl Cx<'_> {
             && matches!(self.prog.structs[sid as usize].args.first(), Some(Ty::Ref(false, _)));
         // (a place read or borrowed shared is reached by `deref`, one written or borrowed `&mut` by `deref_mut`, as rustc
         // does: a Deref with effects counts them (`let _ = p.x;` calls `deref` once))
-        let shared = shared_pin || !self.bk.place_mut && self.prog.method(sid, "deref").is_some();
-        let m = if !shared && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+        let shared = shared_pin || !self.bk.place_mut && self.prog.std_method(sid, "deref").is_some();
+        let m = if !shared && self.prog.std_method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
         let did = self.deref_impl_method(sid, m)?;
         if !matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, i) if !i.is_unsized()) {
             return None;
@@ -3724,13 +3737,13 @@ impl Cx<'_> {
     pub(crate) fn deref_for_index(&self, e: &Expr, mutable: bool) -> Option<(Expr, Ty)> {
         let Ty::Struct(sid) = self.strip_refs(self.peek(e)?) else { return None };
         let base = self.prog.base_of(sid);
-        if self.vec_fields(sid).is_some() || self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some()
+        if self.vec_fields(sid).is_some() || self.prog.std_method(sid, "index").is_some() || self.prog.std_method(sid, "index_mut").is_some()
             || self.prog.rc_receiver(Ty::Struct(sid)).is_some() || self.builtin_string(Ty::Struct(sid)) || self.prog.structs[base as usize].name == "Pin"
         {
             return None;
         }
         let target = self.deref_target(sid).filter(|t| !t.is_unsized())?;
-        let m = if mutable && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+        let m = if mutable && self.prog.std_method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
         Some((Expr::Unary("*".into(), Box::new(self.deref_call(e, sid, m)), crate::parse::Span::default()), target))
     }
 
@@ -3759,7 +3772,7 @@ impl Cx<'_> {
         // (an X whose own methods have no `deref`: not one with a Deref impl, nor one whose methods zustc does not know)
         let plain = |x: Ty| match x {
             Ty::Struct(sid) => {
-                !self.builtin_string(x) && self.prog.method(sid, "deref").is_none() && self.prog.method(sid, "deref_mut").is_none()
+                !self.builtin_string(x) && self.prog.std_method(sid, "deref").is_none() && self.prog.std_method(sid, "deref_mut").is_none()
                     && self.deref_target(sid).is_none() && self.prog.rc_receiver(x).is_none() && self.vec_fields(sid).is_none()
                     && !self.prog.has_param(x) && self.prog.structs[self.prog.base_of(sid) as usize].name != "Pin"
             }
@@ -3796,7 +3809,7 @@ impl Cx<'_> {
         }
         if let Ty::Struct(sid) = inner
             && !self.builtin_string(inner)
-            && (self.deref_target(sid).is_some() || self.prog.method(sid, "deref").is_some())
+            && (self.deref_target(sid).is_some() || self.prog.std_method(sid, "deref").is_some())
         {
             return None;
         }
@@ -3834,7 +3847,7 @@ impl Cx<'_> {
     pub(crate) fn deref_impl_method(&self, sid: u32, m: &str) -> Option<u32> {
         let tr = if m == "deref" { "Deref" } else { "DerefMut" };
         let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
-        self.trait_candidate_where(&format!("{base}::{m}"), tr, |id| self.self_fits(id, Ty::Struct(sid))).or_else(|| self.prog.method(sid, m))
+        self.trait_candidate_where(&format!("{base}::{m}"), tr, |id| self.self_fits(id, Ty::Struct(sid))).or_else(|| self.prog.std_method(sid, m))
     }
 
     /// `e.deref()` / `e.deref_mut()` of an overloaded deref of e (of struct sid), or `Deref::deref(&e)` /
@@ -3876,7 +3889,7 @@ impl Cx<'_> {
         if self.vec_fields(sid).is_some() {
             return false;
         }
-        if self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some() {
+        if self.prog.std_method(sid, "index").is_some() || self.prog.std_method(sid, "index_mut").is_some() {
             return true;
         }
         let base = self.prog.base_of(sid);
@@ -3891,7 +3904,7 @@ impl Cx<'_> {
             return true;
         }
         let base = self.prog.base_of(sid);
-        depth < 8 && self.prog.method(sid, "index").is_none() && self.prog.rc_receiver(t).is_none() && self.prog.structs[base as usize].name != "Pin"
+        depth < 8 && self.prog.std_method(sid, "index").is_none() && self.prog.rc_receiver(t).is_none() && self.prog.structs[base as usize].name != "Pin"
             && self.deref_target(sid).is_some_and(|target| !target.is_unsized() && self.range_through_deref(target, depth + 1))
     }
 
@@ -3937,7 +3950,7 @@ impl Cx<'_> {
     /// The slice a range of a struct's own `Deref` to a sized sequence is: `[u8]` of an `impl Deref for Aligned64 {
     /// type Target = [u8; 64]; }` (blake3), `[Token]` of a `Target = Vec<Token>` (globset)
     pub(crate) fn sized_seq_deref_of(&self, sid: u32) -> Option<Ty> {
-        let id = self.prog.method(sid, "deref")?;
+        let id = self.prog.std_method(sid, "deref")?;
         let sig = &self.prog.sigs[id as usize];
         if sig.impl_trait.as_deref() != Some("Deref") || self.prog.has_param(sig.ret) {
             return None;
@@ -4023,8 +4036,8 @@ impl Cx<'_> {
                 let base = self.prog.base_of(sid);
                 if self.prog.deref_to_seq.contains(&base)
                     && self.prog.struct_item.get(base as usize).is_some_and(|&item| item < self.prog.prelude_from)
-                    && self.prog.method(sid, "deref").is_some()
-                    && self.prog.method(sid, "deref_mut").is_none()
+                    && self.prog.std_method(sid, "deref").is_some()
+                    && self.prog.std_method(sid, "deref_mut").is_none()
                 {
                     return err(expr_start(e), "cannot mutably index through a type without `DerefMut` (E0596)");
                 }
@@ -4069,7 +4082,7 @@ impl Cx<'_> {
         }
         if let Some(Ty::Struct(sid)) = pt {
             if self.vec_fields(sid).is_none() {
-                let m = if self.bk.place_mut && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+                let m = if self.bk.place_mut && self.prog.std_method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
                 if let Some(did) = self.deref_impl_method(sid, m) {
                     let ret = self.prog.sigs[did as usize].ret;
                     // (or to a Vec / an array: `self[..]` of bstr's `BString`, `Deref<Target = Vec<u8>>`)
@@ -4285,12 +4298,12 @@ impl Cx<'_> {
         }
         // (`&s[a..b]` of a struct whose `Deref` is to `str` / a slice (`Rc<str>`, `Arc<[T]>`): `s.deref()[a..b]`)
         if let (false, Some(Ty::Struct(sid))) = (is_string, bt) {
-            if self.vec_fields(sid).is_none() && self.prog.method(sid, "deref").is_some_and(|d| {
+            if self.vec_fields(sid).is_none() && self.prog.std_method(sid, "deref").is_some_and(|d| {
                 let ret = self.prog.sigs[d as usize].ret;
                 matches!(self.strip_refs(ret), Ty::Str | Ty::Slice(_)) || self.prog.has_param(ret)
             }) {
                 // (a `&mut` range of a type with no DerefMut (an Rc / Arc's shared value): rustc's E0596)
-                if m && self.prog.method(sid, "deref_mut").is_none() {
+                if m && self.prog.std_method(sid, "deref_mut").is_none() {
                     let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
                     let what = if matches!(n.as_str(), "Rc" | "Arc") { format!("data in an `{n}`") } else { format!("data in dereference of `{}`", self.prog.tn(Ty::Struct(sid))) };
                     return err(expr_start(base), format!("cannot borrow {what} as mutable (E0596)"));

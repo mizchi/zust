@@ -1180,6 +1180,35 @@ pub fn op_trait_bit(name: &str) -> u16 {
     TRAITS.iter().position(|&trait_name| trait_name == name).map_or(0, |index| 1 << index)
 }
 
+/// The trait of an operator's method: `add` is Add's, `add_assign` AddAssign's
+pub fn operator_method_trait(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "add" => "Add",
+        "sub" => "Sub",
+        "mul" => "Mul",
+        "div" => "Div",
+        "rem" => "Rem",
+        "bitand" => "BitAnd",
+        "bitor" => "BitOr",
+        "bitxor" => "BitXor",
+        "shl" => "Shl",
+        "shr" => "Shr",
+        "neg" => "Neg",
+        "not" => "Not",
+        "add_assign" => "AddAssign",
+        "sub_assign" => "SubAssign",
+        "mul_assign" => "MulAssign",
+        "div_assign" => "DivAssign",
+        "rem_assign" => "RemAssign",
+        "bitand_assign" => "BitAndAssign",
+        "bitor_assign" => "BitOrAssign",
+        "bitxor_assign" => "BitXorAssign",
+        "shl_assign" => "ShlAssign",
+        "shr_assign" => "ShrAssign",
+        _ => return None,
+    })
+}
+
 pub fn index_trait_bit(name: &str) -> u16 {
     match name {
         "Index" => 1,
@@ -4384,27 +4413,16 @@ impl Program {
         }
     }
 
-    /// While the result lives, blanket_method goes by the traits in scope at the item of the fn `body` (a closure's is
-    /// its fn's). None when no blanket method's name is given twice, where nothing depends on it
-    pub fn scope_guard(&self, body: u32) -> Option<ScopeGuard> {
-        if self.hoisted_traits.is_empty()
-            && self.deferred_blanket_imports.is_none()
-            && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()))
-            && self.blanket_item_crate.is_empty()
-            && self.own_src.is_empty()
-            && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty() && privacy.fields.is_empty())
-            && self.tuple_field_priv.is_none()
-            && self.private_dep_methods.is_empty()
-            && self.tdb.user.is_empty()
-        {
-            return None;
-        }
+    /// While the result lives, the lookup of a method goes by the item of the fn `body` (a closure's is its fn's): the
+    /// traits in scope there (blanket_method), and in the prelude's fns not by the program's own methods
+    /// (unseen_in_prelude)
+    pub fn scope_guard(&self, body: u32) -> ScopeGuard {
         let mut b = body;
         while let Some(cd) = self.closures.get(&b) {
             b = cd.parent;
         }
         let ii = self.item_of.get(b as usize).copied().flatten();
-        Some(ScopeGuard(SCOPE_ITEM.with(|c| c.replace(ii))))
+        ScopeGuard(SCOPE_ITEM.with(|c| c.replace(ii)))
     }
 
     pub fn set_hoisted_trait_scopes(&mut self, src: &str, items: &[SrcItem]) {
@@ -10216,7 +10234,7 @@ impl Program {
             (Ty::Struct(sid), "ExactSizeIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && self.method(sid, "next").is_some()
+                    && self.std_method(sid, "next").is_some()
                     && self.method(sid, "len").is_some() =>
             {
                 Some(true)
@@ -10227,8 +10245,8 @@ impl Program {
             (Ty::Struct(sid), "DoubleEndedIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && self.method(sid, "next").is_some()
-                    && self.method(sid, "next_back").is_some() =>
+                    && self.std_method(sid, "next").is_some()
+                    && self.std_method(sid, "next_back").is_some() =>
             {
                 Some(true)
             }
@@ -10240,7 +10258,7 @@ impl Program {
             (Ty::Struct(sid), "FusedIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && (self.method(sid, "next").is_some() || self.implements(t, "Iterator")) =>
+                    && (self.std_method(sid, "next").is_some() || self.implements(t, "Iterator")) =>
             {
                 const LEAVES: &[&str] = &[
                     "IntoIter", "Iter", "IterMut", "Drain", "Chars", "CharIndices", "Bytes", "Keys", "Values", "ValuesMut",
@@ -10296,7 +10314,7 @@ impl Program {
             (Ty::Struct(sid), "Clone")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && self.method(sid, "clone").is_none()
+                    && self.std_method(sid, "clone").is_none()
                     && base_name(t).is_some_and(fieldwise_clone) =>
             {
                 let need = if base_name(t) == Some("Cell") { "Copy" } else { tr };
@@ -10377,7 +10395,7 @@ impl Program {
                     Ty::Box(Ty::Slice(_)) => Some(true),
                     Ty::Box(Ty::Array(..)) if !matches!(t, Ty::Ref(false, _)) => Some(true),
                     Ty::Struct(sid) => Some(
-                        self.method(sid, "into_iter").is_some()
+                        self.std_method(sid, "into_iter").is_some()
                             || self.method(sid, "__ref_into_iter").is_some()
                             || (matches!(t, Ty::Ref(..)) && self.method(sid, "iter").is_some()),
                     ),
@@ -11301,8 +11319,8 @@ impl Program {
             "Cursor" if matches!(tr, "Clone" | "PartialEq" | "Eq") => self.fields_implement(sid, tr),
             // (Chain's and Fuse's zero is none (Chain's `first`, Fuse's None): by their own `default`, which the prelude
             // keeps for a program that names them with Default; DefaultHasher's by its keys)
-            "Chain" | "Fuse" if tr == "Default" => args.iter().all(|&a| self.implements(a, tr)) && self.method(sid, "default").is_some(),
-            "DefaultHasher" if tr == "Default" => self.method(sid, "default").is_some(),
+            "Chain" | "Fuse" if tr == "Default" => args.iter().all(|&a| self.implements(a, tr)) && self.std_method(sid, "default").is_some(),
+            "DefaultHasher" if tr == "Default" => self.std_method(sid, "default").is_some(),
             // (std's Clone of these is their fields', which the code generator's clone of a type with no `clone` of its
             // own is (clone_into): an Inspect of a Clone iterator and closure, a str's split iterators (of a char or a
             // str), a slice's chunks (of any element), future::Ready / Pending, Successors, the hashers, a VecDeque's
@@ -11319,7 +11337,7 @@ impl Program {
             "OnceLock" if tr == "Clone" => first(tr),
             // (vec::IntoIter's clones what is left to come, by its own `clone`, which the prelude keeps for a program
             // that writes Clone as a bound: without it, the clone of its fields would clone the elements taken too)
-            "IntoIter" if tr == "Clone" => first(tr) && self.method(sid, "clone").is_some(),
+            "IntoIter" if tr == "Clone" => first(tr) && self.std_method(sid, "clone").is_some(),
             _ => return None,
         };
         // (Hash with the prelude's impl, which it keeps only for a program that names the type: a `.hash()` needs it.
@@ -12035,8 +12053,8 @@ impl Program {
             // clone as std bounds them, below: its `eq` of a `HashSet<u8, NoHasher>` or a `BTreeMap<u8, N>` asks
             // nothing, nor its `clone` of a `HashMap<u8, N>`)
             Ty::Struct(sid)
-                if ((tr == "PartialEq" && self.method(sid, "eq").is_some() && self.std_holder_impl(sid, tr).is_none())
-                    || (tr == "Clone" && self.method(sid, "clone").is_some() && self.std_holder_impl(sid, tr).is_none()))
+                if ((tr == "PartialEq" && self.std_method(sid, "eq").is_some() && self.std_holder_impl(sid, tr).is_none())
+                    || (tr == "Clone" && self.std_method(sid, "clone").is_some() && self.std_holder_impl(sid, tr).is_none()))
                     && {
                         let b = self.base_of(sid);
                         !self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from)
@@ -14526,11 +14544,14 @@ impl Program {
         self.prim_method_any(t, name).filter(|&id| !self.unseen_in_prelude(id))
     }
 
-    /// Whether the fn id is a method of a trait of the program's while a body of the prelude is compiled (scope_guard):
-    /// std's code does not see those, so its own `s.push('"')` and `x.len()` are std's beside a program's
+    /// Whether the fn id is a method of a trait of the program's, or an inherent one, while a body of the prelude is
+    /// compiled (scope_guard): std's code does not see those, so its own `s.push('"')` and `x.len()` are std's beside a program's
     /// `impl Sink for String { fn push(self, ..) }`
-    fn unseen_in_prelude(&self, id: u32) -> bool {
-        self.in_prelude_body() && self.is_user_fn(id) && self.user_trait_of(id).is_some()
+    pub fn unseen_in_prelude(&self, id: u32) -> bool {
+        self.in_prelude_body() && self.is_user_fn(id) && {
+            let sig = &self.sigs[id as usize];
+            sig.trait_of.is_none() && sig.impl_trait.is_none() || self.user_trait_of(id).is_some()
+        }
     }
 
     fn in_prelude_body(&self) -> bool {
@@ -14911,13 +14932,13 @@ impl Program {
     fn self_default_method_inner<const REQUIRE: bool>(&self, sid: u32, name: &str, mut allowed: impl FnMut(u32) -> bool, infer: bool) -> Option<u32> {
         let receiver = Ty::Struct(sid);
         let applies = |id: u32| self.blanket_applies(id, receiver);
-        let mut allowed = |id: u32| allowed(id) && !(self.is_prelude_struct(sid) && self.unseen_in_prelude(id));
+        let mut allowed = |id: u32| allowed(id) && !self.unseen_in_prelude(id);
         self.default_method_inner(sid, name, true, |id| allowed(id) && (!REQUIRE || applies(id))).or_else(|| {
             let preferred = self.blanket_method(name).filter(|&id| self.sigs[id as usize].has_self)?;
             // (a type parameter's placeholder: only a blanket impl whose bounds its own bounds give, as rustc's probe
             // of a `R: ReadRef` passes over object's `impl<T: Read + Seek> ReadCacheOps for T`)
             let placeholder = self.is_placeholder(sid);
-            let require_blanket = || REQUIRE || infer && !self.has_param(receiver) && self.method(sid, "deref").is_some();
+            let require_blanket = || REQUIRE || infer && !self.has_param(receiver) && self.std_method(sid, "deref").is_some();
             // (never one for callables only of a type no call takes: `s.parse()` of a `&String` beside nom's
             // `impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F` is str's)
             let preferred_allowed = allowed(preferred) && !self.callable_blanket_misses(receiver, preferred);
@@ -21165,8 +21186,9 @@ impl Program {
         }).collect()
     }
 
-    /// Whether a trait of the program's declares a method of this name and a type or another trait has one too: a call by
-    /// it may be the trait's in a generic body and the type's own in an instance
+    /// Whether a trait of the program's declares a method of this name and a type or another trait has one too, or std's
+    /// does and a type of the program's has another (std_method_has_namesake): a call by it may be the trait's in a
+    /// generic body and the type's own in an instance
     pub fn bound_call_name(&self, name: &str) -> bool {
         self.bound_method_traits(name).is_some()
     }
@@ -21189,6 +21211,7 @@ impl Program {
                 || Self::std_inherent(Ty::Str, name) || Self::std_inherent(Ty::Slice(&Ty::Unit), name)
                 || fns.iter().any(|&f| owner(f).is_some_and(|owner| owner != Some(tr))) || self.builtin_named(name)
         });
+        let ambiguous = ambiguous || std.is_some() && self.std_method_has_namesake(name);
         let known = ambiguous.then(|| {
             let mut traits = MethodTraits::default();
             for &f in fns {
@@ -21231,8 +21254,7 @@ impl Program {
         entry.2.clone()
     }
 
-    /// The trait of a method of std's that a program calls with no `use`, with whether the method takes `self` (None),
-    /// `&self` or `&mut self`
+    /// The trait of a method of std's, with whether the method takes `self` (None), `&self` or `&mut self`
     fn std_trait_method(name: &str) -> Option<(&'static str, Option<bool>)> {
         Some(match name {
             "clone" | "to_owned" => ("Clone", Some(false)),
@@ -21244,15 +21266,29 @@ impl Program {
             "as_ref" => ("AsRef", Some(false)),
             "as_mut" => ("AsMut", Some(true)),
             "into" => ("Into", None),
+            "try_into" => ("TryInto", None),
             "into_iter" => ("IntoIterator", None),
-            _ => return None,
+            "next" => ("Iterator", Some(true)),
+            "next_back" => ("DoubleEndedIterator", Some(true)),
+            "extend" => ("Extend", Some(true)),
+            "hash" => ("Hash", Some(false)),
+            "borrow" => ("Borrow", Some(false)),
+            "borrow_mut" => ("BorrowMut", Some(true)),
+            "deref" => ("Deref", Some(false)),
+            "deref_mut" => ("DerefMut", Some(true)),
+            "index" => ("Index", Some(false)),
+            "index_mut" => ("IndexMut", Some(true)),
+            "write_str" | "write_char" => ("__FWr", Some(true)),
+            "write_fmt" | "write" | "write_all" | "flush" => ("Write", Some(true)),
+            "read" | "read_exact" | "read_to_end" | "read_to_string" => ("Read", Some(true)),
+            _ => return operator_method_trait(name).map(|tr| (tr, tr.ends_with("Assign").then_some(true))),
         })
     }
 
     /// The trait whose method `name` a call on a receiver of type t is, of those a bound of a placeholder in t gives
     /// (or an impl for every type that meets some bound, `impl<T: Debug> Size for T`), and the derefs from t to its
     /// Self, as rustc's probe finds them: at each type the receiver dereferences to, by value, then by `&` and `&mut`.
-    /// None where none or several do, where std's trait does, and where a type on the way has a method of the name
+    /// None where none or several do, and where a type on the way has a method of the name
     pub fn bound_declaring(&self, mut t: Ty, name: &str) -> Option<BoundCall> {
         let named = self.bound_method_traits(name)?;
         let MethodTraits { by_self: traits, of_pointer } = &*named;
@@ -21299,12 +21335,19 @@ impl Program {
                 let mut found = group.iter().filter_map(|&(on, kind)| on.map(|on| (on, kind)))
                     .flat_map(|((ty, more), kind)| traits.iter().filter(move |x| x.1 == kind).map(move |x| (ty, more, x.0.as_str(), false)))
                     .chain(of_pointer)
-                    .filter(|&(ty, _, tr, _)| has(ty, tr));
+                    // (`T: ToString`, whose impl is Display's; `T: ToOwned`, Clone's)
+                    .filter(|&(ty, _, tr, _)| has(ty, tr) || matches!(name, "to_string" | "to_owned") && !self.user_traits.contains(tr)
+                        && Self::std_method_trait(name).is_some_and(|declaring| by_bound(ty, declaring)));
                 let Some((ty, more, tr, pointer)) = found.next() else { continue };
-                // (std's method, or one a type of its own has by an impl for every type: the instance's own lookup)
+                // (one a type of its own has by an impl for every type: the instance's own lookup)
                 let mut inner = ty;
                 while let Ty::Ref(_, i) = inner { inner = *i; }
-                if found.next().is_some() || !self.user_traits.contains(tr) || !self.is_placeholder_ty(inner) { return None; }
+                if found.next().is_some() || !self.is_placeholder_ty(inner) { return None; }
+                // (std's: the instance's own lookup too, but where its type has another method of the name)
+                if !self.user_traits.contains(tr) {
+                    let tr = Self::std_method_trait(name)?;
+                    return Some(BoundCall { tr: tr.to_string(), bound: None, steps: steps + more, pointer });
+                }
                 let bound = if self.trait_ngen.get(tr).is_some_and(|&n| n > 1) { Some(self.placeholder_bound(ty, tr)?) } else { None };
                 return Some(BoundCall { tr: tr.to_string(), bound, steps: steps + more, pointer });
             }
@@ -22566,8 +22609,10 @@ impl Program {
         }
         let b = self.base_of(sid);
         let own = self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from);
-        // (a clone of the program's own; std's (`Vec<T>`) is Clone when its arguments are)
-        if depth > 4 || (own && !trait_only && self.method(sid, "clone").is_some_and(|id| {
+        // (a clone of the program's own, of t itself also an inherent one, which `t.clone()` then calls; std's (`Vec<T>`)
+        // is Clone when its arguments are)
+        let clone = || if depth == 0 { self.method(sid, "clone") } else { self.std_method(sid, "clone") };
+        if depth > 4 || (own && !trait_only && clone().is_some_and(|id| {
             !self.impl_bounds_surely_fail(id, t)
         })) {
             return false;
@@ -23258,7 +23303,7 @@ impl Program {
             // These standard conversions may have been lowered without creating a method instance.
             || vec_try_into || name == "into" && !self.tdb.user.contains("Into") && !self.maybe_unsized(t)
                 || self.placeholder_method_takes_self(sid, name),
-            |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.method(sid, "deref").is_none()),
+            |id| by_value(id) && (self.blanket_method(name) != Some(id) || self.std_method(sid, "deref").is_none()),
         )
     }
 
@@ -23336,10 +23381,22 @@ impl Program {
             || !self.ref_impls.is_empty() && self.ref_fn_candidates(name).next().is_some()
     }
 
+    /// Whether `x.clone()`, x of type ty, is the derived Clone's though the type has another `clone`: rustc's probe meets
+    /// `&self` before it (an own one that takes `&mut self`, or `self` through a reference), or passes over it (one of a
+    /// trait that is not in scope, or of an impl for other arguments, `impl Same for V<i32>` at a `V<W>`)
     pub fn derived_clone_first(&self, ty: Ty) -> bool {
-        matches!(ty, Ty::Ref(false, Ty::Struct(id))
-            if self.derived.get(&self.base_of(*id)).is_some_and(|d| d.iter().any(|t| t == "Clone"))
-                && self.method(*id, "clone").is_some_and(|m| self.recv_code(m) != 1))
+        let (t, receiver) = match ty { Ty::Ref(m, t) => (*t, 1 + u8::from(m)), t => (t, 0) };
+        let Ty::Struct(sid) = t else { return false };
+        if !self.derived.get(&self.base_of(sid)).is_some_and(|d| d.iter().any(|t| t == "Clone")) { return false; }
+        let Some(first) = self.method(sid, "clone") else { return false };
+        let ahead = |id: u32| {
+            let sig = &self.sigs[id as usize];
+            sig.has_self
+                && match (receiver, self.recv_code(id)) { (_, 1) | (0, 0) | (2, _) => true, _ => false }
+                && (self.has_param(t) || sig.self_ty.is_none_or(|own| self.match_ty(own, t, &mut vec![None; sig.generics.len().max(1)])))
+                && !sig.impl_trait.as_deref().is_some_and(|tr| self.struct_trait_hidden(tr.split('<').next().unwrap_or(tr).trim()))
+        };
+        !ahead(first) && !self.overloads.get(&self.names[first as usize]).is_some_and(|group| group.iter().any(|&id| ahead(id)))
     }
 
     /// When a concrete struct has an inherent method and a trait implements
@@ -25167,7 +25224,7 @@ impl Program {
                     (tr == "IntoIterator" && a.name == "Item" && !self.tdb.user.contains(tr))
                         .then(|| self.std_into_iter_assoc(base, &a.name).or_else(|| {
                             let Ty::Struct(sid) = base else { return None };
-                            self.method(sid, "next")?;
+                            self.std_method(sid, "next")?;
                             self.normalize(base, "Iterator", "Item").or_else(|| self.assoc_of(base, "Item"))
                                 .filter(|&v| !self.has_param(v) && !self.mentions_assoc(v))
                         })).flatten()
@@ -25929,7 +25986,7 @@ impl Program {
         // the iterator `for x in &c` goes through. No program implements IntoIterator for those)
         if let Ty::Ref(_, Ty::Struct(sid)) = source
             && self.struct_item.get(self.base_of(*sid) as usize).is_some_and(|&item| item >= self.std_items_from)
-            && self.method(*sid, "next").is_none()
+            && self.std_method(*sid, "next").is_none()
         {
             return self.std_into_iter_assoc(source, "IntoIter").filter(|&iter| iter != source);
         }
@@ -27173,7 +27230,7 @@ impl Program {
         if name == "Item" && let Ty::Array(element, _) = t {
             return Some(*element);
         }
-        let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.method(sid, "next").is_some());
+        let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.std_method(sid, "next").is_some());
         // (a method's result for the receiver type `recv`: the impl's parameters solved from its self type)
         let ret_of = |sid: u32, m: &str, recv: Ty| -> Option<Ty> {
             let id = self.method(sid, m)?;
@@ -27213,7 +27270,7 @@ impl Program {
             // (a prelude collection's into_iter the program does not call is left out of the prelude: std's takes the
             // collection by value, as Option's / VecDeque's)
             Ty::Ref(m, Ty::Struct(sid)) => {
-                let by_value = match self.method(*sid, "into_iter") {
+                let by_value = match self.std_method(*sid, "into_iter") {
                     Some(id) => !matches!(self.sigs[id as usize].params.first(), Some(Ty::Ref(..))),
                     None => self.struct_item.get(self.base_of(*sid) as usize).is_some_and(|&item| item >= self.std_items_from),
                 };
@@ -29709,7 +29766,12 @@ impl Program {
 
     /// Whether sid's type has a `deref` method, as `method(sid, "deref").is_some()` without building the key
     pub fn has_deref(&self, sid: u32) -> bool {
-        let set = self.deref_types.get_or_init(|| self.index.keys().filter_map(|k| k.strip_suffix("::deref")).map(str::to_string).collect());
+        let set = self.deref_types.get_or_init(|| {
+            // (not an inherent `deref`, nor another trait's)
+            let std = |k: &String, id: u32| self.may_be_std_method(id, "deref")
+                || self.overloads.get(k).is_some_and(|group| group.iter().any(|&id| self.may_be_std_method(id, "deref")));
+            self.index.iter().filter_map(|(k, &id)| k.strip_suffix("::deref").filter(|_| std(k, id))).map(str::to_string).collect()
+        });
         set.contains(self.structs[self.base_of(sid) as usize].name.as_str())
     }
 
@@ -29882,6 +29944,163 @@ impl Program {
             .or_else(|| if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None })
     }
 
+    /// The trait of std's that declares the method `name` an operator, a `for`, a derive or a fn of std calls
+    fn std_method_trait(name: &str) -> Option<&'static str> {
+        Some(match name {
+            "clone" | "clone_from" => "Clone",
+            "to_owned" => "ToOwned",
+            "default" => "Default",
+            "eq" | "ne" => "PartialEq",
+            "partial_cmp" | "lt" | "le" | "gt" | "ge" => "PartialOrd",
+            "cmp" | "max" | "min" | "clamp" => "Ord",
+            "hash" => "Hash",
+            "drop" => "Drop",
+            "next" => "Iterator",
+            "next_back" => "DoubleEndedIterator",
+            "into_iter" => "IntoIterator",
+            "deref" => "Deref",
+            "deref_mut" => "DerefMut",
+            "index" => "Index",
+            "index_mut" => "IndexMut",
+            "from" => "From",
+            "into" => "Into",
+            "try_from" => "TryFrom",
+            "try_into" => "TryInto",
+            "from_str" => "FromStr",
+            "from_iter" => "FromIterator",
+            "extend" => "Extend",
+            "sum" => "Sum",
+            "product" => "Product",
+            "as_ref" => "AsRef",
+            "as_mut" => "AsMut",
+            "borrow" => "Borrow",
+            "borrow_mut" => "BorrowMut",
+            "to_string" => "ToString",
+            "poll" => "Future",
+            "source" => "Error",
+            // (std::fmt::Write's, and io's)
+            "write_str" | "write_char" => "__FWr",
+            "write_fmt" | "write" | "write_all" | "flush" => "Write",
+            "read" | "read_exact" | "read_to_end" | "read_to_string" => "Read",
+            _ => return operator_method_trait(name),
+        })
+    }
+
+    /// Whether fn id, one of a type's of the name `name`, may be what std's code means by the name: not an inherent fn of
+    /// the program's, nor another trait's
+    pub fn may_be_std_method(&self, id: u32, name: &str) -> bool {
+        !self.is_user_fn(id) || Self::std_method_trait(name).is_none_or(|tr| self.user_traits.contains(tr) || self.of_std_impl(id, tr))
+    }
+
+    /// Whether fn id is of an impl of std's trait that std's code calls by its name (std_method_trait)
+    pub fn is_std_method(&self, id: u32) -> bool {
+        self.sigs[id as usize].impl_trait.is_some() && {
+            let name = &self.names[id as usize];
+            let name = name.split('#').next().unwrap_or(name);
+            Self::std_method_trait(name.rsplit("::").next().unwrap_or(name)).is_some_and(|tr| self.of_std_impl(id, tr))
+        }
+    }
+
+    /// Whether fn id is a method of an impl of std's trait tr
+    fn of_std_impl(&self, id: u32, tr: &str) -> bool {
+        self.sigs[id as usize].impl_trait.as_deref().is_some_and(|t| {
+            let last = t.split('<').next().unwrap_or(t).trim().rsplit("::").next();
+            // (`write_fmt` is std::fmt::Write's too)
+            last == Some(tr) || tr == "Write" && last == Some("__FWr")
+        }) && !self.user_traits.contains(tr)
+    }
+
+    /// std's trait whose method `name` the type t has beside another method of the name, an inherent one or one of the
+    /// program's traits: the one a call by a bound of std's, by the trait's path or of an operator is of
+    pub fn std_beside_namesake(&self, t: Ty, name: &str) -> Option<&'static str> {
+        let tr = Self::std_method_trait(name)?;
+        if !self.bound_call_name(name) { return None; }
+        let mut t = t;
+        while let Ty::Ref(_, i) = t { t = *i; }
+        let other = |id: u32| self.is_user_fn(id) && self.sigs[id as usize].has_self && !self.of_std_impl(id, tr);
+        let beside = match t {
+            Ty::Struct(sid) => {
+                let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
+                self.index.get(&key).is_some_and(|&id| other(id)) || self.overloads.get(&key).is_some_and(|group| group.iter().any(|&id| other(id)))
+            }
+            _ => self.prim_method_any(t, name).is_some_and(other),
+        };
+        (beside && !self.user_traits.contains(tr)).then_some(tr)
+    }
+
+    /// Whether tr is std's trait whose method is `name`, and a type has another method of the name beside it: a path call
+    /// `tr::name(x)` then keeps to the trait
+    pub fn std_path_beside_namesake(&self, tr: &str, name: &str) -> bool {
+        Self::std_method_trait(name) == Some(tr) && !self.user_traits.contains(tr) && self.bound_call_name(name)
+    }
+
+    /// Whether a type of the program's has a method `name` of its own, or of another trait, beside std's trait's
+    /// (std_beside_namesake)
+    fn std_method_has_namesake(&self, name: &str) -> bool {
+        let Some(tr) = Self::std_method_trait(name) else { return false };
+        let Some(fns) = self.fns_named(name) else { return false };
+        fns.iter().flat_map(|id| std::iter::once(id).chain(self.overloads.get(&self.names[*id as usize]).into_iter().flatten()))
+            .any(|&id| {
+                let sig = &self.sigs[id as usize];
+                self.is_user_fn(id) && sig.has_self && sig.trait_of.is_none() && !self.of_std_impl(id, tr)
+                    && sig.self_ty.is_some_and(|t| match (tr, t) {
+                        ("Into" | "TryInto", _) => true,
+                        ("ToString", Ty::Struct(sid)) => self.index.contains_key(&format!("{}::<Display>::fmt", self.structs[self.base_of(sid) as usize].name)) || self.implements(t, "Display"),
+                        ("ToOwned", Ty::Struct(sid)) => self.has_std_impl(sid, "clone", "Clone"),
+                        (_, Ty::Struct(sid)) => self.has_std_impl(sid, name, tr),
+                        _ => true,
+                    })
+            })
+    }
+
+    /// Whether sid's type has std's trait tr, whose method is `name`, by an impl of the program's or the prelude's, or by a
+    /// derive
+    fn has_std_impl(&self, sid: u32, name: &str, tr: &str) -> bool {
+        let base = self.base_of(sid);
+        let key = format!("{}::{name}", self.structs[base as usize].name);
+        self.derived.get(&base).is_some_and(|traits| traits.iter().any(|t| t == tr))
+            || self.index.get(&key).into_iter().chain(self.overloads.get(&key).into_iter().flatten()).any(|&id| !self.is_user_fn(id) || self.of_std_impl(id, tr))
+    }
+
+    /// The method `name` of std's trait that sid's type has by an impl: what an operator, a `for`, a derive or a fn of
+    /// std calls, past an inherent method of the name and another trait's (`impl W { fn next(&mut self) -> Token }`
+    /// beside `impl Iterator for W`). None with no such impl, or where the type derives the trait
+    pub fn std_method(&self, sid: u32, name: &str) -> Option<u32> {
+        let first = self.method(sid, name)?;
+        if !self.is_user_fn(first) { return Some(first); }
+        self.std_method_beside(sid, name, first)
+    }
+
+    #[inline(never)]
+    fn std_method_beside(&self, sid: u32, name: &str, first: u32) -> Option<u32> {
+        let Some(tr) = Self::std_method_trait(name) else { return Some(first) };
+        if self.of_std_impl(first, tr) || self.user_traits.contains(tr) { return Some(first); }
+        let key = format!("{}::{name}", self.structs[self.base_of(sid) as usize].name);
+        self.overloads.get(&key)?.iter().copied().find(|&id| !self.is_user_fn(id) || self.of_std_impl(id, tr))
+    }
+
+    /// Whether a call `w.name(..)` is of the method a derive of std's trait gives sid's type, not of id, a default method
+    /// of the name: id's trait has no impl for the type, or the module of the item being compiled has it not in scope
+    pub fn derived_over_default(&self, sid: u32, name: &str, id: u32) -> bool {
+        let Some(derived) = self.derived.get(&self.base_of(sid)) else { return false };
+        Self::std_method_trait(name).is_some_and(|tr| derived.iter().any(|t| t == tr))
+            && (self.blanket_trait_head(id).is_some_and(|tr| self.struct_trait_hidden(tr)) || !self.blanket_applies(id, Ty::Struct(sid)))
+    }
+
+    /// Whether a type of the program's has an inherent `into_iter` that takes the type itself, or a reference to it (wrap:
+    /// a `&mut` one), ahead of IntoIterator's at a receiver of that type
+    pub fn inherent_into_iter(&self, sid: u32, wrap: Option<bool>) -> bool {
+        let Some(id) = self.method(sid, "into_iter").filter(|&id| self.is_user_fn(id)) else { return false };
+        let own = |id: u32| {
+            let sig = &self.sigs[id as usize];
+            sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none() && match sig.params.first() {
+                Some(Ty::Ref(mutable, _)) => wrap == Some(*mutable),
+                _ => wrap.is_none(),
+            }
+        };
+        own(id) || self.overloads.get(&self.names[id as usize]).is_some_and(|group| group.iter().any(|&id| own(id)))
+    }
+
     /// Of a program's type's `as_ref`s, the one that gives its text as a path (`impl AsRef<OsStr>` / `AsRef<Path>` /
     /// `AsRef<str>`, all `&str` here, the prelude's Path and OsStr being str): the first the program declares, as
     /// clap_builder's OsStr has `AsRef<OsStr>` before `AsRef<Path>`, whose `Path::new(self)` goes through the first.
@@ -29941,7 +30160,7 @@ impl Program {
         // `consume(&mut self)` is for a receiver the steps below do not rank)
         let hidden_inherent = self.inherent_method_hidden(sid, name);
         let accessible = |c: u32| (!hidden_inherent || self.sigs[c as usize].impl_trait.is_some())
-            && !(self.is_prelude_struct(sid) && self.unseen_in_prelude(c));
+            && !self.unseen_in_prelude(c);
         let plain = |c: u32| match self.sigs[c as usize].params.first() {
             Some(Ty::Ref(..) | Ty::Param(_)) => true,
             Some(Ty::Struct(s)) => self.base_of(*s) == base,
@@ -33450,6 +33669,17 @@ impl Program {
         // std's (`std::string::ToString::to_string` beside a program's `trait ToString`). That call stays unread)
         let known = self.traits.contains_key(&tr.name) || STD_PATH_TRAITS.contains(&tr.name.as_str());
         (plain(tr) && known && !self.user_traits.contains(&tr.name)).then_some(n - 2)
+    }
+
+    /// `<W as std::borrow::Borrow<i32>>::borrow`: std_trait_path_skip of a path with its Self type, whose trait may have
+    /// arguments where a type has another method of the name (std_path_beside_namesake).
+    pub fn std_qualified_path_skip(&self, p: &crate::parse::Path) -> Option<usize> {
+        let n = p.segs.len();
+        if n < 4 || p.segs[n - 2].args.is_empty() || p.segs[n - 2].fn_args.is_some() { return self.std_trait_path_skip(p); }
+        if !self.std_path_beside_namesake(&p.segs[n - 2].name, &p.segs[n - 1].name) { return None; }
+        let mut plain = p.clone();
+        plain.segs[n - 2].args.clear();
+        self.std_trait_path_skip(&plain)
     }
 
     pub fn strip_mods_p(&self, p: &PPath) -> Option<PPath> {

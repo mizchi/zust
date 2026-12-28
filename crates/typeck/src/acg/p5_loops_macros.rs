@@ -981,7 +981,7 @@ impl Cx<'_> {
             // BigDigits` (num-bigint): its deref_mut call borrows the place itself, after this loan would)
             let user_deref = |cx: &Self, inner: &Expr| {
                 matches!(cx.peek(inner), Some(Ty::Struct(sid)) if cx.vec_fields(sid).is_none()
-                    && cx.prog.method(sid, "iter").is_none() && cx.prog.method(sid, "deref").is_some())
+                    && cx.prog.method(sid, "iter").is_none() && cx.prog.std_method(sid, "deref").is_some())
             };
             if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0) && !user_deref(self, x.0))) {
                 let t0 = self.bk.call_temps.len();
@@ -1264,7 +1264,7 @@ impl Cx<'_> {
             // has not)
             let struct_has_next = |cx: &Self, t: Option<Ty>| match t {
                 Some(Ty::Struct(s)) => {
-                    cx.prog.method(s, "next").is_some()
+                    cx.prog.std_method(s, "next").is_some()
                         || cx.prog.structs[s as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| cx.prog.bound_implies(b, &["Iterator"], false, 0)))
                 }
                 _ => true,
@@ -1279,7 +1279,7 @@ impl Cx<'_> {
             // The shared and mutable reference implementations are distinct overloads.
             let borrowed_iter = input.filter(|t| adapters.is_empty() && matches!(t, Ty::Ref(_, Ty::Struct(_))))
                 .and_then(|t| self.prog.trait_fn_for("IntoIterator", "into_iter", t));
-            let user_into = borrowed_iter.is_some() || matches!(input, Some(Ty::Struct(s)) if self.prog.method(s, "into_iter").is_some());
+            let user_into = borrowed_iter.is_some() || matches!(input, Some(Ty::Struct(s)) if self.prog.std_method(s, "into_iter").is_some());
             // (a struct of the program's with a `next` of its own, but no Iterator impl nor `into_iter`: `for x in bogus`
             // is rustc's E0277 at the expression)
             if let Some(Ty::Struct(s)) = bt {
@@ -1289,12 +1289,25 @@ impl Cx<'_> {
                     return Err(self.at(fbody.spos.for_header().map_or_else(|| expr_start(fexpr), |(_, pos)| pos), format!("`{n}` is not an iterator (E0277)")));
                 }
             }
+            // (nor is one with a method `into_iter` that is not IntoIterator's, or `for x in &w` with an `iter` alone)
+            if !has_next && !user_into && self.user_code && let Some(t) = self.peek(fexpr) && let Ty::Struct(s) = self.strip_refs(t)
+                && self.prog.struct_item.get(self.prog.base_of(s) as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                && self.prog.structs[s as usize].placeholder.is_none() && !self.prog.has_param(t) && !self.prog.user_traits.contains("IntoIterator")
+                && match t {
+                    Ty::Ref(mutable, inner) => self.prog.trait_fn_for("IntoIterator", "into_iter", t).is_none()
+                        && !matches!(inner, Ty::Ref(..)) && !(mutable && self.prog.implements(*inner, "Iterator")),
+                    _ => !self.prog.implements(t, "IntoIterator") && !self.prog.implements(t, "Iterator"),
+                }
+            {
+                let n = self.prog.tn(t).replace('#', "");
+                return Err(self.at(fbody.spos.for_header().map_or_else(|| expr_start(fexpr), |(_, pos)| pos), format!("`{n}` is not an iterator (E0277)")));
+            }
             // (`for x in &it` of an iterator, `&v.iter().enumerate()`: a shared reference is none, std's blanket impl
             // being for `&mut I` (E0277 at the expression))
             if let (Expr::Ref(false, inner), Some(Ty::Struct(s))) = (strip_paren(fexpr), bt)
                 && borrowed_iter.is_none()
-                && self.prog.method(s, "next").is_some()
-                && self.prog.method(s, "into_iter").is_none()
+                && self.prog.std_method(s, "next").is_some()
+                && self.prog.std_method(s, "into_iter").is_none()
                 && let Some(it @ Ty::Ref(..)) = self.peek(inner).map(|t| Ty::Ref(false, intern(t)))
                 && self.strip_refs(it) == Ty::Struct(s)
             {
@@ -1321,7 +1334,11 @@ impl Cx<'_> {
                 })
             };
             let src_e: &Expr = match via {
-                Some(v) => self.keep_expr(v),
+                Some(v) => {
+                    let v = self.keep_expr(v);
+                    if let Some(t) = input { self.keep_to_std(v, t); }
+                    v
+                }
                 None => match self.tuple_adapter(fexpr, fpat) {
                     Some(iter) => self.keep_expr(iter),
                     None => fexpr,
@@ -1376,11 +1393,8 @@ impl Cx<'_> {
             let call: &Expr = self.keep_expr(mcall(iter, "next", vec![]));
             // (the loop takes Iterator's `next`, not an inherent one of the iterator's type beside it: object's
             // `for node in &mut self.node_iter` with `NodeIterator::next(&mut self) -> Result<Option<..>>`)
-            if let Ty::Struct(s) | Ty::Ref(true, &Ty::Struct(s)) = t
-                && self.prog.self_method(s, "next").is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none())
-                && self.prog.implements(Ty::Struct(s), "Iterator")
-            {
-                self.explicit_traits.insert(call as *const Expr as usize, "Iterator".to_string());
+            if let Ty::Struct(_) | Ty::Ref(true, Ty::Struct(_)) = t {
+                self.keep_to_std(call, t);
             }
             let pat = Pat::TupleStruct(path_of("Some"), vec![(**fpat).clone()]);
             let written_item = self.gen_iter_item(fexpr, 0);
@@ -1558,6 +1572,7 @@ impl Cx<'_> {
             None if clone_elems => {
                 self.bind("__exr_cl".into(), Ty::Ref(false, intern(elem)), Some(addr));
                 let ce = self.keep_expr(mcall(path_expr("__exr_cl"), "clone", vec![]));
+                self.keep_to_std(ce, elem);
                 self.expr(ce, Some(elem))?
             }
             None => self.read(Place::Mem(addr, 0, elem)),
@@ -2230,9 +2245,14 @@ impl Cx<'_> {
             let (xv, xt) = self.expr(x, elem)?;
             let (nv, nt) = self.expr(n, Some(Ty::Usize))?;
             self.same(SP, nt, Ty::Usize)?;
+            // (`from_elem<T: Clone>`, whatever n is)
+            if self.user_code && (self.env_rigid || !self.prog.holds_placeholder(xt, 0)) && self.prog.lacks_clone_trait(xt) {
+                let code = if self.env_rigid { super::RIGID_REPEAT_BOUND } else { "(E0277)" };
+                return err(expr_start(x), format!("the trait bound `{}: Clone` is not satisfied {code}", self.prog.tn(xt)));
+            }
             let nv = nv.unwrap();
-            // (elements that need drop are cloned into place: `Vec::new()` + `resize(n, x)`)
-            if self.needs_drop(xt) {
+            // (elements that need drop, or have a hand-written Clone, are cloned into place: `Vec::new()` + `resize(n, x)`)
+            if !self.clone_trivial(xt, 0) && (self.needs_drop(xt) || self.prog.index.contains_key("Vec::resize")) {
                 let Some(xv) = xv else { return Ok((None, Ty::Never)) };
                 if !self.prog.index.contains_key("Vec::resize") {
                     return err(SP, "`vec![x; n]` needs a `Copy` element");
@@ -2718,7 +2738,7 @@ impl Cx<'_> {
                 // The condition in assert! is negated before it is tested.
                 // An overloaded Not may itself produce the required bool.
                 let overloaded = self.prog.impld_traits.contains("Not");
-                let negate = overloaded && matches!(self.peek(c), Some(Ty::Struct(sid)) if self.prog.method(sid, "not").is_some());
+                let negate = overloaded && matches!(self.peek(c), Some(Ty::Struct(sid)) if self.prog.std_method(sid, "not").is_some());
                 let c: &Expr = self.keep_expr(if negate {
                     Expr::Unary("!".into(), Box::new(c.clone()), crate::parse::Span::default())
                 } else { c.clone() });
@@ -3614,7 +3634,7 @@ impl Cx<'_> {
             && method == "try_into" && generics.is_empty() && args.is_empty()
             && let Some(target) = output.filter(known)
             && let Some(source) = self.peek(receiver)
-            && !matches!(self.strip_refs(source), Ty::Struct(sid) if self.prog.method(sid, "try_into").is_some())
+            && !matches!(self.strip_refs(source), Ty::Struct(sid) if self.prog.std_method(sid, "try_into").is_some())
             && let Some((_, result, _)) = self.prog.std_try_into_via_try_from(source, target)
         {
             return Some(result);
@@ -3963,7 +3983,7 @@ impl Cx<'_> {
                 };
                 // The source and destination together determine the From implementation and its type arguments.
                 let from = match rety {
-                    Ty::Struct(rs) => self.prog.method(rs, "from"),
+                    Ty::Struct(rs) => self.prog.std_method(rs, "from"),
                     Ty::Unit | Ty::Bool | Ty::Char => self.prog.prim_method(rety, "from"),
                     ty if ty.is_int() || ty.is_float() => self.prog.prim_method(ty, "from"),
                     _ => None,
@@ -6036,7 +6056,7 @@ impl Cx<'_> {
             && self.std_struct_name(sid) == "Vec" && ft.params.len() == 1
             && q.as_deref().is_none_or(|ty| self.parse_ty(ty).is_ok_and(|t| matches!(t, Ty::Struct(owner)
                 if self.prog.base_of(owner) == self.prog.base_of(sid) && (t == ft.ret || has_hole(self.prog, t)))))
-            && let Some(id) = self.prog.method(sid, "from_iter")
+            && let Some(id) = self.prog.std_method(sid, "from_iter")
         {
             let mut path = p.clone();
             path.segs[0].name = "Vec".into();
