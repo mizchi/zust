@@ -6644,7 +6644,9 @@ impl Cx<'_> {
     /// loan (object's `if let Some(member) = &next_member { file.names = member.data(data)?; next_member = .. }`). Not where the result has an elided region (it is self's), one the
     /// checker does not follow, a projection, or where self's region is declared to outlive another
     pub(crate) fn bk_ret_skips_self_region(&self, id: u32) -> bool {
-        self.prog.sigs[id as usize].has_self && self.bk_ret_skips_reference_region(id, 0)
+        let sig = &self.prog.sigs[id as usize];
+        sig.has_self && (self.bk_ret_skips_reference_region(id, 0)
+            || sig.regions.is_none() && self.bk_ret_skips_argument_region(id, 0))
     }
 
     /// A temporary struct can carry independent loans into a shared method
@@ -6709,13 +6711,37 @@ impl Cx<'_> {
             // signature has no slot for the loan of Sections itself.
             // Preserve the contents of the argument like an explicit
             // dereference, even when R is instantiated with a reference.
-            if !sig.has_self && sig.ret_from == 1 << 63
+            // An associated type of an existing receiver parameter can
+            // carry the parameter's loans, but cannot capture the outer
+            // borrow of self. For example, Value<R, R::Offset> can be
+            // cloned from &Attr<R> even when R itself is a reference.
+            let projected_field = || {
+                let (true, 0, Ty::Struct(s)) = (sig.has_self, index, sig.ret) else { return false };
+                let base = self.prog.base_of(s);
+                if self.prog.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty())
+                    || self.prog.closure_of_struct.contains_key(&base)
+                {
+                    return false;
+                }
+                self.prog.structs[s as usize].args.iter().all(|&arg| {
+                    let param = match arg {
+                        Ty::Param(k) => k,
+                        Ty::Assoc(a) if !crate::ast_types::split_trait_assoc(&a.name).0.starts_with('#') => {
+                            let Ty::Param(k) = a.base else { return false };
+                            k
+                        }
+                        _ => return false,
+                    };
+                    super::names_param(self.prog, sig.params[index], param, 0)
+                })
+            };
+            if (!sig.has_self || index == 0) && sig.ret_from == 1 << 63
                 && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
                 && matches!(sig.params[index], Ty::Ref(false, Ty::Struct(_)))
                 && (0..sig.generics.len().min(64) as u8).any(|k|
                     super::names_param(self.prog, sig.params[index], k, 0) && super::names_param(self.prog, sig.ret, k, 0))
                 && super::regionck::count(self.prog, sig.params[index], 0) == Some(1)
-                && super::regionck::count(self.prog, sig.ret, 0) == Some(0)
+                && (super::regionck::count(self.prog, sig.ret, 0) == Some(0) || projected_field())
                 && !contains_view(self.prog, sig.ret, 0)
             {
                 return true;

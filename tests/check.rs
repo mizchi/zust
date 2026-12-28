@@ -4024,6 +4024,29 @@ fn callbacks_can_copy_fields_but_keep_borrows_of_the_cursor() {
 }
 
 #[test]
+fn owned_method_results_preserve_referent_borrows() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/owned_method_projection.rs");
+    let plain = source.replace("R: Reader, O = <R as Reader>::Offset>(R, O)", "R: Reader>(R)")
+        .replace("self.0.clone(), self.0.offset()", "self.0.clone()");
+    for src in [source, plain.as_str()] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{ds:?}");
+        let leak = src.replace("read<R: Clone + Reader>(mut cursor: Cursor<R>) -> Result<Option<R>, ()> {",
+            "read<'a>() -> Result<Option<&'a str>, ()> { let local = String::new(); let mut cursor = Cursor(local.as_str());")
+            .replace("read(Cursor(text.as_str()))", "read()");
+        let ds = check(&leak);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{ds:?}");
+    }
+    let ds = check("struct Holder<T>(T);
+        struct View<'a, T>(&'a T);
+        impl<T> Holder<T> { fn view(&self) -> View<'_, T> { View(&self.0) } }
+        fn leak<'a, T>(h: Holder<T>) -> View<'a, T> { let r = &h; r.view() }
+        fn main() { let _ = leak(Holder(42)); }");
+    assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{ds:?}");
+}
+
+#[test]
 fn owned_generic_results_keep_loans_in_the_referent() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for result in ["parse(r)", "parse(&x)", "let u = parse(r); u", "let u = parse(&x); u"] {
