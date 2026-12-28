@@ -770,6 +770,16 @@ pub fn display_ty(p: &Program, t: Ty) -> String {
     display_name(&out)
 }
 
+/// The name of an item hoisted out of a fn body as it is written, without the `__h<N>` of each block it was moved out of
+/// (`S__h0`: `S`)
+pub fn unhoisted(name: &str) -> &str {
+    let mut name = name;
+    while let Some((written, _)) = name.rsplit_once("__h").filter(|(w, n)| !w.is_empty() && !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) {
+        name = written;
+    }
+    name
+}
+
 /// A name without the module path zustc flattens it into (`a__b__Hidden`: `Hidden`) and its marks (`#`, `__u_`)
 pub fn display_name(s: &str) -> String {
     let s = s.replace("__u_", "").replace('#', "");

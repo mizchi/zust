@@ -804,12 +804,15 @@ impl Cx<'_> {
                     owned_string = Some(s);
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(s, sref)], span)?.0.unwrap()
                 } else if let Some((id, takes_arguments)) = match t {
+                    // (the macro is the method call `w.write_fmt(..)`: also an inherent one, but where w's type is a
+                    // parameter in the generic body, whose bound's it is)
                     Ty::Struct(sid) => self.prog.method(sid, "write_fmt").filter(|&id| {
                         let sig = &self.prog.sigs[id as usize];
                         sig.impl_trait.is_none() && sig.has_self
+                            && !self.gen_ty(d, 0).is_some_and(|t| matches!(self.strip_refs(t), Ty::Param(_)))
                             && matches!(sig.params.as_slice(), [Ty::Ref(true, _), Ty::Struct(args)] if self.std_struct_name(*args) == "Arguments")
                     }).map(|id| (id, true))
-                        .or_else(|| self.prog.method(sid, "write_str").map(|id| (id, false)))
+                        .or_else(|| self.prog.std_method(sid, "write_str").map(|id| (id, false)))
                         .or_else(|| self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true))),
                     Ty::Ref(true, Ty::Slice(Ty::U8)) => self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true)),
                     _ => None,
@@ -1303,7 +1306,7 @@ impl Cx<'_> {
         let writes = |cx: &Self, t: Ty| {
             Some(t) == fty
                 || Some(t) == sty
-                || matches!(t, Ty::Struct(s) if cx.prog.method(s, "write_str").is_some())
+                || matches!(t, Ty::Struct(s) if cx.prog.std_method(s, "write_str").is_some())
                 || cx.prog.trait_fn_for("Write", "write_fmt", t).is_some()
         };
         // (through a `&mut` too: `write!(b, ..)` of a `b: &mut Box<String>` is `**b`)
@@ -1316,7 +1319,7 @@ impl Cx<'_> {
             // path writes through as it is, the Box's pair being the object's (`*b` is unsized))
             Some(Ty::Box(Ty::Dyn(_))) => None,
             Some(Ty::Box(inner)) => Some(*inner),
-            Some(t @ Ty::Struct(sid)) if !writes(self, t) && self.prog.method(sid, "deref_mut").is_some() => self.deref_target(sid),
+            Some(t @ Ty::Struct(sid)) if !writes(self, t) && self.prog.std_method(sid, "deref_mut").is_some() => self.deref_target(sid),
             _ => None,
         };
         match target {
@@ -1361,7 +1364,7 @@ impl Cx<'_> {
         let deref_mut = match d {
             Expr::Unary(op, x, _) if op == "*" => self
                 .bk_place(x)
-                .filter(|(_, t)| matches!(t, Some(Ty::Struct(sid)) if self.prog.method(*sid, "deref_mut").is_some())),
+                .filter(|(_, t)| matches!(t, Some(Ty::Struct(sid)) if self.prog.std_method(*sid, "deref_mut").is_some())),
             _ => None,
         };
         let is_deref_mut = deref_mut.is_some();
@@ -1762,10 +1765,12 @@ impl Cx<'_> {
         let sd = &self.prog.structs[sid as usize];
         let tuple = self.prog.is_tuple(b);
         let bname = self.prog.structs[b as usize].name.clone();
-        // (a name inside a module `m__Ty` (a clashing name flattened) is shown with its original name)
-        let bname = match bname.rfind("__") {
-            Some(i) if i > 0 && !bname.starts_with('_') => bname[i + 2..].to_string(),
-            _ => bname,
+        // (a name inside a module `m__Ty` (a clashing name flattened) is shown with its original name, and so is that of
+        // a type of a fn body, `Ty__h<N>` (one per block it is hoisted out of))
+        let shown = crate::traits::unhoisted(&bname);
+        let bname = match shown.rfind("__") {
+            Some(i) if i > 0 && !shown.starts_with('_') => shown[i + 2..].to_string(),
+            _ => shown.to_string(),
         };
         // The candidates of (name, fields (name, type, offset), whether named). Per discriminant for an enum
         let shapes: Vec<(Option<i128>, String, Vec<(String, Ty, u32)>, bool)> = if sd.is_enum {
@@ -2178,6 +2183,13 @@ impl Cx<'_> {
         Ok(res)
     }
 
+    /// keep_to_std of the comparison in `__exr_pord_code::<()>(&__exr_ca.partial_cmp(__exr_cb))`
+    pub(crate) fn keep_comparison_to_std(&mut self, e: &Expr, t: Ty) {
+        if let Expr::Call(_, args) = e && let [Expr::Ref(_, call)] = args.as_slice() {
+            self.keep_to_std(call, t);
+        }
+    }
+
     /// The ordering of a, b (addresses of values of t). Like derive(PartialOrd), compares fields / elements lexicographically from the front.
     /// If there is a hand-written partial_cmp / cmp, calls it
     pub(crate) fn cmp_at(&mut self, a: Value, b: Value, t: Ty) -> R<Value> {
@@ -2266,7 +2278,7 @@ impl Cx<'_> {
                 }
                 let user = ["partial_cmp", "cmp"]
                     .into_iter()
-                    .find(|m| !self.prog.is_tuple(sid) && self.prog.self_method(sid, m).is_some());
+                    .find(|m| !self.prog.is_tuple(sid) && self.prog.std_method(sid, m).is_some_and(|id| self.prog.sigs[id as usize].has_self));
                 if let Some(m) = user {
                     // A hand-written impl: `__exr_pord_i32(&__a.partial_cmp(__b))`
                     let r = Ty::Ref(false, intern(t));
@@ -2282,6 +2294,7 @@ impl Cx<'_> {
                     };
                     let e = crate::parse::parse_expr(src)?;
                     let e = self.keep_expr(e);
+                    self.keep_comparison_to_std(e, t);
                     let (v, _) = self.expr(e, Some(Ty::I32))?;
                     self.scopes.pop();
                     return Ok(v.unwrap());
@@ -2348,6 +2361,12 @@ impl Cx<'_> {
         if !self.prog.index.contains_key(helper) {
             return Ok(None);
         }
+        // (a call that names std's trait, `PartialOrd::partial_cmp(a, b)`: its impl's method, not one of the type's own nor
+        // another trait's of the name)
+        let of_std = self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr == trait_name);
+        let written = |prog: &Program, sid: u32| {
+            if of_std { prog.std_method(sid, &name).filter(|&id| prog.may_be_std_method(id, &name)) } else { prog.self_method(sid, &name) }
+        };
         // If there is a hand-written cmp, an ordinary method call
         if let Some(mut t) = self.peek(&**receiver) {
             while let Ty::Ref(_, i) = t {
@@ -2358,7 +2377,7 @@ impl Cx<'_> {
                 return Ok(None);
             }
             if let Ty::Struct(sid) = t {
-                if self.prog.self_method(sid, &name).is_some() {
+                if written(self.prog, sid).is_some() {
                     return Ok(None);
                 }
                 let iterator_cmp = self.prog.self_default_method(sid, &name)
@@ -2385,7 +2404,7 @@ impl Cx<'_> {
         let (ra, rt) = self.ord_addr(v, t);
         // (`Abs(-3).cmp(&b)`: a hand-written impl found only once the receiver's type is known after evaluation calls that method with the evaluated value)
         if let Ty::Struct(sid) = rt {
-            if let Some(id) = self.prog.self_method(sid, &name) {
+            if let Some(id) = written(self.prog, sid) {
                 let args: Vec<&Expr> = margs.iter().collect();
                 return self.call_fn(id, Some((ra, Ty::Ref(false, intern(rt)))), &args, None, None, SP).map(Some);
             }

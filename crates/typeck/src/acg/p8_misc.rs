@@ -59,7 +59,7 @@ impl Cx<'_> {
         let accepts_refs = matches!(bname.as_str(), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque") && self.prog.method(sid, "__extend_ref").is_some();
         // (other collections and String: make the argument an iterator, then go to the prelude's extend)
         let other = matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String" | "VecDeque" | "LinkedList")
-            && self.prog.method(sid, "extend").is_some();
+            && self.prog.std_method(sid, "extend").is_some();
         if !accepts_refs && !other {
             return Ok(None);
         }
@@ -95,6 +95,7 @@ impl Cx<'_> {
             Some(_) => Some(mcall(paren(arg), "into_iter", vec![])),
         };
         let iter_e: Option<&'static Expr> = iter_e.map(|e| self.keep_expr(e));
+        if let (Some(e), Some(t)) = (iter_e, at) { self.keep_to_std(e, t); }
         self.scopes.push(vec![]);
         // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
         let array = match (at, strip_paren(arg)) {
@@ -135,6 +136,7 @@ impl Cx<'_> {
             self.bind("__exr_ext0".into(), t, v);
             let m = if matches!(t, Ty::Ref(..)) { "iter" } else { "into_iter" };
             let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
+            self.keep_to_std(e, t);
             let (v2, t2) = self.expr(e, None)?;
             v = v2;
             t = t2;
@@ -577,6 +579,8 @@ impl Cx<'_> {
             return Ok(None);
         }
         let receiver_ty = self.peek(receiver);
+        // (a call that names std's Clone is not of the type's own `clone`)
+        let names_clone = self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == "clone" && tr == "Clone") && !self.prog.user_traits.contains("Clone");
         // A derived Clone takes &S before autoderef can reach S::clone(self).
         let derived_first = receiver_ty.is_some_and(|ty| self.prog.derived_clone_first(ty));
         // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
@@ -605,10 +609,13 @@ impl Cx<'_> {
             // (neither when a trait of the program gives S a `clone` (a default fn of `impl Duplicate for S {}`): that is
             // the method called)
             // (a method: an associated `fn clone() -> S` is not called by `r.clone()`)
-            let user_clone = |sid: u32| self.prog.trait_clone_fns && self.prog.default_method(sid, "clone").is_some_and(|d| self.prog.sigs[d as usize].has_self);
+            // (nor by one that names Clone, or where the trait has no impl for S or is not in scope)
+            let user_clone = |sid: u32| self.prog.trait_clone_fns && !names_clone
+                && self.prog.applicable_self_default_method(sid, "clone")
+                    .is_some_and(|d| self.explicit_trait.is_some() || !self.user_code || !self.struct_trait_out_of_scope(d, sid, "clone"));
             if let Ty::Box(inner @ Ty::Struct(sid)) = pt
                 && self.prog.lacks_clone_trait(*inner)
-                && self.prog.method(*sid, "clone").is_some()
+                && self.prog.std_method(*sid, "clone").is_some()
                 && self.prog.boxed_clone_impl(pt).is_none()
             {
                 return Ok(None);
@@ -653,7 +660,7 @@ impl Cx<'_> {
             // bounds an argument does not meet (`Bar<NotClone>`), or a type of the program's with no clone)
             if let (Ty::Struct(sid), true) = (pt, self.user_code) {
                 let b = self.prog.base_of(sid);
-                if self.not_clone(pt, 0) && self.prog.method(sid, "deref").is_none() && self.prog.method(b, "deref").is_none() && !user_clone(sid) {
+                if self.not_clone(pt, 0) && self.prog.std_method(sid, "deref").is_none() && self.prog.std_method(b, "deref").is_none() && !user_clone(sid) {
                     if let Some(m) = closure_err(sid) {
                         return err(SP, m);
                     }
@@ -718,7 +725,7 @@ impl Cx<'_> {
                 t = *i;
             }
             if let Ty::Struct(sid) = t {
-                if !derived_first && (self.prog.method(sid, "clone").is_some() || user_clone(sid)) {
+                if !derived_first && (self.called_method(sid, "clone").is_some() || user_clone(sid)) {
                     return Ok(None);
                 }
             }
@@ -739,7 +746,7 @@ impl Cx<'_> {
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)
         if let Ty::Struct(sid) = t {
-            if !derived_first && let Some(id) = self.prog.method(sid, "clone") {
+            if !derived_first && let Some(id) = self.called_method(sid, "clone") {
                 for source in sources {
                     self.bk.src(source);
                 }
@@ -754,7 +761,8 @@ impl Cx<'_> {
                 self.bk.src(source);
             }
         }
-        if !self.needs_drop(t) {
+        // (a type that needs no drop but has a hand-written Clone in it is cloned by it, as derive(Clone) calls it)
+        if self.clone_trivial(t, 0) {
             if t.is_agg() {
                 // An aggregate value is represented by its address. The clone needs its
                 // own storage so a mutable borrow of it cannot write to the original.
@@ -842,7 +850,7 @@ impl Cx<'_> {
             // inherent method of the same name can return another type.
             Ty::Struct(sid) if self.prog.derived.get(&self.prog.base_of(sid))
                 .is_some_and(|traits| traits.iter().any(|name| name == "Clone")) => None,
-            Ty::Struct(sid) => self.prog.method(sid, "clone"),
+            Ty::Struct(sid) => self.prog.std_method(sid, "clone"),
             Ty::Box(_) => self.prog.boxed_clone_impl(t),
             _ => None,
         };
@@ -993,7 +1001,7 @@ impl Cx<'_> {
         }
         match t {
             Ty::Struct(sid) => {
-                if self.prog.method(sid, "clone").is_some() {
+                if self.prog.std_method(sid, "clone").is_some() {
                     return false;
                 }
                 let sd = &self.prog.structs[sid as usize];
@@ -1311,11 +1319,13 @@ impl Cx<'_> {
             let key = format!("{bname}::{}default", "__ref_".repeat(refs));
             // (of std's several, `impl<T: Default> Default for Rc<T>` beside `impl Default for Rc<str>`: the one whose
             // bounds hold for t)
+            // (never the type's own `default`, or another trait's)
+            let std = |c: &u32| self.prog.may_be_std_method(*c, "default");
             let id = match self.prog.overloads.get(&key) {
-                Some(group) if group.len() > 1 && refs == 0 => group.iter().copied().find(|&c| self.prog.impl_bounds_hold(c, t)),
+                Some(group) if group.len() > 1 && refs == 0 => group.iter().copied().filter(std).find(|&c| self.prog.impl_bounds_hold(c, t)),
                 _ => None,
             };
-            if let Some(id) = id.or_else(|| self.prog.index.get(&key).copied()) {
+            if let Some(id) = id.or_else(|| self.prog.index.get(&key).copied().filter(std)) {
                 let sig0 = self.prog.sigs[id as usize].clone();
                 let (fid, sig) = if sig0.is_generic() {
                     let mut sol = vec![None; sig0.generics.len()];

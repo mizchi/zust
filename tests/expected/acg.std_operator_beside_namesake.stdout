@@ -1,0 +1,137 @@
+-- op_add_ia
+W(17) W(17) W(17) W(17)
+W(17)
+Some(W(17))
+Some(W(17))
+W(17) W(17)
+-- op_bitand_ia
+W(4) W(4) W(4) W(4)
+W(0)
+Some(W(4))
+Some(W(4))
+W(4) W(4)
+-- op_bitor_ia
+W(13) W(13) W(13) W(13)
+W(15)
+Some(W(13))
+Some(W(13))
+W(13) W(13)
+-- op_bitxor_ia
+W(9) W(9) W(9) W(9)
+W(13)
+Some(W(9))
+Some(W(9))
+W(9) W(9)
+-- op_div_ia
+W(2) W(2) W(2) W(2)
+W(2)
+Some(W(2))
+Some(W(2))
+W(2) W(2)
+-- op_mul_ia
+W(60) W(60) W(60) W(60)
+W(72)
+Some(W(60))
+Some(W(60))
+W(60) W(60)
+-- op_neg_ia
+W(-12) W(-12) W(-12) [W(-12)]
+W(-12) W(-12)
+-- op_not_ia
+W(-13) W(-13) W(-13) [W(-13)]
+W(-13) W(-13)
+-- op_rem_ia
+W(2) W(2) W(2) W(2)
+W(0)
+Some(W(2))
+Some(W(2))
+W(2) W(2)
+-- op_shl_ia
+W(384) W(384) W(384) W(384)
+W(384)
+Some(W(384))
+Some(W(384))
+W(384) W(384)
+-- op_shr_ia
+W(0) W(0) W(0) W(0)
+W(0)
+Some(W(0))
+Some(W(0))
+W(0) W(0)
+-- op_sub_ia
+W(7) W(7) W(7) W(7)
+W(7)
+Some(W(7))
+Some(W(7))
+W(7) W(7)
+-- op_add_ta
+W(17) W(17) W(17) W(17)
+W(17)
+Some(W(17))
+Some(W(17))
+W(17) W(17)
+-- op_bitand_ta
+W(4) W(4) W(4) W(4)
+W(0)
+Some(W(4))
+Some(W(4))
+W(4) W(4)
+-- op_bitor_ta
+W(13) W(13) W(13) W(13)
+W(15)
+Some(W(13))
+Some(W(13))
+W(13) W(13)
+-- op_bitxor_ta
+W(9) W(9) W(9) W(9)
+W(13)
+Some(W(9))
+Some(W(9))
+W(9) W(9)
+-- op_div_ta
+W(2) W(2) W(2) W(2)
+W(2)
+Some(W(2))
+Some(W(2))
+W(2) W(2)
+-- op_mul_ta
+W(60) W(60) W(60) W(60)
+W(72)
+Some(W(60))
+Some(W(60))
+W(60) W(60)
+-- op_neg_ta
+W(-12) W(-12) W(-12) [W(-12)]
+W(-12) W(-12)
+-- op_not_ta
+W(-13) W(-13) W(-13) [W(-13)]
+W(-13) W(-13)
+-- op_rem_ta
+W(2) W(2) W(2) W(2)
+W(0)
+Some(W(2))
+Some(W(2))
+W(2) W(2)
+-- op_shl_ta
+W(384) W(384) W(384) W(384)
+W(384)
+Some(W(384))
+Some(W(384))
+W(384) W(384)
+-- op_shr_ta
+W(0) W(0) W(0) W(0)
+W(0)
+Some(W(0))
+Some(W(0))
+W(0) W(0)
+-- op_sub_ta
+W(7) W(7) W(7) W(7)
+W(7)
+Some(W(7))
+Some(W(7))
+W(7) W(7)
+-- path_shl
+12 102
+102 34 304 101
+-- bound_shl
+6

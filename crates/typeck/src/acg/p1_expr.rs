@@ -60,6 +60,9 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
     }
 }
 
+/// The locals that hold the operands of `<A as Shl<B>>::shl(a, b)` while its call is lowered (call_inner)
+const SHIFT_OPERANDS: [&str; 2] = ["__shift_lhs", "__shift_rhs"];
+
 impl Cx<'_> {
     /// Resolve an alias to a concrete record for a struct literal or pattern.
     /// This includes an explicit argument to `type Type<T> = T`.
@@ -386,12 +389,12 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(sid) = t else { return Ok(None) };
                 match self.prog.field(sid, f) {
-                    Some(_) if self.inaccessible_field_at(sid, f, sp.at).is_some() && self.prog.method(sid, "deref").is_some() => Ok(None),
+                    Some(_) if self.inaccessible_field_at(sid, f, sp.at).is_some() && self.prog.std_method(sid, "deref").is_some() => Ok(None),
                     Some((ft, _)) => {
                         self.field_privacy(sid, f, sp.at)?;
                         Ok(Some(ft))
                     }
-                    None if self.prog.method(sid, "deref").is_some() || self.prog.is_placeholder(sid) => Ok(None),
+                    None if self.prog.std_method(sid, "deref").is_some() || self.prog.is_placeholder(sid) => Ok(None),
                     None => Err(self.at(sp.at, format!("no field `{f}` on type `{}` (E0609)", self.prog.tn(t)))),
                 }
             }
@@ -760,7 +763,7 @@ impl Cx<'_> {
                     let mut over = true;
                     let mut found = false;
                     for _ in 0..128 {
-                        let Some(d) = self.prog.method(t, "deref") else {
+                        let Some(d) = self.prog.std_method(t, "deref") else {
                             over = false;
                             break;
                         };
@@ -1062,8 +1065,8 @@ impl Cx<'_> {
                     // (a Deref value that is not a place (`*(*rc).borrow()`, a guard returned by a call the type records
                     // did not name): its deref on the value already computed, which lives to the end of the statement)
                     (Some(a), Ty::Struct(sid)) if self.user_deref_sid(x, sid).is_some() => {
-                        let m = if self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
-                        let did = self.prog.method(sid, m).unwrap();
+                        let m = if self.prog.std_method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
+                        let did = self.prog.std_method(sid, m).unwrap();
                         self.own_temp(a, t);
                         let (pv, pt) = self.call_fn_vals(did, &[(a, Ty::Ref(m == "deref_mut", intern(t)))], SP)?;
                         match (pv, pt) {
@@ -1179,14 +1182,15 @@ impl Cx<'_> {
             Expr::Index(b, k, span)
                 if matches!(self.peek_or_static(b).map(|t| self.strip_refs(t)),
                     Some(Ty::Struct(sid)) if self.vec_fields(sid).is_none()
-                        && (self.prog.method(sid, "index").is_some() || self.prog.method(sid, "index_mut").is_some())) =>
+                        && (self.prog.std_method(sid, "index").is_some() || self.prog.std_method(sid, "index_mut").is_some())) =>
             {
                 let Some(Ty::Struct(sid)) = self.peek_or_static(b).map(|t| self.strip_refs(t)) else { unreachable!() };
                 // (a read by value is index's, as rustc: the two impls may give different elements (index_read))
                 // (and a place only read or borrowed shared, `items[k].get()` with `get(&self)`: Index's too)
-                let read = (std::mem::take(&mut self.index_read) == e as *const Expr as usize || !self.bk.place_mut) && self.prog.method(sid, "index").is_some();
-                let m = if self.prog.method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
+                let read = (std::mem::take(&mut self.index_read) == e as *const Expr as usize || !self.bk.place_mut) && self.prog.std_method(sid, "index").is_some();
+                let m = if self.prog.std_method(sid, "index_mut").is_some() && !read { "index_mut" } else { "index" };
                 let e = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(b.clone())), m.to_string(), vec![], vec![(**k).clone()], *span));
+                self.keep_to_std(e, Ty::Struct(sid));
                 // (index_mut is used for reads too: the borrow checker sees a shared borrow; a write is checked on the
                 // place itself)
                 self.bk.shared_recv = e as *const Expr as usize;
@@ -1339,7 +1343,7 @@ impl Cx<'_> {
         if let Expr::Unary(op, x, _) = strip_paren(base)
             && op == "*"
             && let Some(Ty::Struct(sid)) = self.peek(x)
-            && self.prog.method(sid, "deref").is_some()
+            && self.prog.std_method(sid, "deref").is_some()
         {
             let (place, _) = self.bk_place(x)?;
             return (place.owned_len_pub() == place.proj.len()).then_some(place.local);
@@ -1353,7 +1357,7 @@ impl Cx<'_> {
             ty = *inner;
         }
         let Ty::Struct(sid) = ty else { return None };
-        if self.prog.field(sid, field).is_some() || self.prog.method(sid, "deref").is_none() {
+        if self.prog.field(sid, field).is_some() || self.prog.std_method(sid, "deref").is_none() {
             return None;
         }
         let (place, _) = self.bk_place(base)?;
@@ -1469,8 +1473,8 @@ impl Cx<'_> {
                     Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some()
                         || self.prog.structs[self.prog.base_of(sid) as usize].name == "String"
                         || (self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
-                            && self.prog.method(sid, "index").is_none()
-                            && self.prog.method(sid, "deref")
+                            && self.prog.std_method(sid, "index").is_none()
+                            && self.prog.std_method(sid, "deref")
                                 .is_some_and(|m| matches!(self.strip_refs(self.prog.sigs[m as usize].ret), Ty::Slice(_) | Ty::Str))),
                     _ => false,
                 };
@@ -2109,7 +2113,7 @@ impl Cx<'_> {
         if let (Some(want @ Ty::Ref(m2, wi @ Ty::Dyn(_))), Some(v0), Ty::Ref(m1, Ty::Struct(sid0))) = (expected, v, t) {
             let base = self.prog.base_of(*sid0);
             let md = self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
-            if md && Ty::Struct(*sid0).is_dst_struct() && (m1 || !m2) && self.prog.method(*sid0, "deref").is_some() {
+            if md && Ty::Struct(*sid0).is_dst_struct() && (m1 || !m2) && self.prog.std_method(*sid0, "deref").is_some() {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
                     return Ok((Some(r), want));
                 }
@@ -2185,7 +2189,7 @@ impl Cx<'_> {
                 || (!m2 && !self.trait_pick && *wi == Ty::Str
                     && matches!(self.prog.structs[base as usize].name.as_str(), "PathBuf" | "__CowPath")
                     && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
-            if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
+            if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.std_method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
                     return Ok((Some(r), want));
                 }
@@ -2245,7 +2249,7 @@ impl Cx<'_> {
             let cstring = !m && self.prog.structs[self.prog.base_of(s) as usize].name == "CString" && self.prog.method(s, "as_c_str").is_some();
             let name = if cstring {
                 "as_c_str"
-            } else if m && self.prog.method(s, "deref_mut").is_some() {
+            } else if m && self.prog.std_method(s, "deref_mut").is_some() {
                 "deref_mut"
             } else {
                 "deref"
@@ -2307,7 +2311,7 @@ impl Cx<'_> {
                 return Ok(Some(value));
             }
             let Ty::Struct(s2) = *inner else { return Ok(None) };
-            if self.prog.method(s2, "deref").is_none() {
+            if self.prog.std_method(s2, "deref").is_none() {
                 return Ok(None);
             }
             cur = r;
@@ -4742,7 +4746,7 @@ impl Cx<'_> {
             return None;
         }
         let target = *self.prog.structs[sid as usize].args.first()?;
-        Some((sid, target, self.prog.method(sid, "deref_mut").is_some()))
+        Some((sid, target, self.prog.std_method(sid, "deref_mut").is_some()))
     }
 
     /// A RefCell, or a reference / Box / Rc / Arc to one (what `c.borrow()` reaches by auto-deref)
@@ -9615,7 +9619,7 @@ impl Cx<'_> {
                                 return None;
                             }
                             let Ty::Struct(sid) = gt else { return None };
-                            let id = self.prog.method(sid, "into_iter")?;
+                            let id = self.prog.std_method(sid, "into_iter")?;
                             // (the method is the generic one, `IntoIter<T0>`: the instance's arguments go in)
                             let args = self.prog.structs[sid as usize].args.clone();
                             let ret = self.prog.subst(self.prog.sigs[id as usize].ret, &args);
@@ -10956,7 +10960,7 @@ impl Cx<'_> {
             // later coercion of the cloned owner to Arc<dyn Trait>.
             && (self.prog.is_prelude_rc(base)
                 || self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Clone"))
-                    && self.prog.method(base, "clone").is_none())
+                    && self.prog.std_method(base, "clone").is_none())
             && let Some(Ty::Ref(_, Ty::Struct(sid))) = self.peek(arg)
             && self.prog.base_of(*sid) == base
         {
@@ -11827,7 +11831,15 @@ impl Cx<'_> {
         // Calls through std's modules use the last two segments of the trait path.
         // Keep the receiver type of `<S as std::fmt::Display>::fmt` on the shortened path.
         if let Expr::Path(owner, p) = &**func {
-            if let Some(k) = self.prog.std_trait_path_skip(p) {
+            // (not the call that `<A as Shl<B>>::shl(a, b)` is lowered to below, whose long path keeps it from the same
+            // lowering: typenum's `(UInt { msb: self, lsb: B0 }).shl(rhs - B1)`)
+            let lowered = matches!(cargs.first(), Some(Expr::Path(None, a)) if ident_of(a) == Some(SHIFT_OPERANDS[0]));
+            let skip = match owner {
+                Some(_) if lowered => None,
+                Some(_) => self.prog.std_qualified_path_skip(p),
+                None => self.prog.std_trait_path_skip(p),
+            };
+            if let Some(k) = skip {
                 let path = crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), ..p.clone() };
                 let tail = Expr::Path(owner.clone(), path);
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
@@ -11887,12 +11899,13 @@ impl Cx<'_> {
             if from && !self.prog.tdb.user.contains("From") && self.prog.structs[sid as usize].placeholder.is_none() {
                 // (x of that struct already: std's `impl<T> From<T> for T`, the value itself (`.map(From::from)` of a
                 // Cow into R = Cow<str>, serde's borrow_cow_str), not one of the struct's other `from`s)
-                if self.peek(arg) == Some(want) {
+                // (never a literal, whose type inference takes for the result's, `let w: W = From::from(4)`)
+                if self.peek(arg) == Some(want) && !matches!(strip_paren(arg), Expr::Lit(..) | Expr::Unary(..)) {
                     return self.expr(arg, Some(want));
                 }
                 let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
                 let source = self.peek(arg);
-                if let Some(id) = self.prog.method(sid, "from").filter(|_| !is_vec || !self.std_vec_from(source)) {
+                if let Some(id) = self.prog.std_method(sid, "from").filter(|_| !is_vec || !self.std_vec_from(source)) {
                     let id = self.from_for_source(sid, id, source);
                     let args: [&Expr; 1] = [arg];
                     return self.call_fn(id, None, &args, None, Some(want), SP);
@@ -12172,7 +12185,7 @@ impl Cx<'_> {
                     self.check_numeric_from_path(p)?;
                 }
                 let candidate = self.callee(func).map(|(id, _)| id).or_else(|| match ty {
-                    Ty::Struct(sid) => self.prog.method(sid, "from"),
+                    Ty::Struct(sid) => self.prog.std_method(sid, "from"),
                     _ => None,
                 });
                 if candidate.is_none_or(|id| {
@@ -12553,7 +12566,7 @@ impl Cx<'_> {
                             Some(Ty::Struct(id)) if self.std_struct_name(id) == "__CowOsStr" => "__CowOsStr",
                             _ => "__CowStr",
                         };
-                        if self.prog.struct_index.get(target).is_some_and(|&id| self.prog.method(id, "from").is_some()) {
+                        if self.prog.struct_index.get(target).is_some_and(|&id| self.prog.std_method(id, "from").is_some()) {
                             let mut path = p.clone();
                             path.segs[0].name = target.into();
                             path.segs[0].text = target.into();
@@ -12855,6 +12868,10 @@ impl Cx<'_> {
                 self.same(expr_start(arg), actual, ty)?;
             }
             let e = self.keep_expr(e);
+            // (`Ord::cmp(&a, &b)` beside another method of the name: std's trait's)
+            if let (Expr::Path(None, p), Expr::MethodCall(..)) = (&**func, e) && let [.., tr, method] = p.segs.as_slice() {
+                self.keep_ufcs_to_std(e, &tr.name, &method.name);
+            }
             // (`crate::a::M::m(&x)`: the trait the path names, which a trait in scope must not replace)
             if let (Expr::Path(None, p), Expr::MethodCall(..)) = (&**func, e) {
                 let pp = crate::program::PPath::of(p);
@@ -12901,7 +12918,7 @@ impl Cx<'_> {
                 && let (Ok(lhs), Ok(rhs)) = (self.parse_ty(q), self.parse_ty(rhs_syntax))
                 && self.has_structured_bound("Shl", lhs, &[rhs])
             {
-                let names = ["__shift_lhs", "__shift_rhs"];
+                let names = SHIFT_OPERANDS;
                 let pattern = Pat::Tuple(names.iter().map(|&name| Pat::Ident(false, false, name.into(), None)).collect());
                 let types = crate::parse::Ty::Tuple(vec![(**q).clone(), rhs_syntax.clone()]);
                 let values = Expr::Tuple(vec![first.clone(), second.clone()]);
@@ -12922,6 +12939,7 @@ impl Cx<'_> {
                     Some(Ty::Ref(tr.name == "AsMut", crate::types::intern(self.parse_ty(ty)?)))
                 } else { expected };
                 let e = self.keep_expr(e);
+                if let [.., tr, method] = p.segs.as_slice() { self.keep_ufcs_to_std(e, &tr.name, &method.name); }
                 return self.expr(e, target);
             }
             if let Some(e) = self.dyn_ufcs(q, p, first, &cargs[1..])? {
@@ -13027,7 +13045,7 @@ impl Cx<'_> {
                     | "Shr" | "PartialEq" | "PartialOrd" | "Ord" | "Iterator" | "IntoIterator" | "Into" | "AsRef" | "AsMut" | "Hash"
                     | "Deref" | "DerefMut" | "Borrow" | "ToOwned" | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "Index"
                     | "Drop" | "Fn" | "FnMut" | "FnOnce" | "Debug" | "Display"
-            );
+            ) || p.segs.len() == 2 && self.prog.std_path_beside_namesake(&p.segs[0].name, &p.segs[1].name);
             // (a user trait only when the path names no function itself: itoa's `Unsigned::fmt(x, buf)` does)
             let direct = self.prog.fn_by_p(&PPath::of(p), self.self_sid);
             // (`Foo::<i32>::get`: with arguments, the first segment is the trait, not a module)
@@ -13092,8 +13110,10 @@ impl Cx<'_> {
                 // `Deref::deref(&w)` / `DerefMut::deref_mut(&mut w)` of a type with an inherent one of that name)
                 let deref = matches!((p.segs[0].name.as_str(), p.segs[1].name.as_str()), ("Deref", "deref") | ("DerefMut", "deref_mut"))
                     && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some(p.segs[0].name.as_str()));
+                // (and of any other of std's traits where a type has another method of the name)
                 if user || deref || p.segs[0].name == "Hash" && p.segs[1].name == "hash"
                     || p.segs[0].name == "IntoIterator" && p.segs[1].name == "into_iter"
+                    || self.prog.std_path_beside_namesake(&p.segs[0].name, &p.segs[1].name)
                 {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }

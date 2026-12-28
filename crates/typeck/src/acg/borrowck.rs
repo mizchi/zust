@@ -4750,7 +4750,7 @@ impl Cx<'_> {
     /// (writing it or borrowing it mutably is E0594 / E0596). The deref's target type; None for another struct
     fn bk_overloaded_shr(&self, p: &mut BPlace, sid: u32) -> Option<Ty> {
         let name = self.shared_deref(sid)?;
-        let did = self.prog.method(sid, "deref")?;
+        let did = self.prog.std_method(sid, "deref")?;
         let Ty::Ref(_, i) = self.prog.sigs[did as usize].ret else { return None };
         if i.is_fat() || matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) {
             return None;
@@ -4765,7 +4765,7 @@ impl Cx<'_> {
     /// The name of a type whose `Deref` has no `DerefMut` (`Rc`, `Arc`, a `Ref` guard, the program's): what it reaches
     /// is shared. Not a Vec / String (their own), nor the prelude's `MutexGuard`, which writes through its `deref`
     pub(crate) fn shared_deref(&self, sid: u32) -> Option<String> {
-        if self.vec_fields(sid).is_some() || self.prog.method(sid, "deref_mut").is_some() || self.prog.method(sid, "deref").is_none() {
+        if self.vec_fields(sid).is_some() || self.prog.std_method(sid, "deref_mut").is_some() || self.prog.std_method(sid, "deref").is_none() {
             return None;
         }
         let base = self.prog.base_of(sid);
@@ -4913,7 +4913,7 @@ impl Cx<'_> {
                     match t {
                         Ty::Array(..) | Ty::Slice(_) => break,
                         // (its IndexMut takes a `&mut` of it)
-                        Ty::Struct(sid) if self.vec_fields(sid).is_some() || self.prog.method(sid, "index").is_some() => {
+                        Ty::Struct(sid) if self.vec_fields(sid).is_some() || self.prog.std_method(sid, "index").is_some() => {
                             at.borrowed = true;
                             break;
                         }
@@ -5046,7 +5046,7 @@ impl Cx<'_> {
                     t = *i;
                 }
                 let Ty::Struct(sid) = t else { return None };
-                self.prog.method(sid, "deref_mut")?;
+                self.prog.std_method(sid, "deref_mut")?;
                 break p;
             }
         };
@@ -5688,7 +5688,7 @@ impl Cx<'_> {
                 Ty::Struct(sid) => {
                     let base = self.prog.base_of(sid);
                     let prelude = self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
-                    let deref = self.prog.method(sid, "deref");
+                    let deref = self.prog.std_method(sid, "deref");
                     if !(prelude && deref.is_some()) {
                         if let Some((ft, _)) = self.prog.field(sid, name)
                             && (span.start == span.at || self.inaccessible_field_at(sid, name, span.at).is_none())
@@ -6216,7 +6216,7 @@ impl Cx<'_> {
             if !matches!(recv_ty, Ty::Ref(true, _)) { return None; }
             let (place, ty) = self.bk_place(base)?;
             let Ty::Struct(id) = self.strip_refs(ty?) else { return None };
-            if self.prog.field(id, name).is_some() || self.prog.method(id, "deref_mut").is_none() {
+            if self.prog.field(id, name).is_some() || self.prog.std_method(id, "deref_mut").is_none() {
                 return None;
             }
             Some((place, ty))
@@ -7331,7 +7331,7 @@ impl Cx<'_> {
                 return None;
             }
             let deref = self.prog.trait_fn_for("Deref", "deref", receiver)?;
-            if self.prog.method(sid, "deref") != Some(deref) {
+            if self.prog.std_method(sid, "deref") != Some(deref) {
                 return None;
             }
             let Ty::Struct(target) = self.strip_refs(self.deref_target(sid)?) else { return None };

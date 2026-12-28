@@ -384,10 +384,13 @@ pub fn ufcs_ref_recv(a0: &Expr, kind: Option<bool>) -> Expr {
 /// `it.flatten()` of an iterator whose Item is a type of the program's that is IntoIterator, not an iterator:
 /// `it.map(S::into_iter).flatten()`, whose Item is an iterator, which the prelude's flatten takes (proc-macro2's
 /// `streams.into_iter().flatten()` of its TokenStreams). The code generator lowers the same expression
-pub fn flatten_into_iter(recv: &Expr, s: &str) -> Expr {
+pub fn flatten_into_iter(prog: &Program, recv: &Expr, s: &str) -> Expr {
     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
-    let segs = vec![seg(s), seg("into_iter")];
-    let f = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs, pos: Default::default() });
+    // (`<S as IntoIterator>::into_iter` where a type has another method of the name)
+    let named = prog.std_path_beside_namesake("IntoIterator", "into_iter");
+    let owner = named.then(|| Box::new(PTy::Path(None, path1(s))));
+    let segs = vec![seg(if named { "IntoIterator" } else { s }), seg("into_iter")];
+    let f = Expr::Path(owner, crate::parse::Path { call_origin: None, global: false, segs, pos: Default::default() });
     mcall(mcall(recv.clone(), "map", vec![f]), "flatten", vec![])
 }
 
@@ -397,10 +400,10 @@ pub fn flatten_item_name(prog: &Program, t: Ty) -> Option<String> {
     let Ty::Struct(sid) = t else { return None };
     let base = prog.base_of(sid);
     let user = prog.struct_item.get(base as usize).is_some_and(|&i| i < prog.prelude_from);
-    if !user || !prog.structs[base as usize].generics.is_empty() || prog.method(sid, "next").is_some() {
+    if !user || !prog.structs[base as usize].generics.is_empty() || prog.std_method(sid, "next").is_some() {
         return None;
     }
-    let id = prog.method(sid, "into_iter")?;
+    let id = prog.std_method(sid, "into_iter")?;
     let sig = &prog.sigs[id as usize];
     (sig.has_self && sig.params.first() == Some(&t)).then(|| prog.structs[base as usize].name.clone())
 }
@@ -2634,10 +2637,10 @@ impl Inf<'_> {
         if prog.struct_item.get(base as usize).is_some_and(|&item| item < prog.prelude_from) {
             return None;
         }
-        if prog.method(base, "next").is_some() {
+        if prog.std_method(base, "next").is_some() {
             return self.assoc_var(var, "Item");
         }
-        let id = prog.method(base, "into_iter")?;
+        let id = prog.std_method(base, "into_iter")?;
         let sig = &prog.sigs[id as usize];
         if sig.params.len() != 1 || matches!(sig.params[0], Ty::Ref(..)) {
             return None;
@@ -2949,7 +2952,7 @@ impl Inf<'_> {
     /// the code generator calls it (`io::Result<()>` of an `io::Write`), so that a closure whose value it is has a
     /// return type (`(0..n).try_for_each(|_| write!(self, "{}", c))?` in codespan-reporting)
     /// (v: the destination's variable, from fmt_width_vars' one pass over the arguments)
-    fn write_dest_result(&mut self, v: u32) -> Option<Ty> {
+    fn write_dest_result(&mut self, v: u32, g: &crate::parse::MacroArguments) -> Option<Ty> {
         // (`write!(v, ..)` of a `let mut v = Vec::new()` whose elements nothing else gives: the one impl of io::Write for a
         // Vec, std's `Vec<u8>`'s, gives them, as a call of `v.write_all(..)` does by the impl's self type)
         if self.resolve(v).is_none() {
@@ -2983,7 +2986,13 @@ impl Inf<'_> {
             t = *inner;
         }
         let Ty::Struct(sid) = t else { return None };
-        let id = self.prog.method(sid, "write_fmt").or_else(|| self.prog.method(sid, "write_str")).or_else(|| self.prog.trait_fn_for("Write", "write_fmt", t))?;
+        // (`v.write_fmt(..)`, an inherent one of v's type too, but where the generic body has v's type as a parameter,
+        // whose bound's it is)
+        let own = self.prog.method(sid, "write_fmt").filter(|&id| self.prog.may_be_std_method(id, "write_fmt") || {
+            let dest = self.macro_args_kept(g).and_then(|ki| self.gen_ty(self.keep[ki].first()?, 0));
+            !matches!(dest.map(Self::strip_refs_ty), Some(Ty::Param(_)))
+        });
+        let id = own.or_else(|| self.prog.std_method(sid, "write_str")).or_else(|| self.prog.trait_fn_for("Write", "write_fmt", t))?;
         let ret = self.prog.sigs[id as usize].ret;
         (!self.prog.has_param(ret)).then_some(ret)
     }
@@ -3431,7 +3440,7 @@ impl Inf<'_> {
             let Some(Ty::Struct(sid)) = self.resolve(result) else { continue };
             if self.prog.base_of(sid) != base {
                 if self.prog.is_tuple(base) {
-                    if let Some(from) = self.prog.method(sid, "from") {
+                    if let Some(from) = self.prog.std_method(sid, "from") {
                         self.constrain_tuple_conversion(from, receiver);
                     }
                 } else if self.resolve(receiver).is_none() {
@@ -5305,6 +5314,14 @@ impl Inf<'_> {
         v
     }
 
+    /// The method `name` of sid's type that a call `x.name(..)` is of: std's trait's where the call names the trait or is in
+    /// a fn of std (Program::std_method), the type's own else
+    fn called_method(&self, sid: u32, name: &str) -> Option<u32> {
+        let of_std = !self.user || self.named_trait.as_ref()
+            .is_some_and(|(m, tr)| m == name && self.prog.std_path_beside_namesake(tr.rsplit("::").next().unwrap_or(tr), m));
+        if of_std { self.prog.std_method(sid, name) } else { self.prog.method(sid, name) }
+    }
+
     /// Whether the type of v is surely not Clone (acg's clone_call): a type of the program with no clone and no
     /// derive, or an instance with such an argument, but for the shared pointers
     fn not_clone(&mut self, v: u32, depth: u32) -> bool {
@@ -5321,7 +5338,8 @@ impl Inf<'_> {
         };
         let own = self.prog.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prog.prelude_from);
         // (a closure's Clone is its captures', which are not among the arguments here)
-        if (own && self.prog.method(b, "clone").is_some()) || self.prog.is_closure(b) {
+        let clone = if depth == 0 { self.prog.method(b, "clone") } else { self.prog.std_method(b, "clone") };
+        if (own && clone.is_some()) || self.prog.is_closure(b) {
             return false;
         }
         let derived = self.prog.derived.get(&b).is_some_and(|d| d.iter().any(|x| x == "Clone"));
@@ -5744,7 +5762,7 @@ impl Inf<'_> {
             "<<" | ">>" => {
                 let m = if op == "<<" { "shl" } else { "shr" };
                 let found = match self.resolve(l) {
-                    Some(Ty::Struct(sid)) => self.prog.method(sid, m),
+                    Some(Ty::Struct(sid)) => self.prog.std_method(sid, m),
                     Some(Ty::Ref(_, Ty::Struct(sid))) => self.prog.method(*sid, &format!("__ref_{m}")),
                     _ => None,
                 };
@@ -5752,11 +5770,12 @@ impl Inf<'_> {
                 // known (`let n = 9; S(1) << n`), neither's signature is taken, as code generation picks by it)
                 let group = found.and_then(|id| self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")));
                 let found = match (found, group) {
-                    (Some(_), Some(g)) if g.len() > 1 => {
+                    (Some(_), Some(g)) if g.iter().filter(|&&c| self.prog.may_be_std_method(c, m)).nth(1).is_some() => {
                         let rt = self.resolve(r);
                         let fit: Vec<u32> = g
                             .iter()
                             .copied()
+                            .filter(|&c| self.prog.may_be_std_method(c, m))
                             .filter(|&c| {
                                 let sig = &self.prog.sigs[c as usize];
                                 let mut sol = vec![None; sig.generics.len()];
@@ -5810,13 +5829,13 @@ impl Inf<'_> {
                     }
                 }
                 let found = match self.resolve(l) {
-                    Some(Ty::Struct(sid)) if adt => self.prog.method(sid, m),
+                    Some(Ty::Struct(sid)) if adt => self.prog.std_method(sid, m),
                     _ => None,
                 };
                 let group = found.and_then(|id| self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")));
                 if let (Some(_), Some(g)) = (found, group) {
                     if g.len() > 1 {
-                        let g = g.clone();
+                        let g: Vec<u32> = g.iter().copied().filter(|&c| self.prog.may_be_std_method(c, m)).collect();
                         let rt = self.resolve(r);
                         let mut pick: Vec<u32> = g
                             .iter()
@@ -5891,7 +5910,7 @@ impl Inf<'_> {
                 };
                 let lt = self.resolve(l);
                 let found = match lt {
-                    Some(Ty::Struct(sid)) if !m.is_empty() => self.prog.method(sid, m).map(|id| (id, l)),
+                    Some(Ty::Struct(sid)) if !m.is_empty() => self.prog.std_method(sid, m).map(|id| (id, l)),
                     Some(Ty::Ref(_, Ty::Struct(sid))) if !m.is_empty() => self.prog.method(*sid, &format!("__ref_{m}")).map(|id| (id, l)),
                     None if !m.is_empty() => match self.resolve(r) {
                         Some(Ty::Ref(_, Ty::Struct(sid))) => self.prog.method(*sid, &format!("__ref_{m}")).map(|id| (id, l)),
@@ -5921,9 +5940,13 @@ impl Inf<'_> {
     #[inline(never)]
     fn pick_binop_overload(&mut self, id: u32, lt: Option<Ty>, r: u32) -> u32 {
         let prog = self.prog;
-        let Some(g) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1) else {
+        let key = prog.names[id as usize].split('#').next().unwrap_or("");
+        let Some(g) = prog.overloads.get(key).filter(|g| g.len() > 1) else {
             return id;
         };
+        // (not another method of the name beside them, an inherent `add`)
+        let own = key.rsplit("::").next().unwrap_or(key);
+        let g = || g.iter().copied().filter(|&c| prog.may_be_std_method(c, own));
         let Some(lt) = lt else { return id };
         if prog.has_param(lt) {
             return id;
@@ -5932,9 +5955,7 @@ impl Inf<'_> {
             sig.generics.iter().zip(sol).all(|((_, bs), a)| a.is_none_or(|a| prog.has_param(a) || bs.iter().all(|b| prog.implements(a, b))))
         };
         if let Some(rt) = self.resolve(r) && !prog.has_param(rt) {
-            let pick: Vec<u32> = g
-                .iter()
-                .copied()
+            let pick: Vec<u32> = g()
                 .filter(|&c| {
                     let sig = &prog.sigs[c as usize];
                     let [p0, p1] = sig.params[..] else { return false };
@@ -5950,9 +5971,8 @@ impl Inf<'_> {
         // (none or two or more, a right operand with a literal in it, `w + &Wrapping(9)` (whose resolved type has the
         // literal's default i32): the one whose right side, with the impl's parameters the left operand's
         // (`&Wrapping<u8>`), the operand may be)
-        let concrete: Vec<(u32, Ty)> = g
-            .iter()
-            .filter_map(|&c| {
+        let concrete: Vec<(u32, Ty)> = g()
+            .filter_map(|c| {
                 let sig = &prog.sigs[c as usize];
                 let [p0, p1] = sig.params[..] else { return None };
                 let mut sol = vec![None; sig.generics.len()];
@@ -6586,7 +6606,7 @@ impl Inf<'_> {
                         return output;
                     }
                     let found = match self.resolve(v) {
-                        Some(Ty::Struct(sid)) => self.prog.method(sid, m),
+                        Some(Ty::Struct(sid)) => self.prog.std_method(sid, m),
                         Some(Ty::Ref(_, Ty::Struct(sid))) => self.prog.method(*sid, &format!("__ref_{m}")),
                         _ => None,
                     };
@@ -6845,10 +6865,16 @@ impl Inf<'_> {
                         // arguments choose the impl, below)
                         && (call.bound.is_none() || !matches!(self.gen_ty(recv, 0).map(Self::strip_refs_ty), Some(Ty::Param(_))))
                     {
-                        if let Some(result) = self.bound_trait_call(recv, name, tf, args, &call) {
-                            return result;
+                        if !self.prog.user_traits.contains(&call.tr) {
+                            if self.std_bound_beside_namesake(recv, name, &call) {
+                                self.named_trait = Some((name.clone(), call.tr));
+                            }
+                        } else {
+                            if let Some(result) = self.bound_trait_call(recv, name, tf, args, &call) {
+                                return result;
+                            }
+                            self.named_trait = Some((name.clone(), call.tr));
                         }
-                        self.named_trait = Some((name.clone(), call.tr));
                     }
                 }
                 // These integer inherent methods need the receiver's type before their arguments
@@ -7321,7 +7347,7 @@ impl Inf<'_> {
         if is_fmt_macro(p) {
             let first = self.fmt_width_vars(p, g);
             let unit = matches!(macro_name(p), "print" | "println" | "eprint" | "eprintln");
-            if !unit && matches!(macro_name(p), "write" | "writeln") && let Some(t) = first.and_then(|v| self.write_dest_result(v)) {
+            if !unit && matches!(macro_name(p), "write" | "writeln") && let Some(t) = first.and_then(|v| self.write_dest_result(v, g)) {
                 return self.known(t);
             }
             return if unit { self.known(Ty::Unit) } else { self.var() };
@@ -7489,7 +7515,7 @@ impl Inf<'_> {
                     return self.known(out);
                 }
                 if prog.deref_to_seq.contains(&prog.base_of(sid))
-                    && let Some(method) = prog.method(sid, "deref")
+                    && let Some(method) = prog.std_method(sid, "deref")
                     && let seq @ (Ty::Slice(_) | Ty::Array(..)) = Self::strip_refs_ty(prog.sigs[method as usize].ret)
                 {
                     // (and an array's, a slice of its element: `self.buf[a..][..n]` of blake3's `buf: Aligned64` with
@@ -7511,7 +7537,7 @@ impl Inf<'_> {
                 }
                 // (and a std Vec's, a slice of its element: `self.tokens[start..]` of globset's `struct Tokens(Vec<Token>)`
                 // with `impl Deref for Tokens { type Target = Vec<Token>; }` is a `[Token]`)
-                if let Some(method) = prog.method(sid, "deref")
+                if let Some(method) = prog.std_method(sid, "deref")
                     && let Ty::Struct(v) = Self::strip_refs_ty(prog.sigs[method as usize].ret)
                     && self.is_vec(prog.base_of(v))
                     && prog.struct_item.get(prog.base_of(v) as usize).is_some_and(|&item| item >= prog.std_items_from)
@@ -7550,7 +7576,7 @@ impl Inf<'_> {
             let base_prelude = self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&x| x >= self.prog.prelude_from);
             let prog = self.prog;
             let own_impl = |id: u32| prog.item_of.get(id as usize).copied().flatten().is_some_and(|x| x < prog.prelude_from);
-            if let Some(first) = self.prog.method(sid, "index") {
+            if let Some(first) = self.prog.std_method(sid, "index") {
                 // (of several Index impls, the one whose key the index is: `d[1]` of `impl Index<Range<usize>> for S`
                 // beside `impl Index<usize> for S` is the usize one's, whichever is written first; an unsuffixed integer
                 // literal is the one integer key's)
@@ -7642,7 +7668,7 @@ impl Inf<'_> {
             && let Some(Ty::Struct(sid)) = self.resolve(d)
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.is_range_value(i)
-            && let Some(method) = self.prog.method(sid, "deref")
+            && let Some(method) = self.prog.std_method(sid, "deref")
             && let seq @ (Ty::Slice(_) | Ty::Str | Ty::Array(..)) = Self::strip_refs_ty(self.prog.sigs[method as usize].ret)
         {
             return self.known(match seq { Ty::Array(element, _) => Ty::Slice(element), seq => seq });
@@ -8000,7 +8026,7 @@ impl Inf<'_> {
                         Some(t @ Ty::Ref(mutable, Ty::Struct(sid))) => self.prog.trait_fn_for("IntoIterator", "into_iter", t)
                             .map(|id| (id, fv))
                             .or_else(|| by_ref.and_then(|_| self.prog.method(*sid, if mutable { "iter_mut" } else { "iter" })).map(|id| (id, owner))),
-                        Some(Ty::Struct(sid)) if self.prog.method(sid, "next").is_none() => self.prog.method(sid, "into_iter").map(|id| (id, fv)),
+                        Some(Ty::Struct(sid)) if self.prog.std_method(sid, "next").is_none() => self.prog.std_method(sid, "into_iter").map(|id| (id, fv)),
                         _ => None,
                     };
                     if let Some((id, recv)) = user_into {
@@ -8320,6 +8346,10 @@ impl Inf<'_> {
                 Expr::Ref(false, inner) => &**inner,
                 x => x,
             };
+            // (beside the type's own method of the name, std's)
+            if self.prog.std_path_beside_namesake(&tr.name, &m.name) {
+                self.named_trait = Some((m.name.clone(), tr.name.clone()));
+            }
             return self.method_call(recv, &m.name, &vec![], &[], Default::default());
         }
         // (`Id::to_string(&id)` / `Id::to_owned(&id)` of std's blanket impls by a type's path, which no impl's fn of
@@ -8636,7 +8666,7 @@ impl Inf<'_> {
             && owner.name == "Cow" && m.name == "from" && owner.args.is_empty() && m.args.is_empty()
             && let Some(&cow) = self.prog.struct_index.get("Cow") && self.prog.is_prelude_cow_slice(cow)
             && let Some(&cow_str) = self.prog.struct_index.get("__CowStr")
-            && self.prog.method(cow_str, "from").is_some()
+            && self.prog.std_method(cow_str, "from").is_some()
             // (not where the use wants a `Cow<[T]>`, whose From impls take the argument and reject a str:
             // `let v: Vec<Cow<[u8]>> = it.map(|s| Cow::from(s)).collect()`)
             && expected.is_none_or(|e| {
@@ -8911,6 +8941,12 @@ impl Inf<'_> {
                         self.named_trait = Some((q.segs[1].name.clone(), q.segs[0].name.clone()));
                     }
                 }
+            }
+            // (`Clone::clone(&w)` of std's trait beside the type's own `clone`: std's)
+            if let Expr::Path(None, p) = f && let [.., tr, method] = p.segs.as_slice()
+                && self.prog.std_path_beside_namesake(&tr.name, &method.name)
+            {
+                self.named_trait = Some((method.name.clone(), tr.name.clone()));
             }
             // (`u16::to_le_bytes(a)` / `u8::leading_zeros(t.0)` of an integer literal's value (`let a = 3;`): the
             // path's type, as the method's `self` makes it in rustc. The method call made of the path has the receiver's
@@ -10784,8 +10820,8 @@ impl Inf<'_> {
         // (an X whose own methods have no `deref`)
         let no_deref = |me: &Self, sid: u32| {
             let base = me.prog.base_of(sid);
-            Some(base) != string && me.prog.method(sid, "deref").is_none() && me.prog.method(sid, "deref_mut").is_none()
-                && me.prog.method(base, "deref").is_none() && me.prog.structs[base as usize].name != "Pin"
+            Some(base) != string && me.prog.std_method(sid, "deref").is_none() && me.prog.std_method(sid, "deref_mut").is_none()
+                && me.prog.std_method(base, "deref").is_none() && me.prog.structs[base as usize].name != "Pin"
                 && !matches!(me.prog.structs[base as usize].name.as_str(), "Vec" | "Rc" | "Arc" | "Cow" | "Ref" | "RefMut")
         };
         // (not a placeholder of a library's generic fn: its bound's impl, `T: DerefMut`, is the one the call takes)
@@ -10841,7 +10877,7 @@ impl Inf<'_> {
                 _ => break,
             };
             let base = self.prog.base_of(sid);
-            if Some(base) != string && (self.prog.method(sid, "deref").is_some() || self.prog.method(base, "deref").is_some())
+            if Some(base) != string && (self.prog.std_method(sid, "deref").is_some() || self.prog.std_method(base, "deref").is_some())
                 || self.prog.is_placeholder(sid)
             {
                 return None;
@@ -11492,7 +11528,7 @@ impl Inf<'_> {
             // later): its Output is no type known here, not the future itself)
             // (one whose arguments are variables, `JoinHandle<?T>` of `spawn(..)`: the impl's Output over them,
             // `Result<?T, JoinError>`, so that the value's type is the future's, not one a literal's default settles)
-            Some(Shape::Adt(sid, _, _)) if self.prog.method(sid, "poll").is_some() => {
+            Some(Shape::Adt(sid, _, _)) if self.prog.std_method(sid, "poll").is_some() => {
                 let name = format!("{}Future:Output", crate::ast_types::TRAIT_ASSOC);
                 self.assoc_var(v, &name).unwrap_or_else(|| self.var())
             }
@@ -11537,6 +11573,16 @@ impl Inf<'_> {
         let hash = *self.body_hash.get_or_insert_with(|| crate::ast_closure::block_hash(unsafe { &*body }));
         self.prog.add_bound_calls(root, hash, std::iter::once((key, Some(call.clone()))).collect(), false);
         Some(call)
+    }
+
+    /// Whether the type the receiver of a call of a std bound's method dereferences to in this instance has another
+    /// method of the name (Program::std_beside_namesake), so that the call must name its trait
+    #[cold]
+    fn std_bound_beside_namesake(&mut self, recv: &Expr, n: &str, call: &crate::program::BoundCall) -> bool {
+        let mut receiver = self.expr(recv);
+        self.pre_recv = Some((recv as *const Expr as usize, receiver));
+        for _ in 0..call.steps + call.pointer as u8 { receiver = self.deref_var(receiver); }
+        self.resolve(receiver).is_some_and(|ty| self.prog.std_beside_namesake(ty, n).is_some())
     }
 
     /// The call of a bound's method on the type the receiver dereferences to in this instance, by as many steps as in the
@@ -11588,7 +11634,7 @@ impl Inf<'_> {
     fn rigid_trait_call(&mut self, mut receiver: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> Option<u32> {
         let prog = self.prog;
         let call = prog.bound_declaring(self.resolve(receiver)?, n)?;
-        if call.bound.is_some() { return None; }
+        if call.bound.is_some() || !prog.user_traits.contains(&call.tr) { return None; }
         let id = prog.trait_declaration(&call.tr, n)?;
         for _ in 0..call.steps + call.pointer as u8 { receiver = self.deref_var(receiver); }
         let avs = self.argument_vars(args, Some(id), Some(receiver), tf, None, None);
@@ -12176,7 +12222,7 @@ impl Inf<'_> {
             if let Some(name) = name
                 && !self.resolve(r).is_some_and(|t| has_inherent_flatten(self.prog, t))
             {
-                return self.expr_kept(flatten_into_iter(recv, &name), true);
+                return self.expr_kept(flatten_into_iter(self.prog, recv, &name), true);
             }
             // (the receiver inferred once: the lookup below takes it)
             self.pre_recv = Some((recv as *const Expr as usize, r));
@@ -12233,7 +12279,7 @@ impl Inf<'_> {
             // the method from the bound)
             if tf.is_empty()
                 && let Some(t @ Ty::Struct(sid)) = self.resolve(rv)
-                && let Some(id) = self.prog.method(sid, "as_ref")
+                && let Some(id) = self.prog.std_method(sid, "as_ref")
                 && self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")).is_some_and(|g| g.len() > 1)
                 && let [(_, x)] = self.asref_of.iter().filter(|(p, _)| Self::strip_refs_ty(*p) == t).collect::<Vec<_>>().as_slice()
                 && let Ok(Expr::Cast(_, written)) = crate::parse::parse_expr(&format!("0 as {x}"))
@@ -12303,7 +12349,7 @@ impl Inf<'_> {
             // An as_ref method on the wrapper itself takes precedence.
             if tf.is_empty() && !self.prog.user_traits.contains("AsRef")
                 && let Some(t @ Ty::Struct(sid)) = self.resolve(rv)
-                && self.prog.has_deref(sid) && self.prog.method(sid, "as_ref").is_none()
+                && self.prog.has_deref(sid) && self.called_method(sid, "as_ref").is_none()
                 && let Some(slice @ Ty::Slice(_)) = self.prog.own_deref_target(t)
             {
                 return self.known(Ty::Ref(false, intern(slice)));
@@ -12429,7 +12475,7 @@ impl Inf<'_> {
             let r = self.expr(recv);
             self.elem_of(r).is_some() || {
                 let d = self.deref_expr(r);
-                matches!(self.resolve(d), Some(Ty::Struct(sid)) if self.prog.method(sid, "copy_within").is_none() && self.prog.method(sid, "deref").is_some())
+                matches!(self.resolve(d), Some(Ty::Struct(sid)) if self.prog.method(sid, "copy_within").is_none() && self.prog.std_method(sid, "deref").is_some())
             }
         } {
             let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
@@ -12495,7 +12541,9 @@ impl Inf<'_> {
                     Some(Shape::Adt(b, _, _)) => Some(b),
                     _ => None,
                 };
-                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
+                if sid.is_some_and(|sid| self.prog.std_method(sid, "next").is_some() && self.prog.std_method(sid, "into_iter").is_none()
+                    && (named_trait.is_some() || !self.prog.inherent_into_iter(sid, None)))
+                {
                     return r;
                 }
             }
@@ -12652,6 +12700,8 @@ impl Inf<'_> {
                 if let Some(t) = self.prog.ref_clone(t, declared) {
                     return self.known(t);
                 }
+            } else if let Some(t @ Ty::Struct(_)) = self.resolve(r) && self.prog.derived_clone_first(t) {
+                return self.known(t);
             }
         }
         // (#315: a `Box<str>`'s own methods, also through references: `clone` / `to_owned` give the Box, `into_string` a
@@ -12700,7 +12750,7 @@ impl Inf<'_> {
                 if n == "clamp" && self.prog.is_prelude_rc(self.prog.base_of(sid)) && !self.rc_target_float(rv) {
                     break;
                 }
-                let Some(did) = self.prog.method(sid, "deref") else { break };
+                let Some(did) = self.prog.std_method(sid, "deref") else { break };
                 let d = self.apply_recv(Some(did), vec![], rv);
                 rv = self.deref_expr(d);
                 root = self.find(rv);
@@ -12827,8 +12877,17 @@ impl Inf<'_> {
             return res;
         }
         let prog = self.prog;
-        let default_method = |sid| prog.infer_self_default_method(sid, n);
+        // (none beside the method a derive gives the type, where it has no impl of the trait or the module does not have
+        // the trait in scope: `w.clone()` beside `impl<T: Src> Same for T {}` of a `trait Same { fn clone(&self) .. }`)
+        let names_trait = named_trait.is_some() || self.named_trait.is_some();
+        let default_method = |sid| prog.infer_self_default_method(sid, n)
+            .filter(|&id| names_trait || !prog.derived_over_default(sid, n, id));
+        // (std's method by the trait the call names or its bound: past the type's other methods of the name)
+        let of_std = named_trait.is_some_and(|tr| prog.std_path_beside_namesake(tr, n));
         let mut callee = sid.and_then(|sid| {
+            if of_std {
+                return prog.std_method(sid, n).filter(|&id| prog.sigs[id as usize].has_self && prog.may_be_std_method(id, n));
+            }
             prog.self_method_at(sid, n, wrap).map(|id| {
                 io_position.and_then(|position| prog.scoped_io_blanket_method(sid, n, id, position)).unwrap_or(id)
             }).map(|id| {
@@ -13073,7 +13132,7 @@ impl Inf<'_> {
             {
                 break;
             }
-            let Some(did) = self.prog.method(s0, "deref") else { break };
+            let Some(did) = self.prog.std_method(s0, "deref") else { break };
             // (a guard (RefCell's Ref / RefMut, MutexGuard) has none of these itself: `g.clone()` is the value's)
             let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut") || self.prog.unwind_safe == Some(base);
             // (`to_owned` of a Clone struct is the struct, std's `impl<T: Clone> ToOwned for T` at its own step: a
@@ -13355,6 +13414,10 @@ impl Inf<'_> {
             if let (Some(item), Some(opt_iter)) = (open_item, opt_iter) {
                 avs[0] = self.adt(opt_iter, vec![item]);
             } else if own {
+                // (beside an `into_iter` of the type's own: IntoIterator's)
+                if self.prog.std_path_beside_namesake("IntoIterator", "into_iter") {
+                    self.named_trait = Some(("into_iter".to_string(), "IntoIterator".to_string()));
+                }
                 avs[0] = self.expr_kept(mcall(args[0].clone(), "into_iter", vec![]), false);
             } else if !is_ref
                 && self.prog.struct_index.contains_key("__ArrayIntoIter")

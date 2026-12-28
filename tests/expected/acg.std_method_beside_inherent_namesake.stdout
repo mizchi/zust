@@ -1,0 +1,263 @@
+-- add_assign_iah
+5
+-- add_iah
+3
+7
+-- as_ref_iah
+1
+rr
+r
+-- borrow_iah
+Some(2) Some(2)
+Some(2) None
+-- call_iah
+8
+-- clone_iad
+1 2 3
+4 4
+5
+6
+7
+2
+2
+8
+9
+-- clone_iah
+101 102 103
+104 4
+105
+106
+107
+102
+102
+108
+109
+-- cmp_iad
+1 3
+3
+1
+2
+5
+2
+1
+true
+false
+-- cmp_iah
+3 1
+1
+2
+1
+6
+1
+2
+false
+true
+-- default_iad
+0 0
+0
+1 0
+0
+0
+0
+-- default_iah
+7 7
+7
+1 7
+7
+7
+7
+-- deref_iah
+3 16
+5
+6
+-- deref_mut_iah
+5
+6
+-- drop_iah
+drop4 drop3 drop2 drop1 drop5 drop6 
+-- eq_iad
+false true
+false true
+false
+false
+false
+false
+false
+3
+false
+false
+-- eq_iah
+true false
+true true
+true
+true
+false
+true
+true
+2
+true
+true
+-- fmt_iah
+<1> [2] S { a: [3] }
+[[4]] Some([5]) <6>
+   <7>|
+<8>
+-- from_iah
+3
+4
+2
+6
+-- from_iter_iah
+3
+6
+-- from_str_iah
+3
+2
+-- hash_iad
+None None
+false
+false
+-- hash_iah
+Some(5) None
+true
+true
+-- index_iah
+3 5
+5
+-- index_mut_iah
+7
+1
+-- into_iah
+3
+4
+5
+-- into_iter_iah
+0 1 2 
+[1, 0, 1]
+[(5, 0), (6, 1)]
+0..2
+-- neg_iah
+-1
+-3
+-- next_iah
+1 2 3 [1, 2, 3]
+10 Some(3)
+1 2 Some(3)
+Some((1, 2))
+-- not_iah
+51
+-- partial_cmp_iad
+true false
+true
+true
+true
+true
+Some(Less)
+true
+-- partial_cmp_iah
+false true
+false
+false
+false
+false
+Some(Greater)
+false
+-- poll_iah
+Ready(4)
+-- source_iah
+w in
+-- sum_iah
+3
+-- to_string_iah
+<1>
+["<1>"]
+<2>
+-- try_from_iah
+3
+Some(1)
+-- write_iah
+3
+5
+-- write_str_iah
+3
+6
+-- as_ref_ia
+"w"
+"w"
+9
+-- borrow_ia
+5
+5
+9
+-- clone_ia
+105
+105
+9
+-- cmp_ia
+Less
+Less
+9
+-- default_ia
+7
+7
+9
+-- deref_ia
+5
+5
+9
+-- deref_mut_ia
+5
+5
+9
+-- eq_ia
+true
+false
+9
+-- extend_ia
+8
+11
+9
+-- from_ia
+4
+4
+9
+-- index_ia
+5
+5
+9
+-- index_mut_ia
+5
+5
+9
+-- into_ia
+5
+6
+9
+-- into_iter_ia
+Some(5)
+Some(5)
+9
+-- next_back_ia
+Some(0)
+Some(0)
+9
+-- next_ia
+Some(1)
+Some(2)
+9
+-- not_ia
+-6
+-6
+9
+-- partial_cmp_ia
+Some(Less)
+Some(Less)
+9
+-- to_string_ia
+"disp5"
+"disp5"
+9
+-- write_str_ia
+7
+9
+9
