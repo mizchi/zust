@@ -40998,6 +40998,24 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         ok(text[..i].chars().next_back()) && ok(text[i + w.len()..].chars().next())
     });
+    // Keep the first declaration, as in the source-order lookup. A
+    // workspace may have tens of thousands of items but few traits.
+    let mut declarations = FxMap::default();
+    let mut bounded_names = Vec::new();
+    let mut bounded_traits = Vec::new();
+    for (ii, sm) in sums.iter().enumerate() {
+        if let Some(name) = sm.trait_decl.as_deref() {
+            declarations.entry(name).or_insert(ii);
+            if ii < user && sm.trait_generics.iter().any(|(param, bounds)| !param.starts_with('#') && param != "Self" && !bounds.is_empty()) {
+                bounded_traits.push((name, &sm.trait_generics));
+            }
+        }
+        if ii < user && !sm.adt_bounds.is_empty()
+            && let Some(name) = sm.structs.first().map(|x| &x.0).or_else(|| sm.enums.first().map(|x| &x.0))
+        {
+            bounded_names.push(name.as_str());
+        }
+    }
     // (the first need that fails, with the enclosing item's parameters (names, bounds) and its text)
     let failing = |ns: &[(Ty, String)], gens: &[String], bounds: &dyn Fn(&str) -> Vec<String>, text: &str| -> Option<String> {
         for (a, tr) in ns {
@@ -41035,7 +41053,8 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     }
                 }
                 a if !prog.has_param(a) => {
-                    let own = sums[..user.min(sums.len())].iter().any(|s| s.trait_decl.as_deref() == Some(tr.as_str()));
+                    let declaration = declarations.get(tr.as_str());
+                    let own = declaration.is_some_and(|&ii| ii < user);
                     // (std's marker traits by what the type is made of: `Box<MustBeCopy<String>>`, `AS<Cell<u8>>` of a
                     // `struct AS<T: Sync>`)
                     if !own && matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin") && crate::acg::marker_surely_lacks(prog, a, tr) {
@@ -41043,7 +41062,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                         return Some(format!("{} (E0277)", crate::traits::not_held(&n, tr)));
                     }
                     let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit) || matches!(a, Ty::Struct(x) if prog.structs[x as usize].base.is_none() && prog.structs[x as usize].generics.is_empty());
-                    let prelude = !own && judged && sums.iter().any(|s| s.trait_decl.as_deref() == Some(tr.as_str()));
+                    let prelude = !own && judged && declaration.is_some();
                     if (own || prelude) && !prog.bound_holds(sums, user, a, tr, 0) {
                         let n = prog.tn(a).replace("__u_", "");
                         // (std's message for Iterator: `u8` is not an iterator)
@@ -41100,13 +41119,10 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // (the self types of the program's impls)
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         // (the impl's header once: an impl of members is split into its header and them)
+        if !mine(ii) || !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplHeader) {
+            continue;
+        }
         let Some(st) = &sm.impl_self_ty else { continue };
-        if !mine(ii) {
-            continue;
-        }
-        if !matches!(items[ii].kind, ItemKind::Normal | ItemKind::ImplHeader) {
-            continue;
-        }
         let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
         let Ok(t) = prog.resolve_g(st, &gn) else { continue };
         let mut ns = vec![];
@@ -41115,7 +41131,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         // (`trait Getter<T: Clone2>` with `impl Getter<isize> for isize` needs `isize: Clone2`), for a trait of the
         // program's)
         let tr = sm.impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
-        let decl = tr.and_then(|tr| sums[..user.min(sums.len())].iter().find(|s| s.trait_decl.as_deref() == Some(tr)));
+        let decl = tr.and_then(|tr| declarations.get(tr)).filter(|&&ii| ii < user).map(|&ii| &sums[ii]);
         let tparams: Vec<&(String, Vec<String>)> = decl.map(|d| d.trait_generics.iter().filter(|g| !g.0.starts_with('#') && g.0 != "Self").collect()).unwrap_or_default();
         for (k, a) in sm.impl_trait_args.iter().enumerate() {
             let Ok(a) = prog.resolve_g(a, &gn) else { continue };
@@ -41138,8 +41154,9 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // (the associated types' values of the program's impls: `type Bar = MySet<T>;` of `impl<T> Foo for T` with `struct
     // MySet<T: MyHash>`, at the struct's name in the value, as rustc's well-formedness check of the impl)
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
+        if !mine(ii) { continue; }
         let ItemKind::ImplMember(h) = items[ii].kind else { continue };
-        if sm.assocs.is_empty() || !mine(ii) {
+        if sm.assocs.is_empty() {
             continue;
         }
         let Some(hd) = sums.get(h as usize) else { continue };
@@ -41171,16 +41188,6 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         }
     }
     // (the names of the program's structs and enums with a bounded parameter)
-    let bounded_names: Vec<String> = sums[..user.min(sums.len())]
-        .iter()
-        .filter(|sm| !sm.adt_bounds.is_empty())
-        .filter_map(|sm| sm.structs.first().map(|x| x.0.clone()).or_else(|| sm.enums.first().map(|x| x.0.clone())))
-        .collect();
-    let bounded_traits: Vec<_> = sums[..user.min(sums.len())].iter().filter_map(|sm| {
-        let name = sm.trait_decl.as_deref()?;
-        sm.trait_generics.iter().any(|(param, bounds)| !param.starts_with('#') && param != "Self" && !bounds.is_empty())
-            .then_some((name, &sm.trait_generics))
-    }).collect();
     // (a type that writes a lifetime the fn does not declare, or an elided reference: a bound's binder's)
     fn binder_lt(t: &crate::parse::Ty, own: &[&str]) -> bool {
         use crate::parse::{GArg, Ty as PTy};
@@ -41217,7 +41224,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // The signatures and bounds of free functions and trait methods.
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let item = &items[ii];
-        if sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) || !mine(ii) {
+        if !mine(ii) || sm.impl_self_ty.is_some() || sm.trait_decl.is_some() || !matches!(item.kind, ItemKind::Normal | ItemKind::TraitMember(_)) {
             continue;
         }
         for (_, sig) in &sm.fns {
@@ -41235,7 +41242,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             }
             // (the signature only: a bound written in the body is no bound of the fn's)
             let raw_head = src.get(item.start..item.end).unwrap_or("").split('{').next().unwrap_or("");
-            let names_bounded = sig.trait_of.is_none() && bounded_names.iter().any(|n| raw_head.contains(n.as_str()));
+            let names_bounded = sig.trait_of.is_none() && bounded_names.iter().any(|n| raw_head.contains(*n));
             let names_bounded_traits = bounded_traits.iter().any(|(name, _)| raw_head.contains(name));
             if ns.is_empty() && !names_bounded && !names_bounded_traits {
                 continue;
