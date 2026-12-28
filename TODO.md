@@ -18,22 +18,22 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-25 23:39 UTC on `394c0d9`: 653 of 887 crates build (88.3% of their downloads); 7414 errors in 221 packages.
+Survey of 2026-12-28 07:51 UTC on `9aba794`: 685 of 887 crates build (90.4% of their downloads); 7243 errors in 186 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.7% | 13 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.8% | 5 |
-| 3 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.6% | 5 |
-| 4 | unsupported expression in constant | none yet | 0.6% | 4 |
-| 5 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.4% | 3 |
-| 6 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.4% | 3 |
-| 7 | macro_rules: calls zustc's matcher rejects | none yet (closed [#258](https://github.com/mizchi/zust/issues/258)) | 0.3% | 5 |
-| 8 | type annotations needed for an empty array | none yet | 0.3% | 0 |
-| 9 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 0.3% | 3 |
-| 10 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 4 |
-| 11 | a macro call in item position | none yet (closed [#667](https://github.com/mizchi/zust/issues/667)) | 0.3% | 4 |
-| 12 | no method named `…` found for type parameter `…` in the current scope (E0599) | none yet | 0.2% | 2 |
+| 2 | unsupported expression in constant | none yet | 0.7% | 6 |
+| 3 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.7% | 3 |
+| 4 | type annotations needed for an empty array | none yet | 0.3% | 0 |
+| 5 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 5 |
+| 6 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.3% | 4 |
+| 7 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.3% | 2 |
+| 8 | `…` needs a turbofish: `…` | none yet | 0.3% | 0 |
+| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.2% | 0 |
+| 10 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.2% | 0 |
+| 11 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 1 |
+| 12 | x86_64 intrinsics zustc lacks | none yet (closed [#666](https://github.com/mizchi/zust/issues/666)) | 0.2% | 1 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -41,9 +41,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 |---|---|---:|---:|---|
 | T2 | [#144](https://github.com/mizchi/zust/issues/144) | 0.0% | 1 | `impl<T: Tr> Tr for &T` |
 
-The next tier of the ratchet, the top 400: 2 crates to make build, 2 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): zip, bindgen.
+The next tier of the ratchet, the top 500: 14 crates to make build, 16 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): serde_yaml, tar, p256, opentelemetry_sdk, clang-sys, criterion, backtrace, prost-build, image, camino, jni, twox-hash, proptest (+1), addr2line (+1).
 
-No issue yet, the next to file: mismatched types (to sort by cause) (1.7%, closed #259); methods zustc does not find (std methods the prelude lacks; … (0.8%, closed #256); value paths zustc cannot resolve (0.6%, closed #265); unsupported expression in constant (0.6%); closure may outlive the current function, but it borrows `…`… (0.4%).
+No issue yet, the next to file: mismatched types (to sort by cause) (1.7%, closed #259); unsupported expression in constant (0.7%); methods zustc does not find (std methods the prelude lacks; … (0.7%, closed #256); type annotations needed for an empty array (0.3%); false E0277: a bound zustc does not see (0.3%, closed #261).
 
 <!-- /crate-priorities -->
 
