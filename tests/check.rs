@@ -27756,3 +27756,99 @@ fn a_derived_type_of_a_fn_body_keeps_its_name() {
         assert!(errors.len() == usize::from(line > 0) && errors.first().is_none_or(|e| e.line == line), "{source}\n{errors:?}");
     }
 }
+
+/// A call `w.m()` where std has a trait with a method `m` beside one of the program's: rustc's probe takes, at each type
+/// the receiver derefs to, by value, by `&` and by `&mut`, an inherent method, then the methods of the traits in scope,
+/// two of which are ambiguous (tests/acg/method_call_beside_std_trait is the calls it accepts)
+#[test]
+fn a_method_call_beside_a_std_trait_of_the_name_is_probed_as_rustc_probes() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let own = "trait Same { fn NAME(&self, o: &W) -> u8 { 9 } }\nimpl Same for W {}\n";
+    let blanket = "trait Src {}\ntrait Same { fn NAME(&self) -> u8 { 9 } }\nimpl<T: Src> Same for T {}\n";
+    let programs = [
+        // (two traits in scope at one step; an earlier step of a Box or a reference is std's alone)
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct W(i32);\n", own, "cmp", "W(1).cmp(&W(2));", "(E0034)"),
+        ("#[derive(PartialEq, PartialOrd)]\nstruct W(i32);\n", own, "partial_cmp", "W(1).partial_cmp(&W(2));", "(E0034)"),
+        ("#[derive(PartialEq, PartialOrd)]\nstruct W(i32);\n", own, "lt", "let w = Box::new(W(1)); w.lt(&W(2));", "mismatched types: expected `Box<W>`"),
+        ("#[derive(PartialEq)]\nstruct W(i32);\n", own, "ne", "let w = &mut W(1); w.ne(&W(2));", "can't compare `&mut W` with `W`"),
+        ("#[derive(Clone)]\nstruct W;\nimpl Src for W {}\n", blanket, "clone", "W.clone();", "(E0034)"),
+        ("#[derive(Clone)]\nstruct W;\nimpl Src for W {}\n", blanket, "to_owned", "(&W).to_owned();", "(E0034)"),
+        ("struct W;\nimpl Src for str {}\nimpl Same for str {}\n", "trait Src {}\ntrait Same { fn NAME(&self) -> u8 { 9 } }\n", "to_owned", "\"b\".to_owned();", "(E0034)"),
+        // (std's trait is not in scope, or the type does not have it, and the blanket impl is for others)
+        ("#[derive(Clone)]\nstruct W;\nimpl std::ops::Neg for W { type Output = W; fn neg(self) -> W { self } }\n", blanket, "neg", "W.neg();", "no method named `neg`"),
+        ("struct W;\nimpl std::borrow::Borrow<str> for W { fn borrow(&self) -> &str { \"\" } }\n", blanket, "borrow", "W.borrow();", "no method named `borrow`"),
+        ("struct W;\n", blanket, "partial_cmp", "W.partial_cmp();", "no method named `partial_cmp`"),
+        // (a `&mut self` method is not reached before std's of `&self`, and needs a mutable place)
+        ("#[derive(Clone)]\nstruct W;\nimpl W { fn NAME(&mut self) -> u8 { 9 } }\n", "", "clone", "let mut w = W; let x: u8 = w.clone();", "mismatched types"),
+        ("struct W;\nimpl W { fn NAME(&mut self) -> u8 { 9 } }\nimpl std::ops::Deref for W { type Target = str; fn deref(&self) -> &str { \"\" } }\n", "", "deref", "let w = W; w.deref();", "cannot borrow `w` as mutable"),
+    ];
+    for (items, traits, name, statement, message) in programs {
+        let head = format!("#![allow(warnings)]\n{items}{traits}fn main() {{\n").replace("NAME", name);
+        let line = head.matches('\n').count() + 1;
+        let source = format!("{head}    {statement}\n}}\n");
+        let errors = check(&source);
+        assert!(errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(message), "{source}\n{errors:?}");
+    }
+    // (the value of the type's own `to_owned` holds no borrow of what the receiver borrows)
+    let errors = check(r#"pub struct T<'a> { s: &'a str }
+impl T<'_> { pub fn to_owned(&self) -> T<'static> { T { s: "x" } } }
+impl Clone for T<'_> { fn clone(&self) -> Self { T { s: self.s } } }
+fn parse<'a>(c: &'a String) -> Result<T<'a>, i32> { Ok(T { s: c }) }
+fn all(cs: Vec<String>) -> Vec<T<'static>> {
+    let mut v = vec![];
+    for c in cs {
+        match parse(&c) {
+            Ok(a) => { v.push(a.to_owned()); }
+            Err(_) => {}
+        }
+    }
+    v
+}
+fn main() { all(vec!["a".to_string()]); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// `a.max(b)` of two references is Ord's of the references, not of what they point to, and a call of std's trait's method
+/// on a number stays it beside a blanket impl of a trait that is not in scope (tests/acg/larger_of_two_references)
+#[test]
+fn the_larger_of_two_references_is_a_reference() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (statement, message) in [
+        ("let w: W = (&W(1)).max(&W(2));", "mismatched types"),
+        ("(&W(1)).max(W(2));", "mismatched types"),
+        ("W(1).max(&W(2));", "mismatched types"),
+        ("(&P(1.0)).max(&P(2.0));", ""),
+        ("let v = [1, 2]; v[..1].max(&v[1..]);", "(E0277)"),
+        ("let a = W(1); let r; { let b = W(2); r = (&a).max(&b); } println!(\"{:?}\", r);", "(E0597)"),
+    ] {
+        let source = format!("#![allow(warnings)]\n#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]\nstruct W(i32);\n#[derive(PartialEq, PartialOrd, Debug)]\nstruct P(f64);\nfn main() {{\n    {statement}\n}}\n");
+        let errors = check(&source);
+        assert!(!errors.is_empty() && errors.iter().all(|e| e.line == 7) && errors[0].msg.contains(message), "{source}\n{errors:?}");
+    }
+    let errors = check(r#"use std::cmp::Ordering;
+#[derive(PartialEq, Eq)]
+struct H(i32);
+impl PartialOrd for H { fn partial_cmp(&self, o: &H) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl Ord for H { fn cmp(&self, o: &H) -> Ordering { o.0.cmp(&self.0) } }
+mod a {
+    trait Src {}
+    impl Src for i32 {}
+    trait Same { fn cmp(&self, o: &Self) -> u8 { 9 } }
+    impl<T: Src> Same for T {}
+}
+fn main() { H(1).cmp(&H(2)); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// `use m::W;` beside a private `mod m` of another module that has no `W`
+#[test]
+fn an_import_names_an_item_of_its_own_module_of_the_name() {
+    let source = |item: &str| format!("mod p {{\n    mod m {{ pub struct A; }}\n    pub fn main() {{}}\n}}\nmod s {{\n    mod m {{ pub struct {item}(pub i32); }}\n    use m::W;\n    pub fn main() {{ let w = W(1); println!(\"{{}}\", w.0); }}\n}}\nfn main() {{ p::main(); s::main(); }}\n");
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let errors = check(&source("W"));
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source("V"));
+    assert!(errors.iter().any(|e| e.line == 7 && e.msg.contains("(E0432)")), "{errors:?}");
+}

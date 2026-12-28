@@ -1,0 +1,67 @@
+W(2)
+W(2)
+V { major: 2, tag: "t" }
+"t"
+V { major: 3, tag: "t" }
+3
+H(1)
+2
+B(1)
+G(2)
+2 W(3)
+G(2)
+"b"
+1
+(2, "y")
+(2, 1)
+[2]
+"z"
+3
+[2]
+Some(1)
+W(1) W(9)
+4
+W(2)
+W(2)
+Reverse(1)
+[2, 1]
+2s
+"b"
+W(1)
+W(2)
+W(2)
+3
+Some(W(2))
+Some(W(2))
+Some(V { major: 2, tag: "t" })
+()
+2.5
+"a"
+"b"
+[0]
+false
+"z"
+"z"
+3
+4
+(2, 1)
+"b"
+"b"
+[2]
+true
+true
+false
+false
+2
+-1
+"a"
+[0]
+false
+"z"
+"z"
+3
+4
+(2, 1)
+"b"
+"b"
+[2]
