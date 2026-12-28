@@ -31367,7 +31367,17 @@ struct ImplItems<'a> {
 /// parameter. Leave inferred types, projections and const expressions
 /// (which normalize_impl_header may rewrite) in the open set.
 fn impl_input_name(sm: &Summary) -> Option<&str> {
-    match sm.impl_trait_args.first()? {
+    // syn_unify compares a tuple of the receiver and all trait
+    // arguments, requiring identical tuple lengths. With no trait
+    // argument, use the first argument of the receiver instead.
+    let input = match sm.impl_trait_args.first() {
+        Some(t) => t,
+        None => {
+            let TySyn::App(_, args) = sm.impl_self_ty.as_ref()? else { return None };
+            args.first()?
+        }
+    };
+    match input {
         TySyn::Named(n) if !sm.impl_generics.iter().any(|(g, _)| g.strip_prefix('?').unwrap_or(g) == n) => Some(n),
         TySyn::App(n, _) => Some(n),
         _ => None,
