@@ -6545,6 +6545,9 @@ impl Cx<'_> {
                         self.bk_confine_capture(addr, None, local, sid);
                     }
                 } else if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b))
+                    // (nor is a capture in a result that is an associated type of the caller's parameter, `D::Error` of
+                    // `.map_err(|e| Error::custom(format!("{name}: {e}")))?` with `D: Deserializer<'de>`)
+                    || self.prog.any_placeholder() && borrowck::borrows_by_projection(self.prog, rt, 0)
                     || matches!((pslots.as_slice(), inputs.as_slice()), ([(0, slot)], [(Pat::Ident(false, false, name, None), _)])
                         if self.bk_tuple_views_from_input(args[*slot], name, body, rt))
                 {

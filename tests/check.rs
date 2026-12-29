@@ -29020,3 +29020,54 @@ fn a_bounds_projection_borrows_for_its_lifetime_alone() {
         }
     }
 }
+
+/// A closure's result that is an associated type of a parameter by a trait with a lifetime, `D::Error` of `D: De<'de>`,
+/// is no borrow of what the closure uses: `.map_err(|e| Er::custom(format!("{name}")))?` (dioxus-html's)
+#[test]
+fn a_closures_projection_is_no_borrow_of_its_captures() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait Er: Sized { fn custom<T: std::fmt::Display>(t: T) -> Self; }\n\
+                 trait De<'de>: Sized { type Error: Er; type Val: Default; fn mk(s: &str) -> Self::Val; }\n\
+                 fn raw(a: &str) -> Result<u32, String> { if a.len() > 1 { Ok(1) } else { Err(a.to_string()) } }\n\
+                 fn run<R>(f: impl FnOnce() -> R) -> R { f() }\n\
+                 fn main() {}\n";
+    for body in [
+        "raw(&name).map_err(|e| Er::custom(format!(\"{} {}\", name, e)))?; Ok(D::Val::default())",
+        "raw(&name).map_err(|_| <D::Error as Er>::custom(&name))?; Ok(D::Val::default())",
+        "let e = run(|| <D::Error as Er>::custom(&name)); if name.len() > 5 { return Err(e); } Ok(D::Val::default())",
+        "let f = |_: &str| -> D::Error { <D::Error as Er>::custom(&name) }; raw(&name).map_err(|e| f(&e))?; Ok(run(|| D::mk(&name)))",
+        "Ok(Some(1).map(|_| D::mk(&name)).unwrap_or_default())",
+        "let mut v: Vec<D::Val> = (0..2).map(|_| D::mk(&name)).collect(); Ok(v.pop().unwrap())",
+    ] {
+        let source = format!("{table}fn go<'de, D: De<'de>>() -> Result<D::Val, D::Error> {{ let name = String::from(\"ab\"); {body} }}\n");
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{source} {errors:?}");
+    }
+}
+
+/// `sort(v.as_mut())` of a Vec with `fn sort<T: Key>(s: &mut [T])`, in a body that is checked with its parameters as they
+/// are: der's `SetOfVec::decode_value`, after a `T::decode` beside the blanket impl of its trait
+#[test]
+fn a_vecs_reference_as_a_generic_argument() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait Key { fn key(&self) -> u8; }\n\
+                 trait Dec<'a>: Sized { type Error: From<u8>; fn dec(s: &'a [u8]) -> Result<Self, Self::Error>; }\n\
+                 trait Val<'a>: Sized { type Error: From<u8>; fn val(s: &'a [u8]) -> Result<Self, Self::Error>; }\n\
+                 impl<'a, T: Val<'a> + Key> Dec<'a> for T { type Error = <T as Val<'a>>::Error; fn dec(s: &'a [u8]) -> Result<T, <T as Val<'a>>::Error> { T::val(s) } }\n\
+                 fn sort<T: Key>(s: &mut [T]) -> Result<(), u8> { s.sort_by_key(|x| x.key()); Ok(()) }\n\
+                 fn first<T>(s: &mut [T]) -> &mut T { &mut s[0] }\n\
+                 struct Set<T> { inner: Vec<T> }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("let mut inner = Vec::new(); inner.push(T::dec(s)?); sort(inner.as_mut())?; Ok(Set { inner })", ""),
+        ("let mut inner: Vec<T> = vec![T::dec(s)?]; let _k = first(inner.as_mut()).key(); Ok(Set { inner })", ""),
+        ("let inner: Vec<T> = vec![T::dec(s)?]; sort(inner.as_mut())?; Ok(Set { inner })", "as mutable, as `inner` is not declared as mutable"),
+    ] {
+        let source = format!("{table}impl<'a, T: Dec<'a> + Key> Val<'a> for Set<T> {{ type Error = T::Error; fn val(s: &'a [u8]) -> Result<Self, Self::Error> {{ {body} }} }}\n");
+        let errors = check(&source);
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains(wrong) };
+        assert!(right, "{source} {errors:?}");
+    }
+    let errors = check(&format!("{table}impl<T: Key> Set<T> {{ fn m(t: T) -> u8 {{ let mut inner = vec![t]; let k = first(inner.as_mut()); drop(inner); k.key() }} }}\n"));
+    assert!(errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains("cannot use `inner` because it was mutably borrowed"), "{errors:?}");
+}

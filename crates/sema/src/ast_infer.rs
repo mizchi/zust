@@ -499,6 +499,9 @@ struct Inf<'p> {
     asref: Vec<String>,
     /// the same of the `AsMut<X>` bounds
     asmut: Vec<String>,
+    /// `v.as_ref()` / `v.as_mut()` of a Vec whose use has not said yet whether it is the slice or the Vec: the element's
+    /// variable, the result's (settle_vec_refs)
+    vec_refs: Vec<(u32, u32)>,
     /// root's type parameters' instances that have an `AsRef<X>` bound, with X: the bound a receiver of that type
     /// asks of, as the code generator's as_ref_target (`fn f<P: AsRef<Path>, B: AsRef<[u8]>>`, `b.as_ref()`)
     asref_of: Vec<(Ty, String)>,
@@ -928,6 +931,7 @@ fn infer_block(
         int_into_conversions: vec![],
         open_assign_ops: vec![],
         sums: vec![],
+        vec_refs: vec![],
         ambiguity: None,
         open_constructors: Vec::new(),
         deferred_locals: Vec::new(),
@@ -2732,11 +2736,40 @@ impl Inf<'_> {
             }
         }
         let result = self.s.apply_with(callee, args, skip, self_ty, pre);
+        if !self.vec_refs.is_empty() {
+            self.settle_vec_refs();
+        }
         if let Some(id) = callee {
             self.record_os_text_result(id, result);
             self.record_path_result(id, result);
         }
         result
+    }
+
+    /// `first(v.as_mut())` of a Vec with `fn first<T>(s: &mut [T]) -> &mut T`: the parameter takes the Vec's
+    /// `AsMut<[T]>` (or, a `&mut Vec<T>`, its `AsMut<Vec<T>>`), whose T is the Vec's element
+    #[cold]
+    #[inline(never)]
+    fn settle_vec_refs(&mut self) {
+        let mut open = std::mem::take(&mut self.vec_refs);
+        open.retain(|&(element, result)| {
+            let root = self.find(result) as usize;
+            let Some(shape) = &self.shape[root] else { return true };
+            let Shape::Ref(_, to) = *shape else { return false };
+            let root = self.find(to);
+            match self.shape[root as usize] {
+                None => return true,
+                Some(Shape::Slc(e)) => self.unify(e, element),
+                Some(Shape::Adt(b, _, _)) if self.is_vec(b) => {
+                    if let Some(e) = self.elem_of(root) {
+                        self.unify(e, element);
+                    }
+                }
+                Some(_) => {}
+            }
+            false
+        });
+        self.vec_refs = open;
     }
 
     /// The prelude's `sum` / `product` of an iterator over numbers or references to them (`&N`), with no turbofish:
@@ -13449,6 +13482,16 @@ impl Inf<'_> {
             && let Some(elem) = self.elem_of(rv)
         {
             return self.seq_method(rv, elem, n, tf, args);
+        }
+        // (and its `as_ref()` / `as_mut()`, the slice's or the Vec's own by what takes it (settle_vec_refs))
+        if callee.is_none() && matches!(n, "as_ref" | "as_mut") && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
+            && !self.prog.user_traits.contains(if n == "as_ref" { "AsRef" } else { "AsMut" })
+            && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
+            && let Some(elem) = self.elem_of(rv)
+        {
+            let result = self.var();
+            self.vec_refs.push((elem, result));
+            return result;
         }
         // (and the slice's methods that the prelude's `__exr_slice_<n>` gives, of a Vec, which has none of them itself:
         // `v.split(|b| *b == b'\n')` is a `__SliceSplit<u8, F>` here, so that a loop over it has `&[u8]` items while

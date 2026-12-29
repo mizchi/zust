@@ -11221,6 +11221,28 @@ impl Cx<'_> {
         }
     }
 
+    /// `sort(v.as_mut())` of a Vec with `fn sort<T>(s: &mut [T])`, or `&mut Vec<T>`, and `as_ref()` with the shared ones,
+    /// where T is not known yet: the type the argument has, std's `AsMut<[T]>` or `AsMut<Vec<T>>` of the Vec
+    #[cold]
+    #[inline(never)]
+    fn vec_as_ref_for(&self, arg: &Expr, param: Ty) -> Option<Ty> {
+        let (Ty::Ref(mutable, to), Expr::MethodCall(recv, name, types, args, _)) = (param, strip_paren(arg)) else { return None };
+        let (method, tr) = if mutable { ("as_mut", "AsMut") } else { ("as_ref", "AsRef") };
+        if name != method || !types.is_empty() || !args.is_empty() || self.prog.user_traits.contains(tr) {
+            return None;
+        }
+        let vec = self.strip_refs(self.peek(recv)?);
+        let Ty::Struct(sid) = vec else { return None };
+        if self.std_struct_name(sid) != "Vec" {
+            return None;
+        }
+        match *to {
+            Ty::Slice(_) => Some(Ty::Ref(mutable, intern(Ty::Slice(intern(self.vec_fields(sid)?.2))))),
+            Ty::Struct(p) if self.std_struct_name(p) == "Vec" => Some(Ty::Ref(mutable, intern(vec))),
+            _ => None,
+        }
+    }
+
     /// The type parameter recv is declared with: a parameter of the fn written as one (`b: B`, `b: &B`), or a value
     /// whose generic type gen_ty follows to one. None where it is not known
     fn declared_param(&self, recv: &Expr) -> Option<&str> {
@@ -19550,6 +19572,9 @@ impl Cx<'_> {
                     }
                 }
             }
+            if exp.is_none() && let Ty::Ref(_, Ty::Slice(_) | Ty::Struct(_)) = pt && let Expr::MethodCall(..) = strip_paren(a) {
+                exp = self.vec_as_ref_for(a, pt);
+            }
             // (or a reference to one, for a reference to a type parameter of such a bound: bindgen's
             // `item.trace(ctx, &mut |sub_item: ItemId, _| ..)` of `T: Tracer`, a blanket impl for `F: FnMut(ItemId, EdgeKind)`)
             let closure_arg = match (strip_paren(a), pt) {
@@ -19603,8 +19628,8 @@ impl Cx<'_> {
                 && matches!(strip_paren(a), Expr::Ref(false, _)) && self.bk_hrtb_argument_apart(id).is_some();
             // (a result that is an associated type of the caller's parameter, with a lifetime in its trait's arguments:
             // `seed.deserialize(Key { de: &mut *self.de })?` of `V: DeserializeSeed<'de>` gives a `V::Value`, whose `'de`
-            // is none of the argument's)
-            let by_projection = self.bk_on() && self.prog.any_placeholder() && !store_args.contains(&(i + skip))
+            // is none of the argument's. Asked where the body is checked with placeholders alone: the type is made for it)
+            let by_projection = self.bk_on() && self.rg.inst_args.iter().any(|&t| self.prog.holds_placeholder(t, 0)) && !store_args.contains(&(i + skip))
                 && !self.bk_ret_from(id, i + skip) && !self.bk_param_flows(id, i + skip)
                 && {
                     let mut known = sol.clone();
