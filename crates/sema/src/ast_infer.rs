@@ -8461,10 +8461,14 @@ impl Inf<'_> {
             _ => None,
         };
         // (`T::m(..)` of `T: Tr<A>`: `<T as Tr<A>>::m(..)`)
-        if let Expr::Path(None, path) = f && path.segs.len() == 2 && !self.env.params.is_empty()
-            && let Some(qualified) = self.body_root().and_then(|root| self.prog.qualified_bound_path(path, root))
+        if let Expr::Path(q, path) = f && path.segs.len() == 1 + q.is_none() as usize && !self.env.params.is_empty()
+            && let Some(qualified) = self.body_root().and_then(|root| self.prog.qualified_bound_path(q.as_deref(), path, root, self.rigid_calls.is_some()))
         {
-            return self.call(&qualified, args, expected);
+            // (kept: the callee read as a value is recorded by its address)
+            self.keep.push(vec![qualified]);
+            let callee = &self.keep.last().unwrap()[0] as *const Expr;
+            // SAFETY: keep holds the expression until the body's types are taken, and its vectors are not changed.
+            return self.call(unsafe { &*callee }, args, expected);
         }
         if matches!(f, Expr::Call(..)) && let Some(hint) = self.invoked_factory(f, args) {
             self.record_opaque_call_types(hint);

@@ -28862,3 +28862,65 @@ fn a_macros_temporaries_end_with_it() {
         assert!(right, "{body} {errors:?}");
     }
 }
+
+/// What a type parameter's bound gives is the bound's trait's, not that of the trait's impl for any type: neither the
+/// bounds of that impl are asked nor is its associated type known. With the trait's lifetimes, and with its type
+/// parameters left to their defaults, as without either
+#[test]
+fn a_bounds_fn_is_not_the_blanket_impls() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "struct W<T>(T);\n\
+                 trait Base: Sized { fn base() -> Self; }\n\
+                 trait Num { fn num(&self) -> u8; }\n\
+                 impl<T: Base> Num for W<T> { fn num(&self) -> u8 { let _: T = T::base(); 7 } }\n\
+                 fn go<N: Num>(n: N) -> u8 { n.num() }\n\
+                 fn need<N: Base>(_: N) {}\n\
+                 fn main() {}\n";
+    for (parameters, bound, lifetime) in [("", "Tr", ""), ("<'a>", "Tr<'a>", "'a, "), ("<R = u8>", "Tr", "")] {
+        let of = if lifetime.is_empty() { "" } else { parameters };
+        let table = format!("{table}trait Tr{parameters} {{ type D: Num; fn mk(&self) -> Self::D; fn st(k: u8) -> Self::D; fn by(&self, k: u8) -> u8; }} \
+            impl<{lifetime}T: Base> Tr{of} for T {{ type D = W<T>; fn mk(&self) -> W<T> {{ W(T::base()) }} fn st(_: u8) -> W<T> {{ W(T::base()) }} \
+            fn by(&self, k: u8) -> u8 {{ k }} }}\n");
+        for (ret, body, wrong) in [
+            ("u8", "T::by(&t, 3)", ""),
+            ("u8", "<T>::by(&t, 3)", ""),
+            ("u8", "Tr::by(&t, 3)", ""),
+            ("u8", "<T as Tr>::by(&t, 3)", ""),
+            ("T::D", "t.mk()", ""),
+            ("T::D", "T::mk(&t)", ""),
+            ("T::D", "<T>::mk(&t)", ""),
+            ("T::D", "T::st(4)", ""),
+            ("T::D", "<T as Tr>::st(4)", ""),
+            ("u8", "let d: T::D = T::st(4); d.num()", ""),
+            ("u8", "go(T::st(4))", ""),
+            ("u8", "go(t.mk())", ""),
+            ("u8", "t.mk().num()", ""),
+            ("u8", "Num::num(&T::st(1))", ""),
+            ("W<T>", "t.mk()", "(E0308)"),
+            ("T", "t.mk().0", "no field `0`"),
+            ("()", "need(t)", "the trait bound `T: Base` is not satisfied"),
+            ("()", "need(t.mk())", "Base` is not satisfied"),
+        ] {
+            let source = format!("{table}fn f<{lifetime}T: {bound}>(t: T) -> {ret} {{ {body} }}\n");
+            let errors = check(&source);
+            let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains(wrong) };
+            assert!(right, "{source} {errors:?}");
+        }
+    }
+    // (a seed of serde's: the associated type of the blanket impl of a trait with a lifetime is one only for its bounds)
+    let errors = check(
+        "use std::marker::PhantomData;\n\
+         trait De<'de>: Sized { fn de(x: &'de u8) -> Self; }\n\
+         trait Seed<'de>: Sized { type Value; fn run(self, x: &'de u8) -> Self::Value; }\n\
+         impl<'de, T: De<'de>> Seed<'de> for PhantomData<T> { type Value = T; fn run(self, x: &'de u8) -> T { T::de(x) } }\n\
+         trait DynDe<'de> { type D: Seed<'de>; }\n\
+         impl<'de, T: De<'de>> DynDe<'de> for T { type D = PhantomData<T>; }\n\
+         trait Acc<'de> { fn next<S: Seed<'de>>(&mut self, s: S) -> S::Value; }\n\
+         struct Tup<S>(S);\n\
+         impl<'de, A: DynDe<'de>, B: DynDe<'de>> Tup<(A::D, B::D, PhantomData<(A, B)>)> {\n\
+             fn visit<V: Acc<'de>>(self, mut v: V) { v.next((self.0).0); v.next((self.0).1); }\n\
+         }\n\
+         fn main() {}\n",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -108,6 +108,13 @@ fn std_supers(tr: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Whether the bounds of a type parameter's placeholder t may give it the trait tr
+#[cold]
+pub fn given_by_bounds(p: &Program, t: Ty, tr: &str) -> bool {
+    matches!(t, Ty::Struct(sid) if p.structs[sid as usize].placeholder.as_ref()
+        .is_some_and(|bounds| may_give(p, bounds.iter().map(String::as_str).collect(), trait_name(tr))))
+}
+
 /// Whether one of these bounds may give the trait tr, itself or through its supertraits. A trait of std's not known here
 /// may give any of std's, but none of the program's
 fn may_give<'a>(p: &'a Program, mut todo: Vec<&'a str>, tr: &str) -> bool {

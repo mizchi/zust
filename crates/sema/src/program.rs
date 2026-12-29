@@ -3716,6 +3716,10 @@ impl Insts {
                 .and_then(|s| self.opaque_hidden.get(&s))
                 .is_some_and(|traits| traits.iter().any(|t| t == name))
         });
+        // (nor those of a blanket impl's method on a type parameter whose own bounds give the trait: `S::signature(&seed)`
+        // of an `S: DynType` beside `impl<T: Type> DynType for T` asks no `S: Type`)
+        let by_own_bound = self.lenient && matches!(b.self_ty, Some(Ty::Param(_)))
+            && b.impl_trait.as_deref().is_some_and(|tr| crate::traits::refute::given_by_bounds(prog, prog.subst(b.self_ty.unwrap(), &args), tr));
         // (but not a bound the trait's declaration of the method writes too, `fn get<U: P<A = u8>>(&self, u: U)`: the
         // caller's argument must meet it whatever the hidden type is (`mk(x).get(v)` with `V: P<A = u16>`))
         let declared = |pn: &str, tr: &str| -> bool {
@@ -3734,6 +3738,9 @@ impl Insts {
                 return Err(message);
             }
             for tr in bounds {
+                if by_own_bound && !declared(pn, tr) {
+                    continue;
+                }
                 // A rigid parameter assumes its own declared callback bound.
                 // Comparing its unnormalized Self projection to the concrete
                 // impl's argument here would skip checking the body entirely.
@@ -13367,6 +13374,24 @@ impl Program {
         matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor") && !self.user_traits.contains(tr)
     }
 
+    /// Whether a bound of the type parameter's placeholder t gives it the program's trait tr with these arguments (those
+    /// that the bound leaves out by the trait's defaults), or one of its supertraits
+    #[cold]
+    #[inline(never)]
+    pub fn own_bound_gives(&self, t: Ty, tr: &str, args: &[Ty], env: &TyEnv) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        self.structs[sid as usize].placeholder.iter().flatten().any(|bound| {
+            let head = bound.split('<').next().unwrap_or(bound).trim();
+            let head = head.path_tail().unwrap_or(head);
+            if head != tr {
+                return self.trait_leads_to(head, tr);
+            }
+            let written = crate::ast_summary::bound_args(bound).map_or(vec![], |(_, args)| args);
+            let given: Option<Vec<Ty>> = written.iter().map(|a| self.resolve_env(a, env).ok()).collect();
+            given.is_some_and(|given| given == args || self.trait_args_with_defaults(tr, t, &given, args.len()).as_deref() == Some(args))
+        })
+    }
+
     /// How many arguments tr takes, for a trait with defaults
     fn trait_arity(&self, tr: &str) -> usize {
         if self.right_side_is_self(tr) { 1 } else { self.trait_type_defaults.get(tr).map_or(0, |(_, defaults)| defaults.len()) }
@@ -22980,6 +23005,22 @@ impl Program {
         Some(s)
     }
 
+    /// `<P as Tr<A..>>::Name` of a type parameter's placeholder P whose bound leaves the trait's arguments out (`P: Tr` of
+    /// `trait Tr<R = u8>`), where they are these: the bound's associated type, not an impl's for any type, as of a
+    /// bound of a trait without parameters (assoc_of0)
+    #[inline]
+    fn defaulted_bound_projection(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        if !self.has_trait_type_defaults(tr) || !self.is_placeholder_ty(t) {
+            return None;
+        }
+        let Ty::Struct(sid) = t else { return None };
+        let projection = self.assoc_placeholder(sid, name)?;
+        let (_, bound, _) = self.assoc_placeholder_of(projection)?;
+        let head = bound.trim();
+        (!bound.contains('<') && head.path_tail().unwrap_or(head) == tr
+            && self.trait_args_with_defaults(tr, t, &[], args.len()).as_deref() == Some(args)).then_some(Ty::Struct(projection))
+    }
+
     /// `<P as Tr<A..>>::Name` of a type parameter's placeholder P that no impl gives (assoc_of0's `#targs:` form, kept
     /// where the program implements Tr with arguments): the placeholder of the associated type of P's bound of Tr
     /// with these arguments, as an unqualified `P::Name` is of its one bound (brotli's `alloc_default::<u32, Alloc>()`
@@ -26867,6 +26908,9 @@ impl Program {
 
     fn assoc_of_targs_matching(&self, t: Ty, tr: &str, args: &[Ty], name: &str, unique: bool) -> Option<Ty> {
         let tr = tr.path_tail().unwrap_or(tr);
+        if let Some(projection) = self.defaulted_bound_projection(t, tr, args, name) {
+            return Some(projection);
+        }
         if let Ty::Dyn(text) = t
             && text.contains('=')
             && let Some(value) = self.dyn_binding_with_args(t, text, tr, args, name)
@@ -28254,9 +28298,13 @@ impl Program {
                 && let Some(projection) = self.assoc_placeholder(sid, name)
                 && let Some((_, bound, _)) = self.assoc_placeholder_of(projection)
             {
-                // An argument-free bound keeps the projection abstract. Comparing parameterized
-                // bounds also needs the projection's arguments, including its lifetimes.
-                let Some((tr, _)) = bound.split_once('<') else { return Some(Ty::Struct(projection)) };
+                // A bound without type arguments keeps the projection abstract (`T: DynDeserialize<'de>` too: the
+                // lifetimes are the region check's). Comparing parameterized bounds also needs the projection's
+                // arguments.
+                let Some((tr, args)) = bound.split_once('<') else { return Some(Ty::Struct(projection)) };
+                if !args.contains('=') && written_type_args(args.trim_end().trim_end_matches('>')).is_empty() {
+                    return Some(Ty::Struct(projection));
+                }
                 Some((projection, tr.trim().path_tail().unwrap_or(tr).to_string()))
             } else {
                 None
@@ -31630,10 +31678,17 @@ impl Program {
 
     /// `T::m` in the fn root, as `<T as Tr<A>>::m`: by the one trait of the program's with parameters that a bound of T
     /// (or a supertrait of it) gives a fn m, with the arguments it has there. `Self::m` too, in a trait's own fns. None
-    /// for other paths, and where the bounds have the fn by more than one trait or with other arguments
+    /// for other paths, and where the bounds have the fn by more than one trait or with other arguments. In a fn checked
+    /// with its parameters as they are (rigid), by a trait without parameters too that has a blanket impl, whose fn is
+    /// not what `T::m` is of `T: Tr`
     #[inline]
-    pub fn qualified_bound_path(&self, p: &crate::parse::Path, root: u32) -> Option<crate::parse::Expr> {
-        let [owner, member] = p.segs.as_slice() else { return None };
+    pub fn qualified_bound_path(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path, root: u32, rigid: bool) -> Option<crate::parse::Expr> {
+        let (owner, member) = match (q, p.segs.as_slice()) {
+            (None, [owner, member]) => (owner, member),
+            // (`<T>::m`)
+            (Some(crate::parse::Ty::Path(None, q)), [member]) if q.segs.len() == 1 && !q.global => (&q.segs[0], member),
+            _ => return None,
+        };
         if p.global || !owner.args.is_empty() || self.user_traits.is_empty() {
             return None;
         }
@@ -31643,12 +31698,12 @@ impl Program {
             _ if owner.name == "Self" && sig.trait_of.is_some() => &[],
             _ => return None,
         };
-        self.bound_path_of(sig, bounds, owner, member, p.pos)
+        self.bound_path_of(sig, bounds, owner, member, p.pos, rigid)
     }
 
     #[cold]
     #[inline(never)]
-    fn bound_path_of(&self, sig: &FnSig, bounds: &[String], owner: &crate::parse::Seg, member: &crate::parse::Seg, pos: crate::parse::Pos)
+    fn bound_path_of(&self, sig: &FnSig, bounds: &[String], owner: &crate::parse::Seg, member: &crate::parse::Seg, pos: crate::parse::Pos, rigid: bool)
         -> Option<crate::parse::Expr>
     {
         use crate::parse::{Expr, GArg};
@@ -31685,7 +31740,9 @@ impl Program {
             }
         }
         let (tr, written) = found?;
-        if !self.user_traits.contains(tr) && !self.targ_traits.contains(tr) || self.trait_parameters(tr).is_empty() {
+        if !self.user_traits.contains(tr) && !self.targ_traits.contains(tr)
+            || self.trait_parameters(tr).is_empty() && !(rigid && self.blanket_traits.contains(tr))
+        {
             return None;
         }
         let Expr::Path(q, mut path) = crate::parse::parse_expr_at(&format!("<{} as {written}>::{}", owner.name, member.name), pos).ok()? else { return None };

@@ -11900,8 +11900,8 @@ impl Cx<'_> {
             }
         }
         // (`T::m(..)` of `T: Tr<A>`: `<T as Tr<A>>::m(..)`, as the inference reads it)
-        if let Expr::Path(None, path) = &**func && path.segs.len() == 2 && !self.env.params.is_empty()
-            && let Some(qualified) = self.prog.qualified_bound_path(path, self.root)
+        if let Expr::Path(q, path) = &**func && path.segs.len() == 1 + q.is_none() as usize && !self.env.params.is_empty()
+            && let Some(qualified) = self.prog.qualified_bound_path(q.as_deref(), path, self.root, self.prog.any_placeholder() && self.env.params.iter().any(|&(_, t)| self.prog.is_placeholder_ty(t)))
         {
             let call = self.keep_expr(Expr::Call(Box::new(qualified), cargs.clone()));
             self.copy_lets(c, call);
@@ -13492,7 +13492,9 @@ impl Cx<'_> {
                             }
                         }
                         // The caller's bound supplies the trait method while its type parameters are still rigid.
-                        if !self.env.params.is_empty() && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa))
+                        if !self.env.params.is_empty()
+                            && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa)
+                                || self.prog.is_placeholder_ty(st) && self.prog.own_bound_gives(st, tr, &wa, &self.env))
                             && self.prog.tdb.user.contains(tr)
                             && let Some(declaration) = self.prog.traits.get(tr).and_then(|methods| methods.iter().copied().find(|&d| {
                                 self.prog.names[d as usize].path_tail() == Some(p.segs[1].name.as_str())

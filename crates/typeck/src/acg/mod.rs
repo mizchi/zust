@@ -8986,16 +8986,13 @@ impl Cx<'_> {
             // trait's of the same name)
             if p.segs.len() >= 2 {
                 let tr = &p.segs[p.segs.len() - 2].name;
-                if p.segs.len() == 2 && p.segs[0].args.is_empty()
+                let by_bound = || p.segs[0].args.is_empty()
                     && (self.placeholder_holds_trait(t, tr) || self.prog.any_placeholder() && self.where_clause_holds_trait(t, tr))
+                    || self.prog.is_placeholder_ty(t) && self.placeholder_holds_trait_with_arguments(t, tr);
+                if p.segs.len() == 2 && by_bound()
                     && let Some(id) = self.prog.traits.get(tr).and_then(|items| items.iter().copied().find(|&id| {
                         self.prog.names[id as usize].rsplit("::").next() == Some(m.as_str())
                     }))
-                {
-                    return Some((id, &self.prog.sigs[id as usize]));
-                }
-                if p.segs.len() == 2 && self.prog.is_placeholder_ty(t) && self.placeholder_holds_trait_with_arguments(t, tr)
-                    && let Some(id) = self.prog.trait_declaration(tr, &m)
                 {
                     return Some((id, &self.prog.sigs[id as usize]));
                 }
