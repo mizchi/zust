@@ -28658,3 +28658,207 @@ fn a_bounds_method_by_path_is_not_a_blanket_impls_of_more_bounds() {
         assert!(errors.is_empty(), "{body} {errors:?}");
     }
 }
+
+/// What a generic fn's body asks of a fn it calls holds by the fn's own bounds and where clauses, or by an impl whose bounds do:
+/// E0277 where neither gives it
+#[test]
+fn a_callees_bounds_are_of_the_callers_parameters() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::fmt::Debug;\n\
+                 struct W<T>(T);\n\
+                 trait M {}\n\
+                 trait Un<A> { fn un(&self) {} }\n\
+                 impl<A: M, F: Copy> Un<A> for F {}\n\
+                 trait Pw {}\n\
+                 impl<T: M> Pw for W<T> {}\n\
+                 trait Has { type O; fn get(&self) -> Self::O; }\n\
+                 trait Po {}\n\
+                 impl<T: Has> Po for T where T::O: M {}\n\
+                 trait Pr {}\n\
+                 impl<T: M> Pr for &T {}\n\
+                 fn un<A, N: Un<A>>(n: N, a: &A) {}\n\
+                 fn pw<T: Pw>(t: T) {}\n\
+                 fn po<T>(t: &T) where T: Po {}\n\
+                 fn pr(t: impl Pr) {}\n\
+                 fn dbg<T: Debug>(t: &T) {}\n\
+                 fn cl<T: Clone>(t: &T) -> T { t.clone() }\n\
+                 fn th<T: Send + 'static>(t: T) {}\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h<A, F: Copy>(n: F, a: &A) { un(n, a) }", "`F: Un<A>` is not satisfied"),
+        ("fn h<A: M, F: Copy>(n: F, a: &A) { un(n, a) }", ""),
+        ("fn h<A: M, F>(n: F, a: &A) { un(n, a) }", "`F: Copy` is not satisfied"),
+        ("fn h<A, F: Un<A>>(n: F, a: &A) { un(n, a) }", ""),
+        ("fn h<T>(t: T) { pw(W(t)) }", "`W<T>: Pw` is not satisfied"),
+        ("fn h<T: M>(t: T) { pw(W(t)) }", ""),
+        ("fn h<T>(t: T) where W<T>: Pw { pw(W(t)) }", ""),
+        ("fn h<T: Has>(t: T) { po(&t) }", "`T: Po` is not satisfied"),
+        ("fn h<T: Has>(t: T) where T::O: M { po(&t) }", ""),
+        ("fn h<T: Copy>(t: T) { pr(&t) }", "`&T: Pr` is not satisfied"),
+        ("fn h<T: M>(t: T) { pr(&t) }", ""),
+        ("fn h<T: Clone>(t: T) { dbg(&vec![t]) }", "`T` doesn't implement `Debug` (E0277)"),
+        ("fn h<T: Debug>(t: T) { dbg(&vec![Some(t)]) }", ""),
+        ("fn h<T: Debug>(t: &(T, u8)) { let _ = cl(t); }", "`T: Clone` is not satisfied"),
+        ("fn h<T: Copy>(t: &(T, u8)) { let _ = cl(t); }", ""),
+        ("fn h<T>(t: &std::rc::Rc<T>) { let _ = cl(t); }", ""),
+        ("fn h<T: Send + 'static>(t: T) { th(vec![t]) }", ""),
+        ("fn h<T: Send + 'static>(t: std::rc::Rc<T>) { th(t) }", "`Rc<T>` cannot be sent between threads safely (E0277)"),
+        ("fn h<T>(t: T) { let f = |t: T| pw(W(t)); f(t) }", "`W<T>: Pw` is not satisfied"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 21 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A value made a `Box<dyn Error>` by `into`, `From` or `?` is an Error, and Send and Sync where the object is
+#[test]
+fn a_boxed_error_is_of_an_error_of_the_objects_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::error::Error;\n\
+                 use std::fmt;\n\
+                 use std::rc::Rc;\n\
+                 #[derive(Debug)] struct E;\n\
+                 impl fmt::Display for E { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(\"E\") } }\n\
+                 impl Error for E {}\n\
+                 #[derive(Debug)] struct N(Rc<u8>);\n\
+                 impl fmt::Display for N { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(\"N\") } }\n\
+                 impl Error for N {}\n\
+                 #[derive(Debug)] struct S;\n\
+                 fn make<T>(e: T) -> Result<u8, T> { Err(e) }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h<T: Error + 'static>(t: T) -> Box<dyn Error> { t.into() }", ""),
+        ("fn h<T: fmt::Debug + 'static>(t: T) -> Box<dyn Error> { t.into() }", "`T: Error` is not satisfied (E0277)"),
+        ("fn h<T: Error + 'static>(t: T) -> Box<dyn Error + Send + Sync> { t.into() }", "`T` cannot be sent between threads safely (E0277)"),
+        ("fn h<T: Error + 'static>(r: Result<u8, T>) -> Result<u8, Box<dyn Error + Send + Sync>> { Ok(r?) }", "`T` cannot be sent between threads safely (E0277)"),
+        ("fn h<T: Error + 'static>(r: Result<u8, T>) -> Result<u8, Box<dyn Error>> { Ok(r?) }", ""),
+        ("fn h() -> Result<u8, Box<dyn Error>> { Ok(make(E)?) }", ""),
+        ("fn h() -> Result<u8, Box<dyn Error>> { Ok(make(S)?) }", "the trait `Error` is not implemented for `S`"),
+        ("fn h() -> Result<u8, Box<dyn Error>> { Ok(make(N(Rc::new(1)))?) }", ""),
+        ("fn h() -> Result<u8, Box<dyn Error + Send + Sync>> { Ok(make(E)?) }", ""),
+        ("fn h() -> Result<u8, Box<dyn Error + Send + Sync>> { Ok(make(N(Rc::new(1)))?) }", "`Rc<u8>` cannot be sent between threads safely (E0277)"),
+        ("fn h(s: S) -> Box<dyn Error> { Box::from(s) }", "the trait `Error` is not implemented for `S`"),
+        ("fn h(s: N) -> Box<dyn Error + Send + Sync> { s.into() }", "`Rc<u8>` cannot be sent between threads safely (E0277)"),
+        ("fn h(s: &str) -> Box<dyn Error + Send + Sync> { s.into() }", ""),
+        ("fn h(s: String) -> Box<dyn Error> { From::from(s) }", ""),
+        ("fn h(r: Result<u8, E>) -> Result<u8, Box<dyn Error>> { r.map_err(|e| e.into()) }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 13 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A callee's parameter that a binding of another's bound gives (`T: Src<Item = U>, U: M`) is the caller's projection, with
+/// what the caller's bounds say of it
+#[test]
+fn a_parameter_by_a_binding_has_the_projections_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait Src { type Item; }\n\
+                 trait M {}\n\
+                 trait Bag { type Of; }\n\
+                 struct K; struct L; struct Z;\n\
+                 impl Src for K { type Item = Z; }\n\
+                 impl M for Z {}\n\
+                 impl Src for L { type Item = L; }\n\
+                 fn one<T: Src<Item = U>, U>(t: T) where U: M {}\n\
+                 fn two<T, U>(t: T) where T: Src<Item = U>, T::Item: M {}\n\
+                 fn opt<T: Src<Item = Option<U>>, U: M>(t: T) {}\n\
+                 fn it<I: Iterator<Item = U>, U>(i: I) where U: M {}\n\
+                 fn its<I: IntoIterator>(i: I) where I::Item: M {}\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h<T: Src>(t: T) { one(t) }", "`<T as Src>::Item: M` is not satisfied"),
+        ("fn h<T: Src>(t: T) where T::Item: M { one(t) }", ""),
+        ("fn h<T: Src<Item = U>, U: M>(t: T) { two(t) }", ""),
+        ("fn h<T: Src<Item = U>, U>(t: T) where T::Item: M { one(t) }", ""),
+        ("fn h() { one(K) }", ""),
+        ("fn h() { one(L) }", "(E0277)"),
+        ("fn h<T: Src<Item = Option<U>>, U>(t: T) { opt(t) }", "(E0277)"),
+        ("fn h<T: Src<Item = Option<U>>, U: M>(t: T) { opt(t) }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 14 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// What a `for` loop goes over is borrowed until the loop ends, also what a reference to it (`let s = &q; for x in s`), a call's
+/// result or an array of references borrows; a reference to a reference to a collection is no iterator
+#[test]
+fn a_loop_borrows_what_its_reference_does() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::collections::HashMap;\n\
+                 use std::rc::Rc;\n\
+                 fn id<'a>(v: &'a Vec<u8>) -> &'a Vec<u8> { v }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h(mut q: Vec<u8>) { let s = &q; for x in s.iter() { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { let s = &q; for x in s { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { let s = &q; for x in s { q.push(1); break; } }", ""),
+        ("fn h(mut q: Vec<u8>) { let s = &q; for x in s.iter().copied().collect::<Vec<_>>() { q.push(x); } }", ""),
+        ("fn h(mut q: Vec<u8>) { for x in (&q).iter() { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { for x in id(&q) { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { for x in id(&q).iter().rev() { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { for x in id(&q).clone() { q.push(1); } }", ""),
+        ("fn h(mut q: String) { for x in q.as_bytes() { q.push('a'); } }", "(E0502)"),
+        ("fn h(mut a: u8, b: u8) { for x in [&a, &b] { a = 2; } }", "(E0506)"),
+        ("fn h(mut a: u8, b: u8) { for x in [a, b] { a = x; } }", ""),
+        ("fn h(mut a: u8, b: u8) { let v = [&a, &b]; for x in v { a = 2; } }", "(E0506)"),
+        ("fn h(mut p: Rc<Vec<u8>>) { for x in p.iter() { p = Rc::new(vec![*x]); } }", "(E0506)"),
+        ("fn h(mut p: Rc<Vec<u8>>) { let n = p.clone(); for x in n.iter() { p = Rc::new(vec![*x]); } }", ""),
+        ("fn h(p: Rc<Vec<u8>>) { for x in p.iter() { drop(p); break; } }", ""),
+        ("fn h(p: Rc<Vec<u8>>) { for x in p.iter_mut() { *x = 1; } }", "(E0596)"),
+        ("fn h(p: Rc<[u8; 2]>) { for x in p.iter_mut() { *x = 1; } }", "(E0596)"),
+        ("fn h(mut m: HashMap<u8, u8>) { let r = &m; for (k, v) in r { m.remove(k); } }", "(E0502)"),
+        ("fn h(mut m: HashMap<u8, u8>) { let r = &mut m; for (k, v) in r { *v = m.len() as u8; } }", "cannot use `m` because it was mutably borrowed"),
+        ("fn h(m: &mut HashMap<u8, Vec<u8>>) { for x in m.get_mut(&1).unwrap() { m.clear(); } }", "cannot use `m` because it was mutably borrowed"),
+        ("fn h(m: &mut HashMap<u8, Vec<u8>>) { for x in m.entry(1).or_default() { m.clear(); } }", "cannot use `m` because it was mutably borrowed"),
+        ("fn h(mut o: Option<u8>) { let r = &o; for x in r.iter() { o = None; } }", "(E0506)"),
+        ("fn h(mut o: Option<u8>) { let r = &o; for x in r { o = None; } }", "(E0506)"),
+        ("fn h(mut o: Option<u8>) { for x in o { o = None; } }", ""),
+        ("fn h(v: &Vec<u8>) -> u8 { let r = &v; let mut n = 0; for x in r { n += x; } n }", "`&&Vec<u8>` is not an iterator (E0277)"),
+        ("fn h(m: &HashMap<u8, u8>) -> u8 { let r = &m; let mut n = 0; for (x, _) in r { n += x; } n }", "is not an iterator (E0277)"),
+        ("fn h(v: &[u8]) -> u8 { let r = &v; let mut n = 0; for x in r.iter() { n += x; } for x in *r { n += x; } n }", ""),
+        ("fn h(mut q: Vec<u8>, k: Vec<u8>) { let mut s = &k; loop { for x in s { q.push(1); } s = &q; } }", "(E0502)"),
+        ("fn h(mut q: Vec<String>) { let mut w: Vec<&String> = vec![]; let r = &q; for x in r { w.push(x); } q.clear(); w.len(); }", "(E0502)"),
+        ("fn h(mut q: Vec<String>) { let mut w: Vec<&String> = vec![]; let r = &q; for x in r { w.push(x); } w.len(); q.clear(); }", ""),
+        ("fn h(mut q: Vec<u8>) { for x in q[1..].iter_mut() { *x += q[0]; } }", "because it was mutably borrowed"),
+        ("fn h(mut q: [u8; 3]) { for x in q[1..].iter_mut().rev() { q[0] = 1; } }", "(E0506)"),
+        ("fn h(mut q: Vec<Vec<u8>>) { for x in q[1][1..].iter_mut() { *x += q[0].len() as u8; } }", "because it was mutably borrowed"),
+        ("fn h(mut q: [u8; 3]) { for x in q[1..].iter() { q[0] = *x; } }", "(E0506)"),
+        ("fn h(mut q: Vec<u8>) { let n = q[0]; for x in q[1..].iter_mut() { *x += n; } for x in q[1..].iter() { if *x == q[0] { return; } } q[0] = 1; }", ""),
+        ("fn h(q: Vec<u8>) { for x in q[1..].iter_mut() { *x = 1; } }", "as `q` is not declared as mutable"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 5 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// In the editions before 2024 the temporaries of a block's value go away after the block's variables (E0597), those of
+/// a `println!(..)`, a `format!(..)` or an `assert!(..)` with the macro
+#[test]
+fn a_macros_temporaries_end_with_it() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::cell::RefCell;\n\
+                 use std::fmt::Write;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h() { let v = RefCell::new((1, 2)); println!(\"{}\", v.borrow().0) }", false),
+        ("fn h() { let v = RefCell::new((1, 2)); eprint!(\"{}\", v.borrow().0) }", false),
+        ("fn h() -> String { let v = RefCell::new((1, 2)); format!(\"{}\", v.borrow().0) }", false),
+        ("fn h() { let v = RefCell::new((1, 2)); assert!(v.borrow().0 == 1) }", false),
+        ("fn h() { let v = RefCell::new((1, 2)); debug_assert!(v.borrow().0 == 1, \"{}\", v.borrow().1) }", false),
+        ("fn h() { let f = || { let v = RefCell::new((1, 2)); println!(\"{}\", v.borrow().0) }; f() }", false),
+        ("fn h() -> i32 { let v = RefCell::new((1, 2)); v.borrow().0 }", true),
+        ("fn h() -> i32 { let v = RefCell::new((1, 2)); let n = v.borrow().0; n }", false),
+        ("fn h(o: &mut String) -> std::fmt::Result { let v = RefCell::new((1, 2)); write!(o, \"{}\", v.borrow().0) }", true),
+        ("fn h() -> bool { let v = RefCell::new((1, 2)); matches!(v.borrow().0, 1 | 2) }", true),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong { errors.len() == 1 && errors[0].line == 4 && errors[0].msg.contains("(E0597)") } else { errors.is_empty() };
+        assert!(right, "{body} {errors:?}");
+    }
+}

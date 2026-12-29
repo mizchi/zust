@@ -8801,7 +8801,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             let sig = &prog.sigs[id as usize];
             if !sig.is_generic()
                 && let Some(ret) = &f.sig.ret
-                && let Some(message) = prog.opaque_callable_error(sig.ret, ret, &TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty })
+                && let Some(message) = prog.opaque_callable_error(sig.ret, ret, &TyEnv { root: None, self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty })
             {
                 return Err(format!("{}:1: {message}", items[ii as usize].line));
             }
@@ -8840,7 +8840,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 let it = &items[ii as usize];
                 return Err(format!("{}:{}: {message}", it.line + p.line as usize - 1, p.col + 1));
             }
-            let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
+            let env = TyEnv { root: None, self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
             record_opaque_bounds(prog, id, &f.sig.ret);
             // Returning the function itself is different from calling it.
             // Non-callable bounds need only the item's identity and layout.
@@ -9072,7 +9072,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             // is rustc's "concrete type differs from previous defining opaque type use" at that `let`)
             if region_free(&t, 0) || own_lifetime_self_calls(&f, &me) {
                 if let Ok(syn) = crate::ast_types::tysyn(&t, None)
-                    && let Ok(t) = prog.resolve_env(&syn, &TyEnv { self_sid: prog.sigs[id as usize].impl_of, params: vec![], self_ty: prog.sigs[id as usize].self_ty })
+                    && let Ok(t) = prog.resolve_env(&syn, &TyEnv { root: None, self_sid: prog.sigs[id as usize].impl_of, params: vec![], self_ty: prog.sigs[id as usize].self_ty })
                     && !prog.has_param(t) && !has_hole_ty(t)
                 {
                     prog.sigs[id as usize].ret = t;
@@ -11794,7 +11794,7 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                 let it = self.items.get(prog.item_of.get(id as usize).copied().flatten()? as usize)?;
                 let f = parse_fn(self.src, it).ok()??;
                 let sig = prog.sigs[id as usize].clone();
-                let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty.filter(|t| !prog.has_param(*t)) };
+                let env = TyEnv { root: None, self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty.filter(|t| !prog.has_param(*t)) };
                 let _scope = prog.scope_guard(id);
                 let ((lets, _, _), _, texts, _) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], Some(sig.ret), Some((id, 0)), &[], None, f.sig.ret.as_ref(), false, &[]);
                 let mut env: FxMap<String, *const Expr> = FxMap::default();
@@ -13507,6 +13507,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         let sig = &prog.sigs[id as usize];
         let args: Vec<Ty> = (0..sig.generics.len()).map(|k| Ty::Param(k as u8)).collect();
         let env = TyEnv {
+            root: Some(id),
             self_sid: sig.impl_of,
             params: sig.generics.iter().map(|g| g.0.clone()).zip(args.iter().copied()).collect(),
             self_ty: if sig.trait_of.is_some() { args.first().copied() } else { sig.self_ty },
@@ -13574,6 +13575,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         }
         let decl = crate::program::FnSig { params: sig.params.iter().map(|&t| prog.subst(t, &inst)).collect(), ..sig.clone() };
         let tenv = TyEnv {
+            root: Some(id),
             self_sid: sig.impl_of,
             params: sig.generics.iter().map(|g| g.0.clone()).zip(inst.iter().copied()).collect(),
             self_ty: if sig.trait_of.is_some() { inst.first().copied() } else { sig.self_ty.map(|t| prog.subst(t, &inst)) },
@@ -37424,7 +37426,32 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             }
             out
         };
-        let want: Vec<String> = tr.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(bare(&crate::parse::ty_text(t))) } else { None }).collect();
+        // (a projection of the parameter one way, `C::Item`, whether written so, `<C as Src>::Item` or, in a trait's
+        // supertraits, `Self::Item`)
+        let plain = |t: &str| -> String {
+            let mut t = crate::parse::rewrite_tokens(t, &mut |k, toks| (toks[k].text == "Self").then(|| s.name.clone())).unwrap_or_else(|| t.to_string());
+            let mut from = 0;
+            while let Some(at) = t[from..].find('<').map(|k| k + from) {
+                from = at + 1;
+                let Some(rest) = t[from..].trim_start().strip_prefix(s.name.as_str()).filter(|r| r.trim_start().starts_with("as ") && r.starts_with(' ')) else { continue };
+                let start = t.len() - rest.len();
+                let mut depth = 1u32;
+                let close = t[start..].char_indices().find(|&(k, c)| {
+                    match c {
+                        '<' => depth += 1,
+                        '>' if !t[..start + k].ends_with('-') => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                let Some((k, _)) = close else { break };
+                if t[start + k + 1..].trim_start().starts_with("::") {
+                    t = format!("{}{}{}", &t[..at], s.name, &t[start + k + 1..]);
+                }
+            }
+            bare(&t)
+        };
+        let want: Vec<String> = tr.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(plain(&crate::parse::ty_text(t))) } else { None }).collect();
         // (the arguments a bound gives against the path's)
         let same = |got: Vec<String>| -> bool {
             // (arguments one writes that the other leaves to the trait's defaults: those of its header, `Self` the self
@@ -37490,7 +37517,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             }
             let inner = inner_of(b);
             if hname == tr.name.as_str() {
-                return same(crate::program::written_type_args(&inner).iter().map(|a| bare(a)).collect());
+                return same(crate::program::written_type_args(&inner).iter().map(|a| plain(a)).collect());
             }
             // (through supertraits, the arguments each is given in place of its trait's parameters: `T: Sub<u8>` with
             // `trait Sub<A>: Get<A>` gives `Get<u8>`, not `Get<u16>`, and so does `T: Mid<u8>` with `trait Mid<B>:
@@ -37498,7 +37525,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             if prog.user_traits.contains(hname) {
                 let bargs: Vec<String> = crate::program::written_type_args(&inner).iter().map(|a| a.to_string()).collect();
                 if let Some(got) = prog.super_args(hname, &bargs, &tr.name, 0) {
-                    return same(got.iter().map(|a| bare(a)).collect());
+                    return same(got.iter().map(|a| plain(a)).collect());
                 }
             }
             // (through a supertrait, or a trait with a where clause, which may name one: `trait Sub where Self: Get`)

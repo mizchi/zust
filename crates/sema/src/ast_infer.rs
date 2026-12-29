@@ -285,7 +285,7 @@ fn macro_name(p: &Path) -> &str {
 }
 
 fn is_fmt_macro(p: &Path) -> bool {
-    matches!(macro_name(p), "print" | "println" | "eprint" | "eprintln" | "write" | "writeln" | "format" | "panic")
+    matches!(macro_name(p), "print" | "println" | "eprint" | "eprintln" | "write" | "writeln" | "format") || diverging_macro(p)
 }
 
 fn diverging_macro(p: &Path) -> bool {
@@ -559,6 +559,8 @@ struct Inf<'p> {
     result_overloads: Vec<(Vec<u32>, u32, Option<crate::parse::Pos>)>,
     /// Overload group, receiver, arguments and result of a call awaiting a receiver type.
     pending_methods: Vec<(u32, u32, Vec<u32>, u32)>,
+    /// The impls, the receiver and the arguments of each open_trait_call
+    open_trait_calls: Vec<(Vec<u32>, u32, Vec<u32>)>,
     array_receivers: Vec<(u32, String)>,
     diverging_arguments: Vec<u32>,
     extend_map_items: Vec<(u32, u32)>,
@@ -940,6 +942,7 @@ fn infer_block(
         sum_lets: vec![],
         adt_into_conversions: vec![],
         pending_methods: vec![],
+        open_trait_calls: vec![],
         result_overloads: vec![],
         array_receivers: vec![],
         diverging_arguments: vec![],
@@ -1164,6 +1167,7 @@ fn infer_block(
     s.finish_vec_into_conversions();
     s.finish_unsize();
     s.finish_pending_methods();
+    s.finish_open_trait_calls(false);
     s.finish_late_bounds();
     s.s.finish_bound_hints(s.gen_root);
     s.finish_cow_borrows();
@@ -1182,6 +1186,7 @@ fn infer_block(
     s.finish_adt_into_conversions();
     s.finish_result_overloads();
     s.finish_pending_methods();
+    s.finish_open_trait_calls(true);
     for (item, element) in std::mem::take(&mut s.extend_map_items) {
         s.extend_map_item(item, element);
     }
@@ -2296,8 +2301,23 @@ impl Inf<'_> {
     /// The type of a program's fn that a qualified path names, as a value: `<S as Mk>::mk` in `x.unwrap_or_else(<S as
     /// Mk>::mk)` is a `fn() -> u8`
     fn qualified_fn_value(&mut self, q: &PTy, p: &Path) -> Option<u32> {
+        if let Some((id, vars)) = self.fn_by_trait_args(q, p) {
+            return Some(self.fn_value_with_args(id, vars));
+        }
         let (id, owner) = self.qualified_member(q, p, None).filter(|&(id, _)| self.prog.is_user_fn(id))?;
         self.owned_fn_value(id, owner)
+    }
+
+    /// The fn of a qualified path whose trait's arguments choose the impl, written or by the trait's defaults (`<V as
+    /// Mul<f32>>::mul`, `<V as Mul>::mul` of `impl Mul for V` beside `impl Mul<f32> for V`), and its parameters
+    fn fn_by_trait_args(&mut self, q: &PTy, p: &Path) -> Option<(u32, Vec<Option<u32>>)> {
+        let [of_trait, member] = p.segs.as_slice() else { return None };
+        if self.prog.targ_traits.is_empty() || !self.prog.targ_traits.contains(&of_trait.name) || !member.args.is_empty() {
+            return None;
+        }
+        let (id, solution) = self.prog.trait_fn_of_path(Some(q), p, self.env, self.body_root().unwrap_or(u32::MAX), None)?;
+        let vars = solution.into_iter().map(|t| t.filter(|&t| !self.prog.has_param(t)).map(|t| self.known(t))).collect();
+        Some((id, vars))
     }
 
     /// The type of fn id as a value, of an impl for owner or a trait's provided fn whose Self owner is
@@ -3018,9 +3038,15 @@ impl Inf<'_> {
     /// (returns the first argument's variable: `write!`'s destination, write_dest_result's)
     fn fmt_width_vars(&mut self, p: &crate::parse::Path, g: &crate::parse::MacroArguments) -> Option<u32> {
         let ki = self.macro_args_kept(g)?;
+        let to = matches!(macro_name(p), "write" | "writeln");
+        self.fmt_args(ki, g, usize::from(to), 0)
+    }
+
+    /// Infer the kept arguments ki of a formatting macro from the from-th on, whose format string is the format_index-th
+    /// (an assertion's message is what follows its operands, `assert!(c, "{}", o.map_or(0, |x| x))`)
+    fn fmt_args(&mut self, ki: usize, g: &crate::parse::MacroArguments, format_index: usize, from: usize) -> Option<u32> {
         let mut widths = Vec::new();
         let mut positions = Vec::new();
-        let format_index = usize::from(matches!(macro_name(p), "write" | "writeln"));
         if g.contains(['$', '\\']) {
             let fmt = self.keep[ki].get(format_index).and_then(|e| match e {
                 Expr::Lit(t, _) => crate::ast_consteval::str_lit(t).map(|(_, b)| b),
@@ -3057,7 +3083,7 @@ impl Inf<'_> {
             }
         }
         let mut args = vec![];
-        for (i, arg) in self.keep[ki].iter().enumerate() {
+        for (i, arg) in self.keep[ki].iter().enumerate().skip(from) {
             match arg {
                 Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#") => {}
                 Expr::Assign(left, right, _) => {
@@ -3381,7 +3407,7 @@ impl Inf<'_> {
             let bounds = bounds.get_or_insert_with(|| {
                 let Some(sig) = self.gen_root.and_then(|r| prog.sigs.get(r as usize)) else { return vec![] };
                 let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-                let ty = |syn: &crate::types::TySyn| prog.resolve_g(syn, &names).ok().filter(|t| !prog.has_param(*t));
+                let ty = |syn: &crate::types::TySyn| prog.resolve_param_bound(syn, &sig.generics, &names).ok().filter(|t| !prog.has_param(*t));
                 sig.generics
                     .iter()
                     .filter_map(|(g, bs)| Some((env.params.iter().find(|(n, _)| n == g)?.1, bs)))
@@ -4169,6 +4195,9 @@ impl Inf<'_> {
                             let expected = self.known(t);
                             self.expr_expected_var(init, Some(expected))
                         }
+                        // (of a trait whose arguments choose the impl, `let g = <V as Mul<f32>>::mul;`: that impl's fn)
+                        Some(Expr::Path(Some(owner), p)) if ann.is_none() && let Some((id, vars)) = self.fn_by_trait_args(owner, p) =>
+                            self.fn_value_with_args(id, vars),
                         // A qualified method used as a value has one signature shared
                         // by its binding and all calls through that binding.
                         Some(Expr::Path(Some(owner), p)) if ann.is_none() && let [tr, method] = p.segs.as_slice()
@@ -4365,6 +4394,7 @@ impl Inf<'_> {
                     if let Expr::Macro(p, g, sp) = e {
                         self.mbase = sp.at;
                         if i + 1 == n && diverging_macro(p) {
+                            self.fmt_width_vars(p, g);
                             res = Some(self.var());
                             continue;
                         }
@@ -4783,7 +4813,7 @@ impl Inf<'_> {
             return;
         }
         let names: Vec<_> = prog.sigs[id as usize].generics.iter().map(|(name, _)| name.as_str()).collect();
-        let Some(arguments) = arguments.iter().map(|arg| prog.resolve_g(arg, &names).ok()).collect::<Option<Vec<_>>>() else { return };
+        let Some(arguments) = arguments.iter().map(|arg| prog.resolve_param_bound(arg, &prog.sigs[id as usize].generics, &names).ok()).collect::<Option<Vec<_>>>() else { return };
         let trait_args = arguments.into_iter().map(|ty| self.known_g(ty, &mut factory_args)).collect();
         self.deferred_opaque.get_or_insert_with(|| Box::new(Vec::new())).push(DeferredOpaque {
             site: site as *const Expr as usize,
@@ -4948,10 +4978,10 @@ impl Inf<'_> {
         let [Ty::Param(index)] = sig.params.as_slice() else { return None };
         let (tr, formal) = self.single_opaque_bound(id)?;
         let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
-        let expected = formal.iter().map(|arg| prog.resolve_g(arg, &names).ok()).collect::<Option<Vec<_>>>()?;
+        let expected = formal.iter().map(|arg| prog.resolve_param_bound(arg, &sig.generics, &names).ok()).collect::<Option<Vec<_>>>()?;
         let mut bounds = sig.generics.get(*index as usize)?.1.iter().filter_map(|bound| {
             let (name, args) = crate::ast_summary::bound_args(bound)?;
-            let actual = args.iter().map(|arg| prog.resolve_g(arg, &names).ok()).collect::<Option<Vec<_>>>()?;
+            let actual = args.iter().map(|arg| prog.resolve_param_bound(arg, &sig.generics, &names).ok()).collect::<Option<Vec<_>>>()?;
             (actual == expected).then_some(name)
         });
         let (Some(tuple_trait), None) = (bounds.next(), bounds.next()) else { return None };
@@ -4988,7 +5018,7 @@ impl Inf<'_> {
             let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
             let mut arguments = vec![None; names.len()];
             for (arg, &ty) in args.iter().zip(&actual) {
-                let formal = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &arguments);
+                let formal = prog.partial_subst(prog.resolve_param_bound(arg, &sig.generics, &names).ok()?, &arguments);
                 if !prog.match_ty_exact(formal, ty, &mut arguments) { return None; }
             }
             Some(OpaqueCallTypes { site: site as *const Expr as usize, callee: id, arguments })
@@ -5026,7 +5056,7 @@ impl Inf<'_> {
             types[i] = self.resolve(var).filter(|&ty| !prog.has_param(ty));
         }
         for (formal, &actual) in formal.iter().zip(expected) {
-            if !prog.match_ty_exact(prog.resolve_g(formal, &names).ok()?, actual, &mut types) {
+            if !prog.match_ty_exact(prog.resolve_param_bound(formal, &sig.generics, &names).ok()?, actual, &mut types) {
                 return None;
             }
         }
@@ -5044,7 +5074,7 @@ impl Inf<'_> {
                     let (tr, args) = crate::ast_summary::bound_args(bound)?;
                     if tr != target { return None; }
                     args.iter().map(|arg| {
-                        let ty = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &types);
+                        let ty = prog.partial_subst(prog.resolve_param_bound(arg, &sig.generics, &names).ok()?, &types);
                         (!prog.has_param(ty)).then_some(ty)
                     }).collect::<Option<Vec<_>>>()
                 });
@@ -5064,7 +5094,7 @@ impl Inf<'_> {
                 let mut hints = bounds.iter().filter_map(|bound| {
                     let (tr, args) = crate::ast_summary::bound_args(bound)?;
                     let args = args.iter().map(|arg| {
-                        let ty = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &types);
+                        let ty = prog.partial_subst(prog.resolve_param_bound(arg, &sig.generics, &names).ok()?, &types);
                         (!prog.has_param(ty)).then_some(ty)
                     }).collect::<Option<Vec<_>>>()?;
                     prog.tdb.closure_signature(prog, &tr, &args).map(|hint| (tr, hint))
@@ -5971,7 +6001,13 @@ impl Inf<'_> {
                     "^" => "bitxor",
                     _ => "",
                 };
-                let lt = self.resolve(l);
+                let mut lt = self.resolve(l);
+                // (a left side that nothing typed yet but a bound of an earlier call may, the item of an `fn pairs<T>(self)
+                // where Self: Iterator<Item = T::Part>` once a pattern says what T is: not the right side's type)
+                if adt && lt.is_none() && !self.late.is_empty() {
+                    self.retry_late_bounds(0);
+                    lt = self.resolve(l);
+                }
                 let found = match lt {
                     Some(Ty::Struct(sid)) if !m.is_empty() => self.prog.std_method(sid, m).map(|id| (id, l)),
                     Some(Ty::Ref(_, Ty::Struct(sid))) if !m.is_empty() => self.prog.method(*sid, &format!("__ref_{m}")).map(|id| (id, l)),
@@ -6327,7 +6363,7 @@ impl Inf<'_> {
             }
             Expr::Index(base, ix, _) => self.index(base, ix),
             Expr::For(_, p, it, body) => self.for_loop(p, it, body),
-            Expr::Block(_, _, b) => self.block_expected(b, self.aggregate_var(e)),
+            Expr::Block(_, _, b) | Expr::Const(b) => self.block_expected(b, self.aggregate_var(e)),
             // (a constant of a trait with parameters, `<S as Tr<A>>::C`)
             Expr::Path(q, p) if let Some(ty) = self.prog.trait_const_of_path(q.as_deref(), p, self.env, self.body_root()).and_then(|c| c.value_ty) => {
                 self.known(ty)
@@ -6941,6 +6977,8 @@ impl Inf<'_> {
                         // (nor of a trait of one impl, which leaves them open)
                         && (call.bound.is_none() || self.prog.has_reference_method(name)
                             || self.prog.impl_targs.get(&call.tr).is_none_or(|impls| impls.len() == 1)
+                            // (nor beside an argument of no type yet, `|x| c.eat(x)`, which the bound's gives)
+                            || args.iter().any(|arg| self.is_open_name(arg))
                             || !matches!(self.gen_ty(recv, 0).map(Self::strip_refs_ty), Some(Ty::Param(_))))
                     {
                         if !self.prog.user_traits.contains(&call.tr) {
@@ -7469,6 +7507,9 @@ impl Inf<'_> {
                     self.object_literal(va, vb, "PartialEq");
                 }
             }
+            if self.keep[ki].len() > 3 {
+                self.fmt_args(ki, g, 2, 2);
+            }
             return self.known(Ty::Unit);
         }
         // (`assert!(a == e)`: the condition constrains its locals, `let e = 5;` is the type of `a`)
@@ -7483,6 +7524,9 @@ impl Inf<'_> {
             self.pos_record -= 1;
             let b = self.known(Ty::Bool);
             self.unify(v, b);
+            if self.keep[ki].len() > 2 {
+                self.fmt_args(ki, g, 1, 1);
+            }
             return self.known(Ty::Unit);
         }
         if name == "vec" && self.prog.struct_index.contains_key("Vec") {
@@ -7623,6 +7667,23 @@ impl Inf<'_> {
                     && !prog.has_param(*element)
                 {
                     return self.known(Ty::Slice(intern(*element)));
+                }
+                // (and of a target that names the impl's parameters, `Vec<T>`, `T` or `F::Slice`: the instance's, or
+                // what that derefs to in turn, `W<W<[u8; 4]>>`)
+                let mut at = (sid, d);
+                for _ in 0..8 {
+                    let Some(method) = prog.std_method(at.0, "deref")
+                        .filter(|&method| prog.sigs[method as usize].impl_trait.as_deref() == Some("Deref")) else { break };
+                    let target = self.apply_recv(Some(method), vec![], at.1);
+                    let target = self.deref_expr(target);
+                    if let Some(element) = self.elem_of(target) {
+                        return self.with(Shape::Slc(element));
+                    }
+                    match self.resolve(target) {
+                        Some(text @ Ty::Str) => return self.known(text),
+                        Some(Ty::Struct(next)) => at = (next, target),
+                        _ => break,
+                    }
                 }
             }
             // (and of a `Cow<[T]>`, the slice it derefs to: `self.0[0 .. 256].try_into()` (data-encoding))
@@ -7923,7 +7984,7 @@ impl Inf<'_> {
             let subject = prog.pred_subject(subject, qualifier, sig, &names, &args).or_else(|| {
                 let crate::types::TySyn::Assoc(base, name) = subject else { return None };
                 let (name, _) = crate::ast_types::split_trait_assoc(name);
-                let Ty::Struct(sid) = prog.subst(prog.resolve_g(base, &names).ok()?, &args) else { return None };
+                let Ty::Struct(sid) = prog.subst(prog.resolve_param_bound(base, &sig.generics, &names).ok()?, &args) else { return None };
                 prog.is_placeholder(sid).then(|| prog.assoc_placeholder(sid, name)).flatten().map(Ty::Struct)
             });
             if subject != Some(t) {
@@ -7953,22 +8014,23 @@ impl Inf<'_> {
         result
     }
 
-    /// The type argument T of the prelude's Option or Result that v is (`by_ref`: borrowed by the loop, `&opt`) or that
-    /// v references, with the borrow's mutability
-    fn borrowed_option_arg(&mut self, v: u32, by_ref: Option<bool>) -> Option<(bool, u32)> {
-        let (m, inner) = match by_ref {
-            Some(m) => (m, v),
-            None => {
-                let r = self.find(v);
-                let Some(Shape::Ref(m, inner)) = self.shape[r as usize] else { return None };
-                (m, inner)
-            }
+    /// What a `for` loop over std's Option or Result (v, borrowed by by_ref where the loop writes the reference) binds,
+    /// under adapters: `&T` / `&mut T` of a reference to one (std's `IntoIterator for &Option<T>`, also while T is an
+    /// untyped literal's, `&Some(1)`) and of its `iter()` / `iter_mut()`, T of one by value
+    fn option_item(&mut self, v: u32, by_ref: Option<bool>, adapters: &[String]) -> Option<u32> {
+        let r = self.find(v);
+        let (mode, option) = match (adapters, self.shape[r as usize]) {
+            ([a], _) if matches!(a.as_str(), "iter" | "iter_mut") => (Some(a == "iter_mut"), self.deref_expr(v)),
+            ([a], _) if a != "into_iter" => return None,
+            ([_, _, ..], _) => return None,
+            (_, Some(Shape::Ref(m, inner))) if by_ref.is_none() => (Some(m), inner),
+            _ => (by_ref, v),
         };
         let prelude = |cx: &Self, base: u32| {
             ["Option", "Result"].iter().any(|n| cx.prog.struct_index.get(*n) == Some(&base))
                 && cx.prog.struct_item.get(base as usize).is_none_or(|&i| i >= cx.prog.prelude_from)
         };
-        let r = self.find(inner);
+        let r = self.find(option);
         let arg = match self.shape[r as usize] {
             Some(Shape::Adt(base, start, len)) if len >= 1 && prelude(self, base) => self.adt_args[start as usize],
             Some(Shape::Known(Ty::Struct(sid))) if prelude(self, self.prog.base_of(sid)) => {
@@ -7977,7 +8039,10 @@ impl Inf<'_> {
             }
             _ => return None,
         };
-        Some((m, arg))
+        Some(match mode {
+            Some(m) => self.with(Shape::Ref(m, arg)),
+            None => arg,
+        })
     }
 
     fn open_default(&mut self, v: u32) -> Option<crate::parse::Pos> {
@@ -7994,10 +8059,15 @@ impl Inf<'_> {
     fn for_loop(&mut self, p: &Pat, it: &Expr, body: &Block) -> u32 {
         let mut e: &Expr = it;
         let mut adapters: Vec<String> = vec![];
+        // (the adapters that keep the base's elements)
+        let keeping = |a: &str| matches!(a, "iter" | "iter_mut" | "into_iter" | "copied" | "cloned" | "rev" | "enumerate");
         loop {
             match e {
                 // (not a slice's `utf8_chunks()`, whose items are no elements of the slice: the iterable is the call)
-                Expr::MethodCall(r, n, _, a, _) if a.is_empty() && n != "utf8_chunks" => {
+                // (nor another method under the adapters that keep the elements, whose result they go over: `v.clone()`
+                // of `v.clone().iter().enumerate()`)
+                Expr::MethodCall(r, n, _, a, _) if a.is_empty() && n != "utf8_chunks"
+                    && (keeping(n) || adapters.last().is_some_and(|a| !keeping(a))) => {
                     adapters.push(n.clone());
                     e = r;
                 }
@@ -8033,11 +8103,16 @@ impl Inf<'_> {
                     mode = Some(m);
                 }
             }
+            // (`copied` / `cloned` of the elements themselves, references an array or a Vec by value holds)
+            let mut through = false;
             for a in &adapters {
                 match a.as_str() {
                     "iter" => mode = Some(false),
                     "iter_mut" => mode = Some(true),
-                    "copied" | "cloned" => mode = None,
+                    "copied" | "cloned" => {
+                        through |= mode.is_none();
+                        mode = None;
+                    }
                     _ => {}
                 }
             }
@@ -8077,27 +8152,41 @@ impl Inf<'_> {
             });
             // (the base's element only through adapters that keep it, `v.iter().rev()`: not through `v.iter().flatten()`,
             // whose Item is the elements' own, `&u8` of a `Vec<Option<u8>>`, nor `keys`, `values` or `chars`)
-            let keeps = adapters.iter().all(|a| matches!(a.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned" | "rev" | "enumerate"));
-            match self.elem_of(bv).filter(|_| keeps) {
+            let keeps = adapters.iter().all(|a| keeping(a));
+            let shared = keeps && adapters.first().is_some_and(|a| a == "iter");
+            let element = if shared { self.rc_elem(bv) } else { None };
+            match element.or_else(|| self.elem_of(bv)).filter(|_| keeps) {
                 _ if own_item.is_some() => {
                     iter_item = own_item;
                     self.var()
                 }
                 Some(el) => match mode {
                     Some(m) => self.with(Shape::Ref(m, el)),
+                    None if through => {
+                        let root = self.find(el);
+                        match self.shape[root as usize] {
+                            Some(Shape::Ref(_, inner)) => inner,
+                            Some(Shape::Known(Ty::Ref(_, inner))) => self.known(*inner),
+                            _ => el,
+                        }
+                    }
                     None => el,
                 },
-                // (`for x in &opt` / `for x in &mut opt`, or of an `o: &Option<T>`: `&T` / `&mut T` of its argument, std's
-                // `IntoIterator for &Option<T>` and `&Result<T, E>`, also while T is an untyped literal's, `&Some(1)`)
-                None if adapters.is_empty() && let Some((m, a)) = self.borrowed_option_arg(bv, by_ref) => {
-                    iter_item = Some(self.with(Shape::Ref(m, a)));
+                // (over an Option or a Result, or a reference to one)
+                None if let Some(item) = self.option_item(bv, by_ref, &adapters) => {
+                    iter_item = Some(item);
                     self.var()
                 }
                 None => {
-                    let mut fv = if adapters.is_empty() { bv } else { self.expr(it) };
+                    // (`for x in m.into_iter()` of an `m: &HashMap<K, V>`: over the reference, as `for x in m`)
+                    let itself = adapters.is_empty() || matches!(adapters.as_slice(), [a] if a == "into_iter") && {
+                        let r = self.find(bv);
+                        by_ref.is_some() || matches!(self.shape[r as usize], Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))))
+                    };
+                    let mut fv = if itself { bv } else { self.expr(it) };
                     // (`iter` / `iter_mut` take the collection itself as their receiver, not the reference to it)
                     let owner = fv;
-                    if adapters.is_empty() && let Some(mutable) = by_ref {
+                    if itself && let Some(mutable) = by_ref {
                         fv = self.with(Shape::Ref(mutable, fv));
                     }
                     let user_into = match self.resolve(fv) {
@@ -8124,11 +8213,13 @@ impl Inf<'_> {
         };
         let item = if let Some(itv) = iter_item {
             itv
-        } else if adapters.iter().any(|a| a == "enumerate") {
-            let base = self.prog.tuple_base(2);
-            let u = self.known(Ty::Usize);
-            self.adt(base, vec![u, item])
         } else {
+            let mut item = item;
+            for _ in adapters.iter().filter(|&a| a == "enumerate") {
+                let base = self.prog.tuple_base(2);
+                let u = self.known(Ty::Usize);
+                item = self.adt(base, vec![u, item]);
+            }
             item
         };
         let written_item = if adapters.is_empty() && self.gen_root.is_some() && self.clo_depth == 0
@@ -8252,7 +8343,7 @@ impl Inf<'_> {
         let (parent, owning_bound, assoc) = self.prog.assoc_placeholder_of(sid)?;
         let split = |bound: &str| bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next().unwrap_or("").to_string();
         let bounds = self.prog.assoc_bounds_of(&split(&owning_bound), &assoc)?;
-        let env = TyEnv { self_ty: Some(Ty::Struct(parent)), self_sid: Some(parent), params: self.env.params.clone() };
+        let env = TyEnv { root: self.env.root, self_ty: Some(Ty::Struct(parent)), self_sid: Some(parent), params: self.env.params.clone() };
         let mut selected = None;
         for bound in bounds {
             let tr = split(bound);
@@ -8313,7 +8404,7 @@ impl Inf<'_> {
         let names = sig.generics.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
         let mut arguments = vec![None; names.len()];
         for (param, arg) in params.iter().zip(args) {
-            let formal = self.prog.resolve_bound_g(param, &names, sig.self_ty).ok()?;
+            let formal = self.prog.resolve_bound_of(param, sig, &names).ok()?;
             let actual = match arg {
                 Expr::Tuple(items) if items.is_empty() => Ty::Unit,
                 _ => self.opaque_method_argument(arg, 0)?,
@@ -9390,6 +9481,14 @@ impl Inf<'_> {
                     let arguments = args.iter().map(|a| self.expr(a)).collect();
                     return self.apply(Some(id), arguments, 0);
                 }
+                // (std's operators, whose declarations here have no parameter: the impl's fn)
+                if self.prog.right_side_is_self(&tseg.name)
+                    && let Some((id, vars)) = self.fn_by_trait_args(q, p)
+                    && self.prog.sigs[id as usize].params.len() == args.len()
+                {
+                    let arguments = args.iter().map(|a| self.expr(a)).collect();
+                    return self.apply_with(Some(id), arguments, 0, None, vars);
+                }
                 let defaulted = self.prog.has_trait_type_defaults(&tseg.name) && self.prog.user_traits.contains(&tseg.name);
                 if let (Some(d), false) = (decl, tseg.args.is_empty() && !defaulted) {
                     let sig = &self.prog.sigs[d as usize];
@@ -10368,6 +10467,75 @@ impl Inf<'_> {
         self.pending_methods = pending;
     }
 
+    /// Whether e is a variable whose type nothing gives yet
+    fn is_open_name(&mut self, e: &Expr) -> bool {
+        let Expr::Path(None, path) = crate::program::strip_parens(e) else { return false };
+        ident(path).and_then(|name| self.lookup(name)).is_some_and(|v| self.is_open(v))
+    }
+
+    fn is_open(&mut self, v: u32) -> bool {
+        let root = self.find(v) as usize;
+        self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root]
+    }
+
+    /// The result of a call of one of a trait's impls for one type that differ in the trait's arguments, where an
+    /// argument of the call that tells them apart has no type yet (`|x| k.eat(x)` with `impl Cons<bool> for K` and
+    /// `impl Cons<u32> for K`): a later use of the argument picks the impl (finish_open_trait_calls). Of methods with
+    /// the same result, which is known here
+    fn open_trait_call(&mut self, id: u32, avs: &[u32], rv: u32) -> Option<u32> {
+        if !avs.iter().any(|&v| self.is_open(v)) {
+            return None;
+        }
+        let candidates = self.trait_argument_impls(id, avs)?;
+        let ret = self.prog.sigs[id as usize].ret;
+        self.open_trait_calls.push((candidates, rv, avs.to_vec()));
+        Some(self.known(ret))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trait_argument_impls(&mut self, id: u32, avs: &[u32]) -> Option<Vec<u32>> {
+        let prog = self.prog;
+        let own = &prog.sigs[id as usize];
+        let tr = own.impl_trait.as_deref()?;
+        let head = |tr: &str| tr.split('<').next().unwrap_or(tr).trim().to_string();
+        if !own.has_self || !own.generics.is_empty() || prog.has_param(own.ret) || own.params.len() != avs.len() + 1 {
+            return None;
+        }
+        let group = prog.overloads.get(crate::program::overload_key(&prog.names[id as usize]))?;
+        let candidates: Vec<u32> = group.iter().copied().filter(|&c| {
+            let sig = &prog.sigs[c as usize];
+            sig.has_self && sig.generics.is_empty() && sig.self_ty == own.self_ty && sig.ret == own.ret && sig.params.len() == own.params.len()
+                && sig.impl_trait.as_deref().is_some_and(|t| head(t) == head(tr))
+                && avs.iter().zip(&sig.params[1..]).all(|(&v, &t)| self.fits(v, t, 0))
+        }).collect();
+        // (an argument they differ in that is open)
+        let told = |&(k, _): &(usize, &u32)| candidates.iter().any(|&c| prog.sigs[c as usize].params[k + 1] != own.params[k + 1]);
+        let open = avs.iter().enumerate().filter(told).map(|(_, &v)| v).collect::<Vec<_>>().into_iter().any(|v| self.is_open(v));
+        (open && candidates.len() > 1 && candidates.contains(&id)).then_some(candidates)
+    }
+
+    /// The calls of open_trait_call whose arguments a later use gave; at the last, the others by the first impl that takes
+    /// what is known
+    fn finish_open_trait_calls(&mut self, last: bool) {
+        let mut open = std::mem::take(&mut self.open_trait_calls);
+        while !open.is_empty() {
+            let before = open.len();
+            open.retain_mut(|(candidates, recv, args)| {
+                candidates.retain(|&c| args.iter().zip(&self.prog.sigs[c as usize].params[1..]).all(|(&v, &t)| self.fits(v, t, 0)));
+                let &[id] = candidates.as_slice() else { return !candidates.is_empty() };
+                self.apply_recv(Some(id), std::mem::take(args), *recv);
+                false
+            });
+            if open.len() == before {
+                if !last { break; }
+                let (candidates, recv, args) = open.remove(0);
+                self.apply_recv(Some(candidates[0]), args, recv);
+            }
+        }
+        self.open_trait_calls = open;
+    }
+
     /// apply_recv of id, or of the impls result_overloads_of gives, whose result a later use decides
     fn apply_recv_overloaded(&mut self, id: u32, avs: Vec<u32>, rv: u32) -> u32 {
         let Some(cands) = self.turbofish.is_none().then(|| self.result_overloads_of(id)).flatten() else {
@@ -10836,13 +11004,23 @@ impl Inf<'_> {
         }).collect::<Option<_>>()?;
         let mut types = vec![instance[index as usize]];
         for arg in &actuals {
-            let formal = p.resolve_bound_g(arg, &names, caller.self_ty).ok()?;
-            let ty = if let Ty::Assoc(a) = formal && let Ty::Param(k) = a.base {
+            let formal = p.resolve_bound_of(arg, caller, &names).ok()?;
+            // (`S::Service` of `S: Make<()>`, by the bound's trait and arguments: `<S as Make<()>>::Service`)
+            let by_trait = if let Ty::Assoc(a) = formal && let Ty::Struct(tuple) = a.base {
+                a.name.strip_prefix(crate::ast_types::TARGS_PREFIX).and_then(|n| n.split_once('#')).map(|(tr, member)| (tuple, tr, member))
+            } else {
+                None
+            };
+            let ty = if let Some((tuple, source, member)) = by_trait {
+                let inputs: Vec<_> = p.structs[tuple as usize].args.iter().map(|&part| p.subst(part, &instance)).collect();
+                let (&subject, inputs) = inputs.split_first()?;
+                p.tdb.infer_binding(p, subject, source, member, inputs)?
+            } else if let Ty::Assoc(a) = formal && let Ty::Param(k) = a.base {
                 let (member, owner) = crate::ast_types::split_trait_assoc(&a.name);
                 let mut candidates = caller.generics.get(k as usize)?.1.iter().filter_map(|b| {
                     let (source, inputs) = crate::ast_summary::bound_args(b)?;
                     if owner.is_some_and(|tr| tr != source) { return None }
-                    let inputs = inputs.iter().map(|syn| Some(p.subst(p.resolve_bound_g(syn, &names, caller.self_ty).ok()?, &instance))).collect::<Option<Vec<_>>>()?;
+                    let inputs = inputs.iter().map(|syn| Some(p.subst(p.resolve_bound_of(syn, caller, &names).ok()?, &instance))).collect::<Option<Vec<_>>>()?;
                     p.tdb.infer_binding(p, instance[k as usize], &source, member, &inputs)
                 });
                 let (Some(value), None) = (candidates.next(), candidates.next()) else { return None };
@@ -12034,7 +12212,7 @@ impl Inf<'_> {
             [] if !bounds.iter().any(|b| b.contains("Item")) => {}
             [item] => {
                 let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-                return match prog.resolve_g(item, &names).ok()? {
+                return match prog.resolve_param_bound(item, generics, &names).ok()? {
                     item @ Ty::Param(_) => Some((item, false)),
                     _ => None,
                 };
@@ -12125,7 +12303,7 @@ impl Inf<'_> {
                     .filter(|bound| crate::traits::trait_name(bound) == "Iterator")
                     .flat_map(|bound| crate::ast_summary::assoc_bindings(bound))
                     .find_map(|(name, ty)| (name == "Item").then_some(ty))?;
-                let Ty::Param(parameter) = prog.subst(prog.resolve_g(&item, &names).ok()?, &solution) else { return None };
+                let Ty::Param(parameter) = prog.subst(prog.resolve_param_bound(&item, &sig.generics, &names).ok()?, &solution) else { return None };
                 return Some(parameter);
             }
             prog.subst(sig.ret, &solution)
@@ -12146,7 +12324,7 @@ impl Inf<'_> {
                 return None;
             }
             let names = parameters.iter().map(|parameter| parameter.0.as_str()).collect::<Vec<_>>();
-            let Ty::Param(parameter) = prog.resolve_g(&item, &names).ok()? else { return None };
+            let Ty::Param(parameter) = prog.resolve_param_bound(&item, parameters, &names).ok()? else { return None };
             return Some(parameter);
         }
         if !prog.has_param(written) {
@@ -12874,6 +13052,9 @@ impl Inf<'_> {
             }
         }
         if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
+            if n == "clone" && args.is_empty() && let Some(t) = self.seq_clone(r, recv) {
+                return t;
+            }
             return self.seq_method(r, el, n, tf, args);
         }
         if n == "clone" && args.is_empty() && self.prog.struct_index.contains_key("ManuallyDrop") {
@@ -13371,8 +13552,9 @@ impl Inf<'_> {
         }
         // A struct that dereferences to a sequence can use its iteration, chunking and splitting methods.
         if callee.is_none() && hops > 0
-            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut" | "utf8_chunks" | "escape_ascii" | "trim_ascii" | "trim_ascii_start" | "trim_ascii_end") && args.is_empty()
-                || matches!(n, "split" | "rsplit" | "split_mut" | "split_at" | "split_at_mut") && args.len() == 1)
+            && (n == "map" && args.len() == 1
+                || args.is_empty() && matches!(n, "escape_ascii" | "trim_ascii" | "trim_ascii_start" | "trim_ascii_end" | "each_ref" | "each_mut" | "as_slice" | "as_mut_slice")
+                || Program::std_inherent(Ty::Slice(&Ty::Unit), n))
         {
             let root = self.find(rv);
             if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
@@ -13418,7 +13600,11 @@ impl Inf<'_> {
         // (and a closure's, a fn item's or a fn pointer's, whose Clone gives the same type: not a scalar's method of the
         // name, `let c = h.clone(); c.call(req)` of a closure or an async fn implementing a program's trait)
         let closure = matches!(self.shape[rroot as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Known(Ty::Fn(_))));
-        if callee.is_none() && n == "clone" && args.is_empty() && (sid.is_some() || prim || closure) {
+        // (`v.to_owned()` of a Vec, std's `impl<T: Clone> ToOwned for T`: the Vec, as its clone)
+        let owned = n == "to_owned" && tf.is_empty() && self.named_trait.is_none()
+            && sid.is_some_and(|s| self.prog.struct_index.get("Vec") == Some(&self.prog.base_of(s)))
+            && self.prog.user_trait_methods(n).is_empty();
+        if callee.is_none() && args.is_empty() && (n == "clone" && (sid.is_some() || prim || closure) || owned) {
             // (`r.clone()` with `r: &S` and S a type of the program that is not Clone: the reference's clone, `&S`)
             let fr = self.find(r);
             let refd = matches!(self.shape[fr as usize], Some(Shape::Ref(..)));
@@ -14160,6 +14346,9 @@ impl Inf<'_> {
             return self.known(Ty::Unit);
         }
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 1));
+        if tf.is_empty() && let Some(id) = callee && let Some(result) = self.open_trait_call(id, &avs, rv) {
+            return result;
+        }
         if tf.is_empty() && let Some(id) = callee && self.result_overloads_of(id).is_some() {
             return self.apply_recv_overloaded(id, avs, rv);
         }
@@ -14293,6 +14482,49 @@ impl Inf<'_> {
             }
         }
         self.prog.struct_index.get("String").copied().map(|sid| self.known(Ty::Struct(sid)))
+    }
+
+    /// The type of `r.clone()` where r is an array or a slice, or a reference to one: the array's own (`[T; N]` of a `&[T;
+    /// N]`, whose elements are Clone), a slice's reference itself (`[T]` is not Clone), and the inner one of a `&&[T]`,
+    /// which rustc's probe takes at the receiver as it is. None where a program's trait may give the method
+    fn seq_clone(&mut self, r: u32, recv: &Expr) -> Option<u32> {
+        if self.prog.trait_clone_fns {
+            return None;
+        }
+        if let Some(t @ Ty::Ref(..)) = self.resolve(r) {
+            let declared = self.gen_root.zip(self.gen_ty(recv, 0));
+            if let Some(t) = self.prog.ref_clone(t, declared) {
+                return Some(self.known(t));
+            }
+        }
+        // (through each `&mut`, which is not Clone)
+        let mut at = r;
+        loop {
+            let root = self.find(at);
+            match self.shape[root as usize]? {
+                Shape::Ref(true, inner) => at = inner,
+                Shape::Known(Ty::Ref(true, inner)) => at = self.known(*inner),
+                Shape::Ref(false, inner) => return self.shared_seq_clone(at, inner),
+                Shape::Known(Ty::Ref(false, inner)) => {
+                    let inner = self.known(*inner);
+                    return self.shared_seq_clone(at, inner);
+                }
+                Shape::Arr(..) | Shape::Known(Ty::Array(..)) => return Some(at),
+                _ => return None,
+            }
+        }
+    }
+
+    /// seq_clone's of a shared reference to inner
+    fn shared_seq_clone(&mut self, reference: u32, inner: u32) -> Option<u32> {
+        let root = self.find(inner);
+        match self.shape[root as usize]? {
+            Shape::Ref(false, _) | Shape::Known(Ty::Ref(false, _)) => Some(inner),
+            Shape::Ref(true, _) | Shape::Known(Ty::Ref(true, _)) | Shape::Slc(_) | Shape::Known(Ty::Slice(_)) => Some(reference),
+            Shape::Arr(element, _) => Some(if self.not_clone(element, 0) { reference } else { inner }),
+            Shape::Known(array @ Ty::Array(..)) => Some(if self.prog.surely_not_clone(array, 0) { reference } else { inner }),
+            _ => None,
+        }
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
@@ -15311,7 +15543,7 @@ impl Program {
         }
         let (_, syntax) = crate::ast_summary::bound_args(bound)?;
         let targs = syntax.iter().map(|t| {
-            let ty = prog.subst(prog.resolve_g(t, &names).ok()?, &types);
+            let ty = prog.subst(prog.resolve_param_bound(t, generics, &names).ok()?, &types);
             (!prog.has_param(ty) && !prog.mentions_assoc(ty)).then_some(ty)
         }).collect::<Option<Vec<Ty>>>()?;
         if targs.is_empty() {

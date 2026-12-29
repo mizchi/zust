@@ -3052,6 +3052,7 @@ fn generic_array_assoc_value(prog: &Program, path: &Path, result: Ty, depth: u32
     let Expr::Call(callee, args) = prog.const_initializer(&constant.name, &constant.expr).ok()? else { return None };
     let Expr::Path(None, callee) = strip_parens(&callee) else { return None };
     let env = crate::program::TyEnv {
+        root: None,
         self_ty: Some(owner),
         self_sid: Some(base),
         params: decl.params.iter().cloned().zip(solved).collect(),
@@ -3144,6 +3145,7 @@ fn run_const_record_method(
         env.push((name, CVal::Int(value, kind)));
     }
     let type_env = crate::program::TyEnv {
+        root: None,
         self_ty: Some(receiver_ty),
         self_sid: Some(owner),
         params: signature.generics.iter().zip(args).map(|((name, _), &ty)| (name.clone(), ty)).collect(),
@@ -3258,7 +3260,7 @@ pub(crate) fn const_tuple_constructor(prog: &Program, path: &Path, arguments: &[
     }
     Some((|| {
         let Expr::Block(None, _, block) = crate::parse::parse_expr(body)? else { return Err("unsupported const fn".into()) };
-        let type_env = crate::program::TyEnv { self_ty: Some(signature.ret), self_sid: Some(result), params: const_params };
+        let type_env = crate::program::TyEnv { root: None, self_ty: Some(signature.ret), self_sid: Some(result), params: const_params };
         let param_types: Vec<_> = parameters.iter().zip(&signature.params)
             .map(|(name, &ty)| (name.clone(), prog.subst(ty, &solved))).collect();
         let locals = crate::ast_infer::const_fn_locals(prog, &type_env, &block, &param_types, signature.ret);
@@ -3512,7 +3514,7 @@ fn run_enum_const_fn(prog: &Program, path: &Path, result: Ty, (parameters, body)
     let const_args: Vec<_> = const_params.iter().map(|(_, ty)| *ty).collect();
     let self_ty = signature.self_ty.map(|owner| prog.subst(owner, &const_args));
     let self_sid = match self_ty { Some(Ty::Struct(sid)) => Some(sid), _ => None };
-    let type_env = crate::program::TyEnv { self_ty, self_sid, params: const_params };
+    let type_env = crate::program::TyEnv { root: None, self_ty, self_sid, params: const_params };
     let mut param_types: Vec<_> = parameters.iter().zip(&signature.params)
         .map(|(name, &ty)| (name.clone(), prog.subst(ty, &const_args)))
         .collect();

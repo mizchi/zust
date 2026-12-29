@@ -75,6 +75,9 @@ fn for_over_place(src: &str) -> bool {
     false
 }
 
+/// What a source writes that makes a `&mut` of a collection it holds
+const MUT_REFERENCES: [&str; 9] = ["&mut ", "get_mut", "or_insert", "or_default", "values_mut", "last_mut", "first_mut", "as_mut", "ref mut "];
+
 #[test]
 fn iterator_values_and_direct_slice_loops() {
     for code in ["xs.iter();", "consume(xs.iter_mut())", "let it = xs.iter().enumerate();", "xs . iter ( ) . map(f)",
@@ -212,6 +215,8 @@ fn iter_chain(src: &str) -> bool {
         // Walk the chain of `.name(..)`
         // (a range's adapter outside a `for` head is a value, `let r = (0..n).rev();`, which no loop lowers)
         let mut adapted = false;
+        // (nor does a loop over a range count its turns before another adapter, `(0..n).enumerate().rev()`)
+        let mut counted = false;
         loop {
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
@@ -234,6 +239,10 @@ fn iter_chain(src: &str) -> bool {
             if !matches!(name, "rev" | "enumerate" | "copied" | "cloned") {
                 return !name.is_empty();
             }
+            if counted && !slice_method {
+                return true;
+            }
+            counted |= name == "enumerate";
             adapted = true;
             // Skip the argument parentheses
             j = e;
@@ -5415,6 +5424,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.insert("iter_mut");
     }
+    // (and any other `&mut` of one, `let m = &mut map;`, `if let Some(m) = maps.get_mut(&k) { for (k, v) in m`,
+    // `for x in lists.entry(k).or_default()`, a `m: &mut Map` of a type alias)
+    if !need.contains("iter_mut") && sc.has("for")
+        && ["HashMap", "BTreeMap", "VecDeque", "LinkedList"].iter().any(|n| need.contains(n))
+        && MUT_REFERENCES.iter().any(|word| sc.has(word))
+    {
+        need.insert("iter_mut");
+    }
     if need.contains("BTreeMap") {
         need.insert("index");
     }
@@ -9059,8 +9076,38 @@ fn map_on_array(src: &str) -> bool {
             return true;
         }
         let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
-        st < i && !b[st].is_ascii_digit() && src.contains(&format!("{} = [", &src[st..i]))
+        st < i && !b[st].is_ascii_digit() && bound_to_array(src, &src[st..i], 0)
     })
+}
+
+/// Whether some `name = ..` of the text is of an array literal, also in a pointer (`let a = Box::new([1, 2]);`), or of a
+/// reference to a name that is (`let r = &a;`)
+fn bound_to_array(src: &str, name: &str, depth: u32) -> bool {
+    let bound = format!("{name} = ");
+    crate::lexer::match_indices_mm(src, &bound).any(|(at, _)| {
+        let value = &src[at + bound.len()..];
+        if value.starts_with('[') {
+            return true;
+        }
+        let word = |s: &str| s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')).unwrap_or(s.len());
+        if let Some(target) = value.strip_prefix('&') {
+            let target = target.strip_prefix("mut ").unwrap_or(target);
+            return depth < 2 && word(target) > 0 && bound_to_array(src, &target[..word(target)], depth + 1);
+        }
+        value[..word(value)].ends_with("::new") && value[word(value)..].starts_with("([")
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn arrays_bound_to_names() {
+    for code in ["let a = [1, 2]; a.map(f)", "let a = Box::new([1, 2]); a.map(f)", "let a = std::rc::Rc::new([1]); a.map(f)",
+        "let a = [1, 2]; let r = &mut a; r.map(f)", "[1, 2].map(f)"] {
+        assert!(map_on_array(code), "{code}");
+    }
+    for code in ["let a = Some(1); a.map(f)", "let a = Cell::new(1); a.map(f)", "let a = &a; a.map(f)", "let r = &o; let o = Some([1]); r.map(f)"] {
+        assert!(!map_on_array(code), "{code}");
+    }
 }
 
 #[cfg(test)]

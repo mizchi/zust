@@ -8722,6 +8722,25 @@ impl Cx<'_> {
         self.bk.call_temps.push(id);
     }
 
+    /// bk_call_temp_all, for what a `for` loop goes over: none when the sources are locals that hold nothing (an array
+    /// of literals, a parameter: not `mut`, and no event gave them a loan). Whether there is one
+    pub(crate) fn bk_for_hold(&mut self, srcs: &[Src]) -> bool {
+        let empty = |local: u32| {
+            let l = &self.bk.locals[local as usize];
+            (l.mutable == Some(false) || l.name == "for#tmp")
+                && !self.bk.evs.iter().any(|(_, e)| match e {
+                    Ev::Def(to, held) | Ev::Flow(to, held) | Ev::Keep(to, held) | Ev::HoldThrough(to, held) => *to == local && !held.is_empty(),
+                    Ev::Store(..) => true,
+                    _ => false,
+                })
+        };
+        let held = !srcs.iter().all(|src| matches!(src, Src::Local(local) if empty(*local)));
+        if held {
+            self.bk_call_temp_all(srcs);
+        }
+        held
+    }
+
     /// A hidden local holds what an argument holds (its loans, shared ones too, and what the locals it reads hold) until
     /// the call is made: for a call whose `&mut self` is taken then (Bk::hold_args)
     pub(crate) fn bk_call_temp_all(&mut self, srcs: &[Src]) {

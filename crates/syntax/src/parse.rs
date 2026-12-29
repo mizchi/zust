@@ -6222,7 +6222,15 @@ fn bounds_text(bs: &[Bound]) -> String {
 pub fn ty_text(t: &Ty) -> String {
     match t {
         Ty::Path(None, p) => path_text(p),
-        Ty::Path(Some(q), p) => format!("<{} as {}>", ty_text(q), path_text(p)),
+        // (`<T>::Item`, `<T as Tr<u8>>::Item`: the path's last segment is the associated type's, those before it the
+        // trait's)
+        Ty::Path(Some(q), p) => match p.segs.split_last() {
+            Some((last, tr @ [_, ..])) => {
+                let part = |segs: &[Seg]| path_text(&Path { segs: segs.to_vec(), ..p.clone() });
+                format!("<{} as {}>::{}", ty_text(q), part(tr), part(std::slice::from_ref(last)).trim_start_matches("::"))
+            }
+            _ => format!("<{}>::{}", ty_text(q), path_text(p)),
+        },
         Ty::Ref(l, m, i) => format!("&{}{}{}", l.as_ref().map(|l| format!("{l} ")).unwrap_or_default(), if *m { "mut " } else { "" }, ty_text(i)),
         Ty::Ptr(m, i) => format!("*{} {}", if *m { "mut" } else { "const" }, ty_text(i)),
         Ty::Slice(i) => format!("[{}]", ty_text(i)),
@@ -6241,6 +6249,16 @@ pub fn ty_text(t: &Ty) -> String {
         Ty::Never => "!".to_string(),
         Ty::Infer => "_".to_string(),
         Ty::Macro(g) => format!("macro!{g}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_types_text_names_the_trait_of_a_qualified_path() {
+    for text in ["<T as Tr<u8>>::Item", "<T as a::Tr>::Item", "&[<Vec<T> as IntoIterator>::Item]", "Option<T::Item>"] {
+        let file = parse_file(&format!("fn f(x: {text}) {{}}")).unwrap();
+        let ItemKind::Fn(sig, _) = &file.items[0].kind else { unreachable!() };
+        assert_eq!(ty_text(&sig.params[0].1), text);
     }
 }
 

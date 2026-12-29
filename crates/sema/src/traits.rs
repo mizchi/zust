@@ -17,6 +17,8 @@
 //! model's theorem still covers what is reported. The traits that are not the program's (std's) are asked of
 //! `Program::implements`, and believed only where it judges exactly.
 
+pub(crate) mod refute;
+
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
@@ -324,7 +326,37 @@ fn owner_has_env_preds(p: &Program, sid: u32, tr: &str) -> bool {
     ps.iter().any(|(t, qual, bounds)| {
         projection_may_be(p, sid, proj.as_ref(), name, t, qual, 0)
             && bounds.iter().any(|bound| bound_gives(p, bound, tr))
-    })
+    }) || refute::given_by_projection(p, Ty::Struct(sid), tr)
+}
+
+/// What a type alias with these arguments stands for, by one step
+fn expand_alias(p: &Program, syntax: &crate::types::TySyn) -> Option<crate::types::TySyn> {
+    use crate::types::TySyn;
+    let (alias, args) = match syntax {
+        TySyn::Named(alias) => (alias, &[][..]),
+        TySyn::App(alias, args) => (alias, args.as_slice()),
+        _ => return None,
+    };
+    let (params, body) = p.aliases.get(alias)?;
+    let mut arguments = std::borrow::Cow::Borrowed(args);
+    if args.len() != params.len() {
+        let remaining = p.alias_defaults.get(alias).filter(|d| d.len() == params.len())?.get(args.len()..)?;
+        let arguments = arguments.to_mut();
+        for default in remaining {
+            arguments.push(crate::program::subst_names_syn(default.as_ref()?, params, arguments, 0));
+        }
+    }
+    Some(crate::program::subst_names_syn(body, params, &arguments, 0))
+}
+
+/// What a type alias stands for, through the aliases it is written with (None of another type)
+fn alias_expansion(p: &Program, syntax: &crate::types::TySyn) -> Option<crate::types::TySyn> {
+    let mut found = expand_alias(p, syntax)?;
+    for _ in 0..8 {
+        let Some(next) = expand_alias(p, &found) else { break };
+        found = next;
+    }
+    Some(found)
 }
 
 /// Whether a where predicate, including one written through an alias, could
@@ -343,24 +375,7 @@ fn projection_may_be(
         return false;
     }
     let TySyn::Assoc(base, member) = syntax else {
-        let (alias, args) = match syntax {
-            TySyn::Named(alias) => (alias, &[][..]),
-            TySyn::App(alias, args) => (alias, args.as_slice()),
-            _ => return false,
-        };
-        let Some((params, body)) = p.aliases.get(alias) else { return false };
-        let mut arguments = std::borrow::Cow::Borrowed(args);
-        if args.len() != params.len() {
-            let Some(defaults) = p.alias_defaults.get(alias).filter(|d| d.len() == params.len()) else { return false };
-            let Some(remaining) = defaults.get(args.len()..) else { return false };
-            let arguments = arguments.to_mut();
-            for default in remaining {
-                let Some(default) = default else { return false };
-                arguments.push(crate::program::subst_names_syn(default, params, arguments, 0));
-            }
-        }
-        let expanded = crate::program::subst_names_syn(body, params, &arguments, 0);
-        return projection_may_be(p, sid, proj, name, &expanded, qual, depth + 1);
+        return expand_alias(p, syntax).is_some_and(|expanded| projection_may_be(p, sid, proj, name, &expanded, qual, depth + 1));
     };
     let (base, member, owner, trait_args) = if let Some(qualified) = member.strip_prefix(crate::ast_types::TARGS_PREFIX) {
         let Some((owner, member)) = qualified.split_once('#') else { return false };
@@ -470,17 +485,16 @@ fn region_free_impl_pattern(p: &Program, ty: Ty, depth: u8) -> bool {
 #[cold]
 #[inline(never)]
 pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], param: usize) -> bool {
-    let Ty::Struct(mut root) = t else { return false };
     let sig = &p.sigs[callee as usize];
     let (Some(imp), Some(self_pattern)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return false };
     if p.fn_preds.is_empty() {
         return false;
     }
-    for _ in 0..8 {
-        let Some((base, _, _)) = p.assoc_placeholder_of(root) else { break };
-        root = base;
+    let mut caller = None;
+    if !refute::owner_of(p, t, &mut caller, 0) || caller.is_none() && !args.iter().all(|&a| refute::owner_of(p, a, &mut caller, 0)) {
+        return false;
     }
-    let Some((caller, _)) = p.placeholder_owner(root) else { return false };
+    let Some(caller) = caller else { return false };
     let Some(preds) = p.fn_preds.get(&caller) else { return false };
     let trait_patterns = p.generic_impl_fn_targs.get(&callee)
         .or_else(|| p.impl_fn_targs.get(&callee)).map_or(&[][..], Vec::as_slice);
@@ -512,6 +526,7 @@ pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], par
     let caller_names: Vec<&str> = caller_sig.generics.iter().map(|(name, _)| name.as_str()).collect();
     let owner = p.subst(self_pattern, args);
     let env = crate::program::TyEnv {
+        root: Some(caller),
         self_sid: None,
         params: caller_names.iter().zip(&caller_args).map(|(&name, &ty)| (name.to_owned(), ty)).collect(),
         self_ty: caller_sig.self_ty.map(|ty| p.subst(ty, &caller_args)),
@@ -992,6 +1007,11 @@ struct Search<'a> {
     expand_trait_defaults: bool,
     region_free: bool,
     future_layout: Option<&'a FutureLayoutSearch>,
+    /// A refutation for the generic fn whose placeholders the goal names (refute.rs): its where clauses, what the last
+    /// goal without an impl was, and how many impls' heads were a goal's
+    caller: Option<&'a refute::Caller<'a>>,
+    leaf: Option<(Ty, String)>,
+    heads: u32,
 }
 
 // Shallow one-off goals keep the stack used for cycle detection, without allocating a table.
@@ -2261,7 +2281,7 @@ impl TraitDb {
             return if unknown { None } else { Some(false) };
         }
         // (std's traits zustc knows: none of them has an auto trait as a supertrait; nor do the Fn traits)
-        if STD_EXACT.contains(&name) || matches!(name, "Sized" | "Send" | "Sync" | "Unpin" | "Fn" | "FnMut" | "FnOnce" | "Iterator" | "IntoIterator") || b.starts_with('\'') {
+        if STD_EXACT.contains(&name) || NO_EXACT_SUPERS.contains(&name) || matches!(name, "Sized" | "Send" | "Sync" | "Unpin" | "Error" | "Deref" | "DerefMut" | "Index" | "IndexMut" | "Neg" | "Not") || b.starts_with(['\'', '&']) {
             return Some(false);
         }
         None
@@ -5095,6 +5115,16 @@ impl Cx<'_> {
         if !ground(self.p, t, 0) || args.is_some_and(|a| a.iter().any(|&x| !ground(self.p, x, 0))) {
             return Ans::Overflow;
         }
+        if let Some(caller) = self.search.caller {
+            if !self.db.user.contains(tr) {
+                return if self.std_lacks(fuel, t, tr, args) { Ans::No } else { Ans::Overflow };
+            }
+            if self.left_open(caller, t, tr)
+                || matches!(t, Ty::Struct(sid) if self.p.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| self.bounds_may_give(caller, t, tr, args, bounds)))
+            {
+                return Ans::Overflow;
+            }
+        }
         if matches!(tr, "Send" | "Sync") && raw.trim() == tr {
             return self.auto_goal(t, tr, &[]);
         }
@@ -5222,7 +5252,7 @@ impl Cx<'_> {
         }
         // (the environment: a placeholder's own bounds, the traits a trait object names, through their supertraits)
         let mut rigid = borrow_query.is_some_and(|query| self.p.names_placeholder(t, 0) || self.p.names_placeholder(query, 0));
-        if let Ty::Struct(sid) = t {
+        if let Ty::Struct(sid) = t && self.search.caller.is_none() {
             if let Some(bs) = &self.p.structs[sid as usize].placeholder {
                 if let Some((assumed, complete)) = self.assumed_trait_arguments(t, tr, args, bs) {
                     if assumed {
@@ -5312,12 +5342,18 @@ impl Cx<'_> {
             (cs.as_slice(), &[][..], &[][..])
         };
         let mut r = Ans::No;
+        let heads = std::mem::take(&mut self.search.heads);
         for c in candidates.iter().chain(merge_sorted(nominal, open).map(|index| &cs[index])) {
             r = r.or(self.candidate(fuel, c, t, tr, args));
             if r == Ans::Yes {
                 break;
             }
         }
+        // (the goal rustc names: the where clause of the only impl there is for t, else the goal itself)
+        if self.search.caller.is_some() && r == Ans::No && (self.search.heads != 1 || self.search.leaf.is_none()) {
+            self.search.leaf = Some((t, raw.to_string()));
+        }
+        self.search.heads = heads;
         if explicit_as_ref && r != Ans::Yes {
             if let Ty::Ref(_, inner) = t {
                 r = r.or(self.solve(fuel - 1, *inner, tr, raw, args));
@@ -5393,6 +5429,7 @@ impl Cx<'_> {
             (Some(ha), None) if ha.is_empty() => {}
             _ => weak = true,
         }
+        self.search.heads += 1;
         self.infer_projection_parameters(c, &mut sol);
         // A concrete function pointer can rule out a receiver's Fn
         // predicate even if another predicate on the impl is unknown.
@@ -5547,6 +5584,9 @@ impl Cx<'_> {
         // type parameter, or one of std's that the solver judges exactly, or Iterator; not Sized, which every
         // projection is, nor an auto trait)
         let tr = w.tr.as_str();
+        if self.search.caller.is_some_and(|caller| caller.any_gives(self.p, tr)) {
+            return false;
+        }
         let goal_ok = if self.db.user.contains(tr) {
             !self.db.clauses.get(tr).is_some_and(|cs| cs.iter().any(|c| c.self_ty.is_none_or(|s| matches!(s, Ty::Param(_)))))
         } else {
@@ -5633,7 +5673,7 @@ impl Cx<'_> {
         {
             return Ans::Yes;
         }
-        if r == Ans::No || w.eqs.is_empty() {
+        if r == Ans::No || w.eqs.is_empty() || self.search.caller.is_some() {
             return r;
         }
         if !self.db.user.contains(&w.tr) || !w.eqs_read {
