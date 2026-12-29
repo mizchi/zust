@@ -1328,6 +1328,7 @@ impl<'p> Cx<'p> {
             try_into_hint: None,
             bound_call: 0,
             bound_receiver: 0,
+            own_method_receiver: 0,
             const_owner: None,
             distinguish_bound_receivers: false,
             generic_body: None,
@@ -3298,6 +3299,8 @@ pub struct Cx<'p> {
     bound_call: usize,
     /// Address of the receiver, or 0, in the path call that a method call by a bound is lowered as
     bound_receiver: usize,
+    /// Address of the receiver, or 0, of the last call known to be of no bound's method (bound_call)
+    own_method_receiver: usize,
     /// The generic associated constant whose initializer is being evaluated: its impl's bounds, not the fn's that
     /// uses it, read the projections written there
     const_owner: Option<u32>,

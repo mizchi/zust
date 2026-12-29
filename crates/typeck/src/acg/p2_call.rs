@@ -3615,7 +3615,7 @@ impl Cx<'_> {
         } else { None };
         // (the generic body's call of a bound's method: not the instance's type's own method of the name)
         if self.user_code && self.explicit_trait.is_none() && !self.env.params.is_empty() && self.prog.bound_call_of(method, &self.env.params, Some(self.root))
-            && let Some(call) = self.bound_call(msp.at, e)
+            && let Some(call) = self.bound_call(msp.at, e, recv)
         {
             if !self.prog.user_traits.contains(&call.tr) {
                 if self.std_bound_beside_namesake(recv, method, &call) {
@@ -22222,11 +22222,14 @@ impl Cx<'_> {
         }
     }
 
-    /// The trait whose method the call e is in the generic body, with the steps its receiver is dereferenced by
-    /// (Program::bound_calls, which the inference of the body made)
+    /// The trait whose method the call e of recv is in the generic body, with the steps its receiver is dereferenced by
+    /// (Program::bound_calls, which the inference of the body made). own_method_receiver keeps recv where the call is
+    /// known to be no bound's
     #[cold]
-    fn bound_call(&self, at: crate::parse::Pos, e: &Expr) -> Option<crate::program::BoundCall> {
-        self.prog.bound_calls(self.root, None)?.get(&(at, crate::ast_infer::expr_hash(e)))?.clone()
+    fn bound_call(&mut self, at: crate::parse::Pos, e: &Expr, recv: &Expr) -> Option<crate::program::BoundCall> {
+        let call = self.prog.bound_calls(self.root, None)?.get(&(at, crate::ast_infer::expr_hash(e)))?.clone();
+        if call.is_none() { self.own_method_receiver = recv as *const Expr as usize; }
+        call
     }
 
     /// Whether the type the receiver of a call of a std bound's method dereferences to in this instance has another
@@ -24224,9 +24227,11 @@ impl Cx<'_> {
         // (not a type with an inherent method of the name, nor a primitive, whose own method a receiver typed as the
         // type itself takes: `n.checked_mul(2)` of `let n = T::N` with `const N: u32`, T = u32, is u32's)
         // (not a receiver whose type in the generic body names no type parameter: `S.go()`, or `s.go()` of `let s = S;`,
-        // whose S is not the T whose instance it is; nor one that is no T's value whatever its type: never_param)
+        // whose S is not the T whose instance it is; nor one that is no T's value whatever its type: never_param, or
+        // as the inference of the body with placeholders tells: bound_call)
         let by_type = || -> Option<String> {
-            if !self.prog.multi_trait_methods.contains(method) || self.concrete_struct_literal(recv).is_some() || self.never_param(recv, true)
+            if !self.prog.multi_trait_methods.contains(method) || self.own_method_receiver == recv as *const Expr as usize
+                || self.concrete_struct_literal(recv).is_some() || self.never_param(recv, true)
                 || self.gen_ty(recv, 0).is_some_and(|g| !self.prog.has_param(g) && !self.prog.mentions_assoc(g))
             {
                 return None;

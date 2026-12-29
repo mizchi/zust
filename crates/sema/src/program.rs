@@ -558,12 +558,13 @@ pub struct AdtTable {
 
 /// The calls of a generic fn's body by a name of bound_call_name, by the name's position and the call's hash
 /// (expr_hash). None where the receiver does not dereference to a value of a type parameter, or of an associated type
-/// of one, whose bounds give the method
+/// of one, whose bounds give the method: kept for the names whose calls are else guessed by the receiver's type
+/// (Program::guesses_bound)
 pub type BoundCalls = crate::fxhash::FxMap<(crate::parse::Pos, u64), Option<BoundCall>>;
 
-/// The BoundCalls of a fn that are of a bound's method in one of its closures, with the hash of the fn's body, as the
-/// closure needs them where another process compiles it (CloFact::bound_calls)
-pub type ClosureCalls = std::sync::Arc<(u64, Vec<(crate::parse::Pos, u64, BoundCall)>)>;
+/// The BoundCalls of a fn that are in one of its closures, with the hash of the fn's body, as the closure needs them
+/// where another process compiles it (CloFact::bound_calls)
+pub type ClosureCalls = std::sync::Arc<(u64, Vec<(crate::parse::Pos, u64, Option<BoundCall>)>)>;
 
 /// The traits that declare a method of one name, by what the method takes: `self` (None), `&self` or `&mut self`, or a
 /// pointer of Self, `self: Box<Self>`, whose type it is
@@ -22499,8 +22500,14 @@ impl Program {
         entry.2.clone()
     }
 
-    /// What a closure in the fn root is told of root's bound_calls, those of a bound's method that its body has (`written`,
-    /// or all of them where the body has a macro): another process, which has not inferred root's body, may compile the
+    /// Whether a call by this name that no written type tells the receiver of is taken for a bound's method where the
+    /// receiver's type is a type parameter's in the instance: not where bound_calls has it as another's
+    pub fn guesses_bound(&self, name: &str) -> bool {
+        self.multi_trait_methods.contains(name) || self.bound_inherent_methods.contains(name)
+    }
+
+    /// What a closure in the fn root is told of root's bound_calls, those that its body has (`written`, or all of them
+    /// where the body has a macro): another process, which has not inferred root's body, may compile the
     /// closure (give_closure_calls)
     pub fn closure_calls(&self, root: u32, written: impl FnOnce() -> Option<Vec<(crate::parse::Pos, u64)>>) -> Option<ClosureCalls> {
         let (hash, calls) = {
@@ -22508,12 +22515,12 @@ impl Program {
             let (hash, _, calls) = known.get(&root)?;
             (*hash, calls.clone())
         };
-        if calls.values().all(Option::is_none) {
+        if calls.is_empty() {
             return None;
         }
         let mut of_bounds: Vec<_> = match written() {
-            Some(written) => written.into_iter().filter_map(|(at, e)| Some((at, e, calls.get(&(at, e))?.clone()?))).collect(),
-            None => calls.iter().filter_map(|(&(at, e), call)| Some((at, e, call.clone()?))).collect(),
+            Some(written) => written.into_iter().filter_map(|(at, e)| Some((at, e, calls.get(&(at, e))?.clone()))).collect(),
+            None => calls.iter().map(|(&(at, e), call)| (at, e, call.clone())).collect(),
         };
         of_bounds.sort_unstable_by_key(|&(at, e, _)| (at.line, at.col, e));
         (!of_bounds.is_empty()).then(|| ClosureCalls::new((hash, of_bounds)))
@@ -22522,7 +22529,7 @@ impl Program {
     /// closure_calls, given to root before a closure in it is compiled
     pub fn give_closure_calls(&self, root: u32, calls: &ClosureCalls) {
         let (hash, calls) = &**calls;
-        self.add_bound_calls(root, *hash, calls.iter().map(|(at, e, call)| ((*at, *e), Some(call.clone()))).collect(), false);
+        self.add_bound_calls(root, *hash, calls.iter().map(|(at, e, call)| ((*at, *e), call.clone())).collect(), false);
     }
 
     /// The trait of a method of std's, with whether the method takes `self` (None), `&self` or `&mut self`

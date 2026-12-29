@@ -750,6 +750,11 @@ fn encode_blob_with(b: &Blob, prog: &Program, out: &mut Vec<u8>, put: impl Fn(&m
                 put_uv(out, at.line as u64);
                 put_uv(out, at.col as u64);
                 out.extend_from_slice(&e.to_le_bytes());
+                // (no trait's name: a call of no bound's method)
+                let Some(call) = call else {
+                    put_bytes(out, b"");
+                    continue;
+                };
                 put_bytes(out, call.tr.as_bytes());
                 out.extend_from_slice(&[call.steps, call.pointer as u8 | (call.bound.is_some() as u8) << 1]);
                 if let Some(bound) = &call.bound {
@@ -813,9 +818,13 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
             let at = crate::parse::Pos { line: r.uv()? as u32, col: r.uv()? as u32 };
             let e = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
             let tr = get_name(r)?.to_string();
+            if tr.is_empty() {
+                calls.push((at, e, None));
+                continue;
+            }
             let (steps, flags) = (r.u8()?, r.u8()?);
             let bound = if flags & 2 != 0 { Some(get_name(r)?.to_string()) } else { None };
-            calls.push((at, e, crate::program::BoundCall { tr, bound, steps, pointer: flags & 1 != 0 }));
+            calls.push((at, e, Some(crate::program::BoundCall { tr, bound, steps, pointer: flags & 1 != 0 })));
         }
         Some(crate::program::ClosureCalls::new((hash, calls)))
     } else {

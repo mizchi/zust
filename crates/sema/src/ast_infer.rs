@@ -685,6 +685,8 @@ struct Inf<'p> {
     rigid_calls: Option<Vec<(crate::parse::Pos, u64, String, u32)>>,
     /// The fn's bound_calls, once asked
     bound_calls: Option<Option<std::sync::Arc<crate::program::BoundCalls>>>,
+    /// The address of the receiver of the last call that bound_calls has as no bound's method (bound_receiver)
+    own_method_receiver: usize,
     /// The hash of own_body's block, once asked
     body_hash: Option<u64>,
     /// Earliest numeric method call that requires a concrete receiver during method lookup.
@@ -1041,6 +1043,7 @@ fn infer_block(
             matches!(t, Ty::Struct(sid) if prog.is_placeholder(sid) && prog.structs[sid as usize].placeholder_of.is_some_and(|(owner, _)| owner == id))
         })).then(Vec::new),
         bound_calls: None,
+        own_method_receiver: 0,
         body_hash: None,
         ambiguous_numeric: None,
         ordered_arguments,
@@ -1527,12 +1530,19 @@ fn infer_block(
     }
     let bound_calls = s.rigid_calls.take().filter(|calls| !calls.is_empty()).map(|calls| {
         let mut kept = crate::program::BoundCalls::default();
+        let mut untold = Vec::new();
         for (at, hash, name, receiver) in calls {
             let Some(t) = s.resolve(receiver) else { continue };
             let declaring = prog.bound_declaring(t, &name);
             // (a call inferred twice at two types, a macro's: neither)
             let previous = kept.entry((at, hash)).or_insert_with(|| declaring.clone());
-            if *previous != declaring { *previous = None; }
+            let differs = *previous != declaring;
+            if differs { *previous = None; }
+            if differs || !prog.guesses_bound(&name) { untold.push((at, hash)); }
+        }
+        // (that a call is no bound's method, only where one type tells it, for a name whose calls are guessed)
+        for key in untold {
+            if kept.get(&key).is_some_and(Option::is_none) { kept.remove(&key); }
         }
         Box::new(kept)
     });
@@ -12426,7 +12436,11 @@ impl Inf<'_> {
         if self.bound_calls.is_none() {
             self.bound_calls = Some(self.infer_bound_calls(root));
         }
-        self.bound_calls.as_ref()?.as_ref()?.get(&key)?.clone()
+        let call = self.bound_calls.as_ref()?.as_ref()?.get(&key)?.clone();
+        if call.is_none() && let Expr::MethodCall(recv, ..) = e {
+            self.own_method_receiver = &**recv as *const Expr as usize;
+        }
+        call
     }
 
     /// bound_call where the type the body writes of the receiver says it (gen_ty), without the inference of the body
@@ -12680,7 +12694,8 @@ impl Inf<'_> {
 
     /// The type parameter of gen_root's (its index) that the value e of a type in the instance is one of: by its type
     /// as the generic body writes it (gen_ty), or, where that is not known, the one parameter whose instance the type
-    /// is and whose bounds declare the method, unless e is no parameter's value (never_param)
+    /// is and whose bounds declare the method, unless e is no parameter's value (never_param, or as the inference of the
+    /// body with placeholders tells: `y.len()` of a `for y in &ys` with `ys: Vec<String>`, beside `T: Len` at String)
     fn bound_receiver(&self, e: &Expr, actual: Option<Ty>, method: &str) -> Option<usize> {
         let prog = self.prog;
         if let Some(written) = self.gen_ty(e, 0) {
@@ -12688,6 +12703,9 @@ impl Inf<'_> {
                 Ty::Param(index) => Some(index as usize),
                 _ => None,
             };
+        }
+        if self.own_method_receiver == e as *const Expr as usize {
+            return None;
         }
         let actual @ Ty::Struct(_) = Self::strip_refs_ty(actual?) else { return None };
         let generics = &prog.sigs.get(self.gen_root? as usize)?.generics;
@@ -14815,6 +14833,10 @@ impl Inf<'_> {
                     // for i32` beside `impl Scale<f32> for i32`: the one the arguments take, as of a struct's. The first
                     // gave `x.scale(0.5f32)` its `type Out = i64`, and the lowering then that impl, "expected `i32`")
                     let id = self.pick_by_trait_args(id, &avs, 1);
+                    // (or the arguments that the bound of its type parameter writes, as of a struct's: `value.into_ptr()`
+                    // of `V: IntoPtr<P>` at a `*mut Whole` with an impl of `IntoPtr<*mut Other>` before its own)
+                    let picked = if self.gen_root.is_some() && prog.sigs[id as usize].impl_trait.is_some() { self.bound_targs_pick(recv, n, id) } else { None };
+                    let id = picked.unwrap_or(id);
                     self.arguments_by_bound(recv, id, &avs);
                     return self.apply_recv_overloaded(id, avs, rv);
                 }
