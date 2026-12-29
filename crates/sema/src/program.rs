@@ -910,6 +910,27 @@ pub struct ConstImpl {
     maybe_unsized: Vec<usize>,
 }
 
+/// A constant of a trait with parameters as a use names it (Program::trait_const)
+pub struct TraitConst {
+    /// The impl's constant, or the trait's where the impl leaves it out
+    pub index: u32,
+    pub self_ty: Ty,
+    /// The constant's type, when it is known
+    pub value_ty: Option<Ty>,
+    /// What the names in its initializer are: the parameters of the impl or of the trait, and the trait's arguments
+    /// under names of their own (trait_arg_name)
+    pub params: Vec<(String, Ty)>,
+    pub tr: String,
+}
+
+/// The start of the names that Program::trait_const_source gives the arguments of the trait
+const TRAIT_ARG: &str = "__TrArg";
+
+/// The name of the i-th of them
+fn trait_arg_name(i: usize) -> String {
+    format!("{TRAIT_ARG}{i}")
+}
+
 /// Associated consts such as `u32::MAX`
 /// Anonymous constants have the name `_`, which module flattening preserves.
 fn anon_const(n: &str) -> bool {
@@ -1787,6 +1808,9 @@ pub struct Program {
     /// Every associated const a trait of the program or the prelude declares, as `Trait::NAME` (with or without a
     /// default): `A::NAME` in a pattern of a fn with `A: Trait` is a const of a type parameter (rustc's E0158)
     pub trait_const_types: FxMap<String, TySyn>,
+    /// The traits with type or const parameters that declare constants, and those constants (trait_const): `impl Tr<A>
+    /// for S` and `impl Tr<B> for S` each have one, and a default's value may name the trait's parameters
+    pub param_trait_consts: FxMap<String, Vec<String>>,
     /// The traits with an impl for references to a type parameter: whether each is for `&mut T`, and T's bounds
     /// (whether `&X` implements the trait, which the blanket answer of evaluate holds for any type)
     pub ref_impls_of: FxMap<String, Vec<(bool, Vec<String>)>>,
@@ -2079,7 +2103,8 @@ pub struct Program {
     /// type's slots (which say which of them a use's path writes)
     /// (and the codes of the lifetimes the impl's trait path writes, RImplSyn::trait_lts: `impl<'a, T> Foo<'a> for T`'s
     /// 'a is what `<() as Foo<'b>>::C` writes there)
-    pub const_regions: FxMap<u32, (Vec<u8>, Vec<u8>, Vec<u8>)>,
+    /// (and the types of an impl's header without type parameters that name a lifetime, which a use must make well formed)
+    pub const_regions: FxMap<u32, (Vec<u8>, Vec<u8>, Vec<u8>, Vec<(TySyn, Vec<u8>)>)>,
     /// The consts of the program's blanket impls (`impl<T> Tr for T { const C: u32 = 22; }`), by constant: the trait,
     /// the impl's parameter and the trait's arguments as the impl writes them, for a use through the trait (`<() as
     /// Tr>::C`, `T::C` with T: Tr)
@@ -3205,6 +3230,8 @@ pub struct CloRg {
     pub caps: Vec<Option<Vec<u8>>>,
     /// What the function it is in knows of those of its regions: (longer, shorter)
     pub known: Vec<(u8, u8)>,
+    /// Those of its regions that it leaves to its caller to relate, a closure itself: (longer, shorter)
+    pub open: Vec<(u8, u8)>,
     /// The function's named lifetimes (a `let` annotation in the closure names them)
     pub lts: Vec<(String, u8)>,
     /// The function's impl's self type and its codes (`Self { .. }` in the closure is of it)
@@ -4105,9 +4132,18 @@ impl Insts {
             _ if b.trait_of.is_some() => None,
             _ => b.impl_of,
         };
+        // (a trait's fn of a type parameter's placeholder: its `Self::Out` is that of the bound with these arguments,
+        // `<A as Alloc<u8>>::Mem` of an `A: Br` with `trait Br: Alloc<u8> + Alloc<u16>`; where the projections keep the
+        // trait's arguments (targ_traits))
+        let of_bound = b.trait_of.as_deref().filter(|tr| args.len() > 1 && prog.is_placeholder_ty(args[0]) && prog.targ_traits.contains(*tr))
+            .and_then(|tr| Some((tr, args.get(1..prog.trait_ngen.get(tr).copied().filter(|&n| n > 1)?)?)));
+        let given = |t: Ty| match of_bound {
+            Some((tr, trait_args)) if prog.has_param(t) => prog.subst_self_projections(t, &args, tr, trait_args),
+            _ => prog.subst(t, &args),
+        };
         let sig = FnSig {
-            params: b.params.iter().map(|&t| prog.subst(t, &args)).collect(),
-            ret: prog.subst(b.ret, &args),
+            params: b.params.iter().map(|&t| given(t)).collect(),
+            ret: given(b.ret),
             symbol,
             is_extern: false,
             extern_rust: false,
@@ -5696,6 +5732,7 @@ impl Program {
             clone_gen: FxSet::default(),
             self_consts: FxSet::default(),
             trait_const_types: FxMap::default(),
+            param_trait_consts: FxMap::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             user_default_names: Default::default(),
@@ -6392,7 +6429,7 @@ impl Program {
                     }
                 }
                 if let Some((_, codes)) = sm.const_regions.iter().find(|x| x.0 == *n && x.1.contains(&R_STATIC)) {
-                    p.const_regions.insert(p.consts.len() as u32, (codes.clone(), vec![], vec![]));
+                    p.const_regions.insert(p.consts.len() as u32, (codes.clone(), vec![], vec![], vec![]));
                 }
                 // (an impl's for its type's 'static instance (`impl A<'static> { const IC }`): a use names the
                 // lifetimes it is used at)
@@ -6402,7 +6439,21 @@ impl Program {
                     }
                     // (one whose type names the impl's lifetimes: a use instantiates them)
                     if let (Some(r), Some((_, codes))) = (sums[h as usize].hdr_regions.as_ref(), sm.const_regions.iter().find(|x| x.0 == *n)) {
-                        p.const_regions.insert(p.consts.len() as u32, (codes.clone(), r.self_slots.clone(), r.trait_lts.clone()));
+                        let hs = &sums[h as usize];
+                        let mut types: Vec<(TySyn, Vec<u8>)> = hs.impl_self_ty.iter().filter(|_| !r.self_slots.is_empty())
+                            .map(|t| (t.clone(), r.self_slots.clone())).collect();
+                        if let Some(head) = &hs.impl_head {
+                            let place = |code: &u8| match head.lts.get(*code as usize) {
+                                Some(name) => r.lts.iter().position(|lt| lt == name).map(|i| i as u8),
+                                None => Some(*code),
+                            };
+                            types.extend(hs.impl_trait_args.iter().zip(&head.trait_args).filter(|(_, codes)| !codes.is_empty())
+                                .filter_map(|(t, codes)| Some((t.clone(), codes.iter().map(place).collect::<Option<_>>()?))));
+                        }
+                        if !hs.impl_generics.is_empty() {
+                            types.clear();
+                        }
+                        p.const_regions.insert(p.consts.len() as u32, (codes.clone(), r.self_slots.clone(), r.trait_lts.clone(), types));
                     }
                     // (a blanket impl's: found through the trait)
                     let hs = &sums[h as usize];
@@ -6500,6 +6551,52 @@ impl Program {
             let (name, ty) = sm.assoc_const_decl.as_deref()?;
             Some((format!("{}::{}", sums.get(owner as usize)?.trait_decl.as_deref()?, name), ty.clone()))
         }).collect();
+        if !p.trait_const_types.is_empty() {
+            let unnamed: FxSet<&str> = sums.iter().filter(|sm| match &sm.impl_self_ty {
+                Some(TySyn::Prim(ty)) => matches!(ty, Ty::Unit | Ty::Never),
+                Some(TySyn::Named(_) | TySyn::Assoc(..) | TySyn::Infer) | None => false,
+                Some(TySyn::App(name, _)) => name == "Box",
+                Some(_) => true,
+            }).filter_map(|sm| sm.impl_trait.as_deref().filter(|tr| !tr.contains('<'))).collect();
+            for (it, sm) in items.iter().zip(sums) {
+                if let crate::lexer::ItemKind::TraitMember(owner) = it.kind
+                    && let Some((name, _)) = sm.assoc_const_decl.as_deref()
+                    && let Some(header) = sums.get(owner as usize)
+                    && let Some(tr) = &header.trait_decl
+                    && (header.trait_generics.iter().any(|(param, _)| !param.starts_with('#')) || unnamed.contains(tr.as_str()))
+                {
+                    p.param_trait_consts.entry(tr.clone()).or_default().push(name.clone());
+                }
+            }
+            // (their impls' constants, for the array lengths of fields and signatures, which come before const_impls)
+            for (index, constant) in p.consts.iter().enumerate() {
+                if !p.param_trait_consts.is_empty()
+                    && let crate::lexer::ItemKind::ImplMember(owner) = items[constant.item as usize].kind
+                    && let owner = &sums[owner as usize]
+                    && let (Some(tr), Some(self_ty)) = (&owner.impl_trait, &owner.impl_self_ty)
+                    && let name = tr.split('<').next().unwrap_or(tr).trim()
+                    && p.param_trait_consts.contains_key(name)
+                {
+                    p.early_trait_consts.entry(index as u32).or_insert_with(|| EarlyTraitConst {
+                        owner: self_ty.clone(), trait_name: name.to_string(),
+                        arguments: owner.impl_trait_args.clone(), generics: owner.impl_generics.clone(),
+                    });
+                }
+            }
+        }
+        if !p.param_trait_consts.is_empty() {
+            for index in 0..p.consts.len() {
+                let constant = &p.consts[index];
+                let item = &items[constant.item as usize];
+                if matches!(item.kind, crate::lexer::ItemKind::ImplMember(_) | crate::lexer::ItemKind::TraitMember(_))
+                    && p.param_trait_consts.values().flatten().any(|name| names_word(&constant.expr, name))
+                    && let Some(owner) = crate::ast_summary::owner_of(item, sums)
+                    && let Some(source) = p.bound_consts_written(&constant.expr, &owner, sums)
+                {
+                    p.consts[index].expr = source;
+                }
+            }
+        }
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
             let generics = sm.adt_bounds.iter().chain(&sm.trait_generics).chain(&sm.impl_generics)
@@ -6679,6 +6776,9 @@ impl Program {
                 // dyn_defaults_elided)
                 if !sm.adt_defaults.is_empty() {
                     p.trait_type_defaults.insert(tr.clone(), (p.edition, sm.adt_defaults.clone()));
+                }
+                // (and for a constant of the trait's in an array length, `[u8; <S as Tr<u8>>::C]`: trait_const)
+                if !sm.adt_defaults.is_empty() || p.param_trait_consts.contains_key(tr) {
                     p.trait_params.insert(tr.clone(), sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect());
                 }
                 if sm.hdr_regions.as_ref().is_some_and(|regions| !regions.lts.is_empty()) {
@@ -7206,6 +7306,11 @@ impl Program {
                 }
                 let resolved = if names_param { p.resolve_g(t, &gn) }
                 else if matches!(t, TySyn::FnPtr(..)) && matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)) { p.resolve_g(t, &["Self"]) }
+                else if let Some(owner) = p.param_trait_of_const(it, sums) {
+                    // (a default whose type names the trait's own parameters has a type for each use: trait_const)
+                    let params: Vec<_> = owner.trait_generics.iter().map(|(name, _)| name.as_str()).chain(["Self"]).collect();
+                    p.resolve_g(t, &params).map(|ty| if p.has_param(ty) { Ty::Param(HOLE) } else { ty })
+                }
                 else { p.resolve(t) };
                 let scoped_value_ty = names_param.then(|| resolved.as_ref().ok().copied()).flatten();
                 // An abstract projection is not an inference variable. Even if
@@ -7230,7 +7335,9 @@ impl Program {
                 if let Some(hs) = header {
                     if hs.impl_trait.is_some()
                         && (matches!(hs.impl_self.as_deref(), Some("__slice" | "__array"))
-                            || matches!(hs.impl_self_ty, Some(TySyn::Dyn(_))))
+                            || matches!(hs.impl_self_ty, Some(TySyn::Dyn(_)))
+                            || !p.param_trait_consts.is_empty()
+                                && hs.impl_trait.as_deref().is_some_and(|tr| p.param_trait_consts.contains_key(tr.split('<').next().unwrap_or(tr).trim())))
                     {
                         let info = p.const_impl_info(items, sums, ii, hs, &gn);
                         p.const_impls.insert(k as u32, info);
@@ -8266,7 +8373,14 @@ impl Program {
         for i in 0..p.names.len() {
             let Some(ii) = p.item_of.get(i).copied().flatten().map(|x| x as usize).filter(|&x| x < user) else { continue };
             let Some(crate::lexer::ItemKind::ImplMember(h)) = items.get(ii).map(|it| it.kind) else { continue };
-            let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.is_some() && !hs.impl_trait_args.is_empty()) else { continue };
+            // (an `impl Tr for S` of a trait of the program's with defaults for its parameters is of them)
+            let defaulted = |tr: &str| {
+                let tr = tr.split('<').next().unwrap_or(tr).trim();
+                p.user_traits.contains(tr.path_tail().unwrap_or(tr))
+            };
+            let Some(hs) = sums.get(h as usize).filter(|hs| hs.impl_trait.as_deref().is_some_and(|tr| {
+                !hs.impl_trait_args.is_empty() || !p.trait_type_defaults.is_empty() && defaulted(tr)
+            })) else { continue };
             let gn: Vec<&str> = hs.impl_generics.iter().map(|g| g.0.as_str()).collect();
             if let (tr, Some(args)) = impl_trait_of(&p, items, sums, ii, &gn) {
                 if erased_text_impls && tr == "AsRef" && args.as_slice() == [Ty::Str]
@@ -8275,18 +8389,21 @@ impl Program {
                 {
                     p.as_ref_text_targets.insert(i as u32, target);
                 }
-                if args.iter().any(|&a| p.has_param(a)) {
-                    // A generic impl may leave a trailing marker at its
-                    // trait default. It still participates in dispatch.
-                    let mut args = args;
-                    if p.has_trait_type_defaults(&tr) && args.len() < p.trait_parameters(&tr).len()
-                        && let Some(receiver) = p.sigs[i].self_ty
-                    {
-                        let n = args.len();
-                        if p.fill_trait_type_defaults(&tr, receiver, &mut args).is_err() {
-                            args.truncate(n);
-                        }
+                // An impl may leave a trailing marker at its
+                // trait default. It still participates in dispatch.
+                let mut args = args;
+                if p.has_trait_type_defaults(&tr) && args.len() < p.trait_parameters(&tr).len()
+                    && let Some(receiver) = p.sigs[i].self_ty
+                {
+                    let n = args.len();
+                    if p.fill_trait_type_defaults(&tr, receiver, &mut args).is_err() {
+                        args.truncate(n);
                     }
+                }
+                if args.is_empty() {
+                    continue;
+                }
+                if args.iter().any(|&a| p.has_param(a)) {
                     p.generic_impl_fn_targs.insert(i as u32, args);
                 } else {
                     p.impl_fn_targs.insert(i as u32, args);
@@ -17035,6 +17152,9 @@ impl Program {
                 }
                 Ok((self.const_part(&e, depth + 1, pick)?.0, true))
             }
+            Expr::Path(q, p) if let Some(value) = crate::ast_consteval::any_trait_const_value(self, q.as_deref(), p) => {
+                Ok((self.const_part(&value, depth + 1, pick)?.0, true))
+            }
             x => Ok((pick(x).ok_or("unsupported expression in constant")?, false)),
         }
     }
@@ -20076,7 +20196,7 @@ impl Program {
                 let seg = p.segs.last().unwrap();
                 let crate::parse::GArg::Ty(t) = &seg.args[0] else { return Err("size_of needs a type".into()) };
                 if let Some(env) = env
-                    && let Ok(syntax) = crate::ast_types::tysyn(t, None)
+                    && let Ok(syntax) = crate::ast_types::tysyn(t, Some(&TySyn::Named("Self".into())))
                     && let Ok(resolved) = self.resolve_env(&syntax, env)
                     && let Some((size, align)) = self.known_size_align(resolved, 0)
                 {
@@ -20595,10 +20715,17 @@ impl Program {
                 }
                 self.const_int_t(name, depth)
             }
+            // (`<S as Tr<A>>::C` of a trait with parameters)
+            Expr::Path(q, p) if let Some(c) = self.trait_const_of_path(q.as_deref(), p, env.unwrap_or(&TyEnv::default()), None) => {
+                self.trait_const_int(&c, depth)
+            }
             Expr::Path(Some(owner), p) if p.segs.len() == 1
                 && let Some(ty) = crate::ast_types::tysyn(owner, None).ok()
                     .and_then(|syn| self.resolve_env(&syn, env.unwrap_or(&TyEnv::default())).ok())
                 && let Some(value) = self.eval_assoc_int(ty, None, &p.segs[0].name, depth) => value,
+            // (`<W<u8>>::M` of a trait's default, with the type for Self)
+            Expr::Path(Some(q), p) if p.segs.len() == 1
+                && let Some(c) = self.any_trait_const_of_path(Some(q), p, env.unwrap_or(&TyEnv::default()), None) => self.trait_const_int(&c, depth),
             // `<u64 as Integer>::MAX_STR_LEN`
             Expr::Path(Some(q), p) if matches!(&**q, crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1) && !p.segs.is_empty() => {
                 let crate::parse::Ty::Path(None, tp) = &**q else { unreachable!() };
@@ -20680,7 +20807,10 @@ impl Program {
                     _ => env.params.iter().find(|(name, _)| name == owner).map(|(_, ty)| *ty),
                 });
                 if let Some(ty) = bound {
-                    return self.eval_assoc_int(ty, None, member, depth).unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
+                    // (or the default of the trait that gives ty the constant)
+                    return self.eval_assoc_int(ty, None, member, depth)
+                        .or_else(|| Some(self.trait_const_int(&self.any_trait_const_of_path(None, p, env?, None)?, depth)))
+                        .unwrap_or_else(|| Err(format!("cannot find constant `{owner}::{member}`")));
                 }
                 if self.aliases.contains_key(owner)
                     && let Some(value) = self.path_self(p, &TyEnv::default()).and_then(|ty| self.eval_assoc_int(ty, None, member, depth))
@@ -20709,6 +20839,12 @@ impl Program {
                 }
                 // (a trait's default, for a type with an impl of the trait: `f64::EXP_MASK` with zmij's `const
                 // EXP_MASK: i32 = (1 << Self::NUM_EXP_BITS) - 1;` in FloatTraits)
+                // (of a generic type first, `W::<S>::L`: with its arguments)
+                if !p.segs[0].args.is_empty()
+                    && let Some(constant) = self.any_trait_const_of_path(None, p, env.unwrap_or(&TyEnv::default()), None)
+                {
+                    return self.trait_const_int(&constant, depth);
+                }
                 if let Some(r) = self.trait_default_const(&p.segs[0].name, &p.segs[1].name, depth) {
                     return r;
                 }
@@ -20719,6 +20855,9 @@ impl Program {
                     None, &p.segs[1].name, depth, env,
                 ) {
                     return r;
+                }
+                if let Some(constant) = self.any_trait_const_of_path(None, p, env.unwrap_or(&TyEnv::default()), None) {
+                    return self.trait_const_int(&constant, depth);
                 }
                 // (through an alias of a primitive: `type Mask = u16;` and `Mask::BITS`)
                 let t = Ty::prim(&p.segs[0].name).or_else(|| Ty::prim(&self.prim_of_name(&p.segs[0].name))).ok_or("unsupported path in constant")?;
@@ -20772,6 +20911,11 @@ impl Program {
                 && let Some(ty) = self.const_ty_of(recv) && let Some(kind) = self.const_nonzero_kind(ty) =>
             {
                 Ok((self.const_nonzero_payload(recv, ty, kind, depth + 1)?, Some(kind)))
+            }
+            Expr::MethodCall(recv, method, types, args, _) if matches!(method.as_str(), "is_some" | "is_none")
+                && types.is_empty() && args.is_empty() && let Some(some) = crate::ast_consteval::const_option_some(self, recv, depth) =>
+            {
+                boolean(some == (method == "is_some"))
             }
             Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
                 && let Some(result) = self.const_unit_variant_method(recv, method, depth, span.start) =>
@@ -20995,7 +21139,8 @@ impl Program {
         {
             return None;
         }
-        let syntax = crate::ast_types::tysyn(owner, None).ok()?;
+        let of_self = env.and_then(|env| env.self_ty).map(|_| TySyn::Named("Self".into()));
+        let syntax = crate::ast_types::tysyn(owner, of_self.as_ref()).ok()?;
         let ty = self.resolve_env(&syntax, env.unwrap_or(&TyEnv::default())).ok()?;
         if self.has_param(ty) || matches!(ty, Ty::Param(_) | Ty::Assoc(..)) {
             return None;
@@ -21005,7 +21150,8 @@ impl Program {
         }
         let name = match ty {
             Ty::Struct(sid) if self.base_of(sid) == sid => self.structs[sid as usize].name.clone(),
-            Ty::Struct(_) => return None,
+            // (a generic type's impl leaves the constant to the trait's default)
+            Ty::Struct(_) => return self.trait_default_for(ty, trait_name?, member, depth),
             _ => self.tn(ty),
         };
         if let Some(trait_name) = trait_name {
@@ -21614,6 +21760,14 @@ impl Program {
         })
     }
 
+    /// Whether the trait tr with parameters has several impls, or one that leaves an argument open, `impl<X, T> Tr<X> for T`:
+    /// a type may implement it for more than one set of arguments
+    pub fn impls_differ_in_arguments(&self, tr: &str) -> bool {
+        let open = |(of, args, count): &(Ty, Vec<Ty>, usize)|
+            (0..*count).any(|k| !self.names_param(*of, k as u8) && args.iter().any(|&a| self.names_param(a, k as u8)));
+        self.impl_targs.get(tr).is_some_and(|impls| impls.len() > 1 || impls.iter().any(open))
+    }
+
     /// Whether an impl for a reference, `impl Tr for &str` or `impl<T: Tr> Tr for &T`, has a method of the name
     pub fn has_reference_method(&self, name: &str) -> bool {
         self.ref_dispatch.contains_key(name) || self.has_ref_self_method(name)
@@ -21641,7 +21795,8 @@ impl Program {
         // (and what of the program's traits makes the receiver's type in an instance another's than the bound's)
         let declared = |of: &dyn Fn(&str) -> bool| declaring.is_some()
             && fns.iter().filter_map(|&f| self.sigs[f as usize].trait_of.as_deref()).any(|tr| self.user_traits.contains(tr) && of(tr));
-        let with_arguments = declared(&|tr| self.trait_ngen.get(tr).is_some_and(|&n| n > 1) && self.impl_targs.get(tr).is_some_and(|impls| impls.len() > 1));
+        // (several impls, or one for any arguments, `impl<X, T> Tr<X> for T`)
+        let with_arguments = declared(&|tr| self.trait_ngen.get(tr).is_some_and(|&n| n > 1) && self.impls_differ_in_arguments(tr));
         let of_reference = self.has_reference_method(name) || declared(&|tr| self.blanket_bounds.contains_key(tr));
         let known = (ambiguous || with_arguments || of_reference).then(|| {
             let mut traits = MethodTraits { namesake: ambiguous, with_arguments, of_reference, ..Default::default() };
@@ -21831,14 +21986,66 @@ impl Program {
 
     /// The method `name` of the impl that `t: tr<args..>` selects, with what the impl's parameters are
     pub fn impl_method_for(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<(u32, Vec<Option<Ty>>)> {
-        let (clause, solution) = self.tdb.select(self, t, tr, Some(args))?;
+        // (or the one by its head, whose bound's binding is not read, `impl<F: Future<Output = T>> Tr<T> for Box<F>`)
+        // (not a type parameter's whose own bound is of the trait: `impl<A: Map, F: Fn(&A)> Tr<A> for F` is not known to be
+        // that of an `N: Tr<A>`)
+        let bounded = || self.is_placeholder_ty(t) && self.placeholder_bound(t, tr).is_some();
+        let (clause, solution) = self.tdb.select(self, t, tr, Some(args))
+            .or_else(|| if bounded() { None } else { self.tdb.select_by_head(self, t, tr, args) })?;
         let arguments = |id: u32| self.generic_impl_fn_targs.get(&id).or_else(|| self.impl_fn_targs.get(&id));
         let of_impl = |&id: &u32| self.sigs[id as usize].self_ty == clause.self_ty && arguments(id).is_some_and(|args| Some(args) == clause.args.as_ref());
         // (or another overload of the name: several impls of a trait with arguments for one type)
-        let id = self.fns_named(name)?.iter().find_map(|id| {
+        let find = |name: &str| self.fns_named(name)?.iter().find_map(|id| {
             std::iter::once(id).chain(self.overloads.get(&self.names[*id as usize]).into_iter().flatten()).copied().find(of_impl)
-        })?;
+        });
+        let id = if let Ty::Ref(..) = t { find(&format!("__ref_{name}")) } else { None }.or_else(|| find(name))?;
         Some((id, solution))
+    }
+
+    /// super_written of a bound on the type `subject`, which `Self` in a supertrait's arguments is (`T: Number` with `trait
+    /// Number: Update<Self>` gives `Update<T>`), but not `Self` in the bound's own. None where the subject is not given
+    /// and Self is named
+    fn super_written_of(&self, tr: &str, args: &[&str], dn: &str, subject: Option<&str>) -> Option<String> {
+        const OWN: &str = "__OwnSelf";
+        let replace = |text: &str, from: &str, to: &str| {
+            crate::parse::rewrite_tokens(text, &mut |k, toks| (toks[k].text == from).then(|| to.to_string())).unwrap_or_else(|| text.to_string())
+        };
+        let own: Option<Vec<String>> = args.iter().any(|a| names_word(a, "Self")).then(|| args.iter().map(|a| replace(a, "Self", OWN)).collect());
+        let written = match &own {
+            Some(own) => self.super_written_in(tr, &own.iter().map(String::as_str).collect::<Vec<_>>(), dn, true)?,
+            None => self.super_written_in(tr, args, dn, true)?,
+        };
+        let written = if names_word(&written, "Self") { self.subject_written(&written, tr, subject?) } else { written };
+        Some(if own.is_some() { replace(&written, OWN, "Self") } else { written })
+    }
+
+    /// The arguments of a supertrait of tr with the type `subject` for Self. `Self::Item` is of the supertrait that
+    /// declares it, `<C as Source>::Item` of `trait Feeder: Source + Consumer<Self::Item>`, also where the type has another
+    /// trait's Item
+    #[cold]
+    fn subject_written(&self, written: &str, tr: &str, subject: &str) -> String {
+        let declaring = |name: &str| {
+            let mut seen = vec![tr.to_string()];
+            let mut i = 0;
+            while i < seen.len() && i < 32 {
+                if self.assoc_bounds.contains_key(&(seen[i].clone(), name.to_string())) {
+                    return Some(seen.swap_remove(i)).filter(|of| self.trait_ngen.get(of).is_none_or(|&n| n == 1));
+                }
+                for s in self.trait_supers.get(&seen[i]).into_iter().flatten() {
+                    let s = s.split('<').next().unwrap_or(s).trim();
+                    let s = s.path_tail().unwrap_or(s);
+                    if !seen.iter().any(|x| x == s) {
+                        seen.push(s.to_string());
+                    }
+                }
+                i += 1;
+            }
+            None
+        };
+        crate::parse::rewrite_tokens(written, &mut |k, toks| (toks[k].text == "Self").then(|| match toks.get(k + 1..k + 4) {
+            Some([a, b, name]) if a.text == ":" && b.text == ":" && let Some(of) = declaring(&name.text) => format!("<{subject} as {of}>"),
+            _ => subject.to_string(),
+        })).unwrap_or_else(|| written.to_string())
     }
 
     /// The one bound of the placeholder t that is of the trait tr itself, as written; that of a reference to one is the
@@ -21849,9 +22056,31 @@ impl Program {
             return (self.tdb.holds_rigid(self, t, &bound) == crate::traits::Ans::Yes).then_some(bound);
         }
         let Ty::Struct(sid) = t else { return None };
-        let of_trait = |b: &&String| !b.starts_with('&') && b.split_once('<').is_some_and(|(n, _)| n.trim().path_tail().unwrap_or(n.trim()) == tr.path_tail().unwrap_or(tr));
-        let mut bounds = self.structs[sid as usize].placeholder.as_ref()?.iter().filter(of_trait);
-        let bound = bounds.next()?.clone();
+        // (`T: Tr` of `trait Tr<X = u8>` too: the arguments left out are the defaults)
+        let of_trait = |b: &&String| !b.starts_with('&') && {
+            let (n, written) = b.split_once('<').map_or((b.as_str(), false), |(n, _)| (n, true));
+            n.trim().path_tail().unwrap_or(n.trim()) == tr.path_tail().unwrap_or(tr) && (written || self.has_trait_type_defaults(tr))
+        };
+        // (Self of a fn the trait `trait Sub<X>: Tr<X>` itself has, whose bound is `Sub`: with the trait's parameters)
+        let subject = self.structs[sid as usize].placeholder_of
+            .and_then(|(id, k)| Some(self.sigs.get(id as usize)?.generics.get(k as usize)?.0.as_str()));
+        let own = self.structs[sid as usize].placeholder_of.and_then(|(id, k)| self.sigs.get(id as usize)?.trait_of.as_deref().filter(|_| k == 0))
+            .filter(|own| !self.trait_parameters(own).is_empty())
+            .map(|own| (own, format!("{own}<{}>", self.trait_parameters(own).join(", "))));
+        let written = self.structs[sid as usize].placeholder.as_ref()?.iter()
+            .map(|b| own.as_ref().filter(|own| own.0 == b).map_or(b, |own| &own.1)).collect::<Vec<_>>();
+        let mut bounds = written.iter().copied().filter(of_trait);
+        let Some(bound) = bounds.next() else {
+            // (the trait as a supertrait of the bounds' traits: `trait Sub<X>: Tr<X>`)
+            let mut above = written.iter().filter(|b| !b.starts_with('&')).filter_map(|b| {
+                let (head, arguments) = b.split_once('<').unwrap_or((b, ""));
+                let head = head.trim().path_tail().unwrap_or(head.trim());
+                self.super_written_of(head, &written_type_args(arguments.trim_end().strip_suffix('>').unwrap_or(arguments)), tr.path_tail().unwrap_or(tr), subject)
+            });
+            let bound = above.next()?;
+            return above.all(|other| other == bound).then_some(bound);
+        };
+        let bound = bound.clone();
         bounds.next().is_none().then_some(bound)
     }
 
@@ -30334,7 +30563,8 @@ impl Program {
         Ok(())
     }
 
-    pub fn const_impl_matches(&self, c: u32, t: Option<Ty>, tr: Option<&str>, args: Option<&[Ty]>) -> bool {
+    /// Whether an impl for the type st, whose parameters go into solved, is one for the type t
+    fn const_impl_self_fits(&self, st: Ty, t: Ty, solved: &mut Vec<Option<Ty>>) -> bool {
         // In dyn Fn(&T) the argument's elided lifetime is bound by the
         // call. A parameter A in impl<A> Trait for dyn Fn(A) cannot capture
         // that lifetime. Keep this distinction before matching erased types.
@@ -30377,23 +30607,26 @@ impl Program {
             Some(out)
         }
 
+        if let (Ty::Dyn(pat), Ty::Dyn(actual)) = (st, t)
+            && pat != actual && (pat.contains('&') || actual.contains('&'))
+            && let (Some(formal), Some(given)) = (bound_references(pat), bound_references(actual))
+        {
+            // Exact matching compares argument and return types and
+            // auto traits. A fixed reference (e.g. &'static T) can
+            // instantiate a type parameter, unlike a bound reference.
+            formal == given && self.match_ty_exact(st, t, solved)
+        } else {
+            crate::traits::mtch(self, st, t, solved, false, 0)
+        }
+    }
+
+    pub fn const_impl_matches(&self, c: u32, t: Option<Ty>, tr: Option<&str>, args: Option<&[Ty]>) -> bool {
         let tr = tr.map(|tr| tr.path_tail().unwrap_or(tr));
         let Some(im) = self.const_impls.get(&c) else { return false };
         let mut sol = vec![None; im.ngen];
         if let Some(t) = t {
             let Some(st) = im.self_ty else { return false };
-            let fits = if let (Ty::Dyn(pat), Ty::Dyn(actual)) = (st, t)
-                && pat != actual && (pat.contains('&') || actual.contains('&'))
-                && let (Some(formal), Some(given)) = (bound_references(pat), bound_references(actual))
-            {
-                // Exact matching compares argument and return types and
-                // auto traits. A fixed reference (e.g. &'static T) can
-                // instantiate a type parameter, unlike a bound reference.
-                formal == given && self.match_ty_exact(st, t, &mut sol)
-            } else {
-                crate::traits::mtch(self, st, t, &mut sol, false, 0)
-            };
-            if !fits
+            if !self.const_impl_self_fits(st, t, &mut sol)
                 || sol.iter().enumerate().any(|(i, arg)| arg.is_some_and(Ty::is_unsized) && !im.maybe_unsized.contains(&i))
             {
                 return false;
@@ -30407,6 +30640,795 @@ impl Program {
             (Some(a), Some(ta)) => a.len() == ta.len() && ta.iter().zip(a).all(|(&p, &x)| crate::traits::mtch(self, p, x, &mut sol, false, 0)),
             (Some(_), None) => false,
         }
+    }
+
+    /// The header of the trait with parameters an item is a member of (param_trait_consts)
+    fn param_trait_of_const<'s>(&self, it: &SrcItem, sums: &'s [Summary]) -> Option<&'s Summary> {
+        if self.param_trait_consts.is_empty() {
+            return None;
+        }
+        let crate::lexer::ItemKind::TraitMember(owner) = it.kind else { return None };
+        sums.get(owner as usize).filter(|header| header.trait_decl.as_ref().is_some_and(|tr| self.param_trait_consts.contains_key(tr))
+            && header.trait_generics.iter().any(|(name, _)| !name.starts_with('#')))
+    }
+
+    /// Whether some trait with parameters declares a constant of the name (trait_const)
+    #[inline]
+    pub fn is_param_trait_const(&self, member: &str) -> bool {
+        !self.param_trait_consts.is_empty() && self.param_trait_consts.values().any(|names| names.iter().any(|n| n == member))
+    }
+
+    /// What const_impls has of the constant index of an impl of the trait tr, before that is made
+    fn early_const_impl(&self, index: u32, tr: &str) -> Option<ConstImpl> {
+        let declaration = self.early_trait_consts.get(&index).filter(|declaration| declaration.trait_name == tr)?;
+        let names: Vec<_> = declaration.generics.iter().map(|(name, _)| name.as_str()).collect();
+        Some(ConstImpl {
+            self_ty: Some(self.resolve_g(&declaration.owner, &names).ok()?),
+            trait_name: Some(tr.to_string()),
+            trait_args: Some(declaration.arguments.iter().map(|t| self.resolve_g(t, &names).ok()).collect::<Option<_>>()?),
+            ngen: names.len(),
+            maybe_unsized: vec![],
+        })
+    }
+
+    /// The constant `<ty as tr<args>>::member` of a trait with parameters: that of the impl for ty and those arguments,
+    /// or the trait's default. None where tr is no such trait, and where ty or an argument is not known
+    /// With `any`, also of a trait without parameters and a type with a name (named_trait_const)
+    #[cold]
+    #[inline(never)]
+    fn trait_const(&self, ty: Ty, tr: &str, args: &[Ty], member: &str, any: bool) -> Option<TraitConst> {
+        if self.param_trait_consts.get(tr).is_none_or(|names| !names.iter().any(|n| n == member))
+            || self.trait_parameters(tr).is_empty() && !self.is_unnamed_type(ty)
+        {
+            return if any { self.named_trait_const(ty, tr, member) } else { None };
+        }
+        let known = |t: Ty| !self.has_param(t) && !self.holds_placeholder(t, 0);
+        let mut args = args.to_vec();
+        self.fill_trait_type_defaults(tr, ty, &mut args).ok()?;
+        let names = self.trait_parameters(tr);
+        if args.len() != names.len() || !known(ty) || !args.iter().all(|&a| known(a)) {
+            return None;
+        }
+        let bind = |params: Vec<(String, Ty)>| -> Vec<(String, Ty)> {
+            params.into_iter().chain(args.iter().enumerate().map(|(i, &a)| (trait_arg_name(i), a))).collect()
+        };
+        for &index in self.const_by_last.get(member)? {
+            let early;
+            let im = match self.const_impls.get(&index) {
+                Some(im) => im,
+                None => {
+                    let Some(im) = self.early_const_impl(index, tr) else { continue };
+                    early = im;
+                    &early
+                }
+            };
+            if im.trait_name.as_deref() != Some(tr) {
+                continue;
+            }
+            let (Some(self_ty), Some(patterns)) = (im.self_ty, &im.trait_args) else { continue };
+            let mut patterns = patterns.clone();
+            if self.fill_trait_type_defaults(tr, self_ty, &mut patterns).is_err() || patterns.len() != args.len() {
+                continue;
+            }
+            let mut solved = vec![None; im.ngen];
+            if !self.const_impl_self_fits(self_ty, ty, &mut solved)
+                || !patterns.iter().zip(&args).all(|(&p, &a)| crate::traits::mtch(self, p, a, &mut solved, false, 0))
+                || solved.iter().enumerate().any(|(i, t)| t.is_some_and(Ty::is_unsized) && !im.maybe_unsized.contains(&i))
+            {
+                continue;
+            }
+            let decl = self.const_generics.get(&index);
+            if solved.iter().any(Option::is_none) {
+                self.solve_const_impl(ty, tr, &args, decl, &mut solved);
+            }
+            let value_ty = decl.and_then(|d| d.value_ty).map(|t| self.partial_subst(t, &solved))
+                .or(Some(self.consts[index as usize].ty)).filter(|&t| known(t));
+            let named: Vec<&String> = match (decl, self.early_trait_consts.get(&index)) {
+                (Some(d), _) => d.params.iter().collect(),
+                (None, Some(d)) => d.generics.iter().map(|(name, _)| name).collect(),
+                (None, None) => vec![],
+            };
+            if named.iter().zip(&solved).any(|(name, t)| t.is_none() && names_word(&self.consts[index as usize].expr, name)) {
+                return None;
+            }
+            let params = named.into_iter().zip(solved).filter_map(|(name, t)| Some((name.clone(), t?))).collect();
+            return Some(TraitConst { index, self_ty: ty, value_ty, params: bind(params), tr: tr.to_string() });
+        }
+        self.default_trait_const(ty, tr, member, bind(names.iter().cloned().zip(args.iter().copied()).collect()))
+    }
+
+    /// The parameters of the impl that gives ty the trait which its bounds alone tell, `T` of `impl<F: FnOnce() -> T, T> Tr for F`
+    fn solve_const_impl(&self, ty: Ty, tr: &str, args: &[Ty], decl: Option<&GenericConst>, solved: &mut Vec<Option<Ty>>) {
+        if let Some((_, found)) = self.tdb.select(self, ty, tr, Some(args)) && found.len() == solved.len() {
+            for (to, from) in solved.iter_mut().zip(found) {
+                *to = to.or(from);
+            }
+        }
+        if let (Some((params, ret)), Ty::Fn(f)) = (decl.and_then(|decl| decl.fn_bound.as_ref()), ty) && params.len() == f.params.len() {
+            let mut found = solved.clone();
+            if params.iter().zip(&f.params).all(|(&pat, &arg)| self.match_ty_exact(pat, arg, &mut found)) && self.match_ty_exact(*ret, f.ret, &mut found) {
+                *solved = found;
+            }
+        }
+    }
+
+    /// The trait's default of the constant tr::member, with the parameters given
+    fn default_trait_const(&self, ty: Ty, tr: &str, member: &str, params: Vec<(String, Ty)>) -> Option<TraitConst> {
+        let name = format!("{tr}::{member}");
+        let &index = self.const_index.get(&name)?;
+        if self.consts[index as usize].expr.trim().is_empty() {
+            return None;
+        }
+        let mut found = TraitConst { index, self_ty: ty, value_ty: None, params, tr: tr.to_string() };
+        found.value_ty = self.trait_const_types.get(&name)
+            .and_then(|t| self.resolve_trait_body_type(t, tr, &self.trait_const_env(&found), self.edition).ok())
+            .filter(|&t| !self.has_param(t) && !self.holds_placeholder(t, 0));
+        Some(found)
+    }
+
+    /// trait_const of a trait without parameters and a type with a name, which const_index has by both names: for a
+    /// use that needs the value where only the path is known (`static X: u8 = <S as Tr>::D`, a promoted `&T::C`)
+    fn named_trait_const(&self, ty: Ty, tr: &str, member: &str) -> Option<TraitConst> {
+        if self.has_param(ty) || self.holds_placeholder(ty, 0) || self.is_unnamed_type(ty) || !self.trait_parameters(tr).is_empty()
+            || !self.trait_const_types.contains_key(&format!("{tr}::{member}"))
+        {
+            return None;
+        }
+        let owner = match ty {
+            Ty::Struct(sid) => self.structs[self.base_of(sid) as usize].name.clone(),
+            ty => self.tn(ty),
+        };
+        let Some(&index) = self.const_index.get(&format!("{owner} as {tr}::{member}")) else {
+            // (a blanket impl's is another constant than the default)
+            let blanket = self.const_by_last.get(member).into_iter().flatten().any(|index| self.blanket_consts.get(index).is_some_and(|b| b.0 == tr));
+            return if blanket || !self.implements(ty, tr) { None } else { self.default_trait_const(ty, tr, member, vec![]) };
+        };
+        if self.const_group.contains_key(&index) {
+            return None;
+        }
+        let Some(decl) = self.const_generics.get(&index) else {
+            let value_ty = Some(self.consts[index as usize].ty).filter(|&t| !self.has_param(t));
+            return Some(TraitConst { index, self_ty: ty, value_ty, params: vec![], tr: tr.to_string() });
+        };
+        let mut solved = vec![None; decl.params.len()];
+        if !self.match_ty_exact(decl.self_ty, ty, &mut solved) {
+            return None;
+        }
+        let value_ty = Some(decl.value_ty.map_or(self.consts[index as usize].ty, |t| self.partial_subst(t, &solved))).filter(|&t| !self.has_param(t));
+        let params = decl.params.iter().zip(solved).filter_map(|(name, t)| Some((name.clone(), t?))).collect();
+        Some(TraitConst { index, self_ty: ty, value_ty, params, tr: tr.to_string() })
+    }
+
+    /// What the names in the constant's initializer are
+    pub fn trait_const_env(&self, c: &TraitConst) -> TyEnv {
+        TyEnv { self_sid: if let Ty::Struct(sid) = c.self_ty { Some(sid) } else { None }, params: c.params.clone(), self_ty: Some(c.self_ty) }
+    }
+
+    /// The constant's initializer. An item of the trait's that it names by Self (`Self::C`, `Self::Out`) is written with
+    /// the trait and its arguments, `<Self as Tr<A>>::C`: Self may have another impl of the trait
+    pub fn trait_const_source(&self, c: &TraitConst) -> String {
+        let source = &self.consts[c.index as usize].expr;
+        if !names_word(source, "Self") {
+            return source.clone();
+        }
+        let count = self.trait_parameters(&c.tr).len();
+        let args = (0..count).map(trait_arg_name).collect::<Vec<_>>();
+        crate::parse::rewrite_tokens(source, &mut |k, toks| {
+            // (`::` is two joint `:` tokens)
+            if toks[k].text != "Self" || k > 0 && toks[k - 1].text == "<" && toks.get(k + 1).is_some_and(|t| t.text == "as")
+                || !(toks.get(k + 1).is_some_and(|t| t.text == ":" && t.joint) && toks.get(k + 2).is_some_and(|t| t.text == ":"))
+            {
+                return None;
+            }
+            let item = &toks.get(k + 3)?.text;
+            if self.trait_const_types.contains_key(&format!("{}::{item}", c.tr)) || self.assoc_bounds.contains_key(&(c.tr.clone(), item.clone())) {
+                return Some(format!("<Self as {}<{}>>", c.tr, args.join(", ")));
+            }
+            // (a supertrait's with parameters, `trait Sub<X>: Tr<X>`)
+            let given: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.param_trait_consts.iter().filter(|(_, names)| names.contains(item))
+                .find_map(|(tr, _)| Some(format!("<Self as {}>", self.super_written(&c.tr, &given, tr)?)))
+        }).unwrap_or_else(|| source.clone())
+    }
+
+    /// A constant's initializer with the trait written at each constant that a bound of its impl (or trait) gives: `T::C` of
+    /// `impl<T: Tr<u8>> Un for W<T>` as `<T as Tr<u8>>::C`, where a trait with parameters declares one of the name. T may
+    /// have other impls of Tr, and the fn that uses the constant has other bounds. None where there is none
+    #[cold]
+    #[inline(never)]
+    fn bound_consts_written(&self, source: &str, owner: &Owner, sums: &[Summary]) -> Option<String> {
+        let named = |name: &str| -> Vec<String> {
+            owner.generics.iter().filter(|(param, _)| param == name && !(owner.is_trait && name == "Self")).flat_map(|(_, bounds)| bounds)
+                .chain(owner.preds.iter().filter(|(subject, _, _)| matches!(subject, TySyn::Named(n) if n == name)).flat_map(|(_, _, bounds)| bounds))
+                .cloned().collect()
+        };
+        // (`T::A` of a bound that names a trait which declares the type, `trait Has<Y> { type A: Tr<Y>; }` with its arguments)
+        let projected = |name: &str, item: &str| -> Vec<String> {
+            let mut found: Vec<String> = owner.preds.iter().filter(|(subject, _, _)| matches!(subject, TySyn::Assoc(base, leaf)
+                if matches!(&**base, TySyn::Named(n) if n == name) && crate::ast_types::split_trait_assoc(leaf).0 == item))
+                .flat_map(|(_, _, bounds)| bounds).cloned().collect();
+            for ((tr, _), declared) in self.assoc_bounds.iter().filter(|((_, n), _)| n == item) {
+                let bounds = owner.generics.iter().filter(|(param, _)| param == name).flat_map(|(_, bounds)| bounds);
+                let Some(written) = bounds.filter_map(|bound| self.bound_as_trait(bound, tr, name)).next() else { continue };
+                let arguments = written_type_args(written.split_once('<').map_or("", |(_, inner)| inner.trim_end().strip_suffix('>').unwrap_or(inner)));
+                let names: Vec<&String> = sums.iter().find(|sm| sm.trait_decl.as_ref() == Some(tr)).into_iter().flat_map(|sm| &sm.trait_generics)
+                    .map(|(name, _)| name).filter(|name| !name.starts_with('#')).collect();
+                found.extend(declared.iter().map(|bound| crate::parse::rewrite_tokens(bound, &mut |k, toks| {
+                    let i = names.iter().position(|name| **name == toks[k].text)?;
+                    arguments.get(i).map(|a| a.to_string())
+                }).unwrap_or_else(|| bound.clone())));
+            }
+            found
+        };
+        crate::parse::rewrite_tokens(source, &mut |k, toks| {
+            let text = |i: usize| toks.get(i).map(|t| t.text.as_str());
+            // (`::` is two joint `:` tokens)
+            let colons = |i: usize| text(i) == Some(":") && toks[i].joint && text(i + 1) == Some(":");
+            let after = |i: usize| i > 1 && colons(i - 2);
+            let name = toks[k].text.as_str();
+            if colons(k + 1) && !after(k) {
+                let written = self.bound_const_trait(&named(name), text(k + 3)?, name)?;
+                return Some(format!("<{name} as {written}>"));
+            }
+            // (`<T>::C`, `<T::A>::C`)
+            if text(k + 1) != Some(">") || !colons(k + 2) {
+                return None;
+            }
+            let member = text(k + 4)?;
+            let start = |i: usize| i > 0 && text(i - 1) == Some("<") && !after(i - 1) && !(i > 1 && toks[i - 2].kind == crate::parse::TokKind::Ident);
+            let written = if start(k) {
+                self.bound_const_trait(&named(name), member, name)
+            } else if after(k) && k > 2 && start(k - 3) {
+                self.bound_const_trait(&projected(text(k - 3)?, name), member, &format!("{}::{name}", text(k - 3)?))
+            } else {
+                None
+            }?;
+            Some(format!("{name} as {written}"))
+        })
+    }
+
+    /// The trait tr as the bound on the type `subject` writes it with its arguments, itself or by a supertrait. None where
+    /// the bound is not of it
+    fn bound_as_trait(&self, bound: &str, tr: &str, subject: &str) -> Option<String> {
+        let (head, arguments) = bound.split_once('<').unwrap_or((bound, ""));
+        let head = head.trim().path_tail().unwrap_or(head.trim());
+        let arguments = written_type_args(arguments.trim_end().strip_suffix('>').unwrap_or(arguments));
+        if head == tr {
+            return Some(if arguments.is_empty() { tr.to_string() } else { format!("{tr}<{}>", arguments.join(", ")) });
+        }
+        self.trait_or_super(head, tr).then(|| self.super_written_of(head, &arguments, tr, Some(subject)).unwrap_or_else(|| tr.to_string()))
+    }
+
+    /// The trait that one of the bounds on the type `subject` gives the constant member by, as written with its arguments.
+    /// None where they give it by two
+    fn bound_const_trait(&self, bounds: &[String], member: &str, subject: &str) -> Option<String> {
+        if !self.is_param_trait_const(member) {
+            return None;
+        }
+        let mut found: Option<String> = None;
+        for tr in self.trait_const_types.keys().filter_map(|name| name.rsplit_once("::").filter(|(_, last)| *last == member)).map(|(tr, _)| tr) {
+            for written in bounds.iter().filter_map(|bound| self.bound_as_trait(bound, tr, subject)) {
+                if found.as_ref().is_some_and(|other| *other != written) {
+                    return None;
+                }
+                found = Some(written);
+            }
+        }
+        found
+    }
+
+    /// trait_const_source with the types themselves in place of Self and the parameters, to be read outside the impl. None
+    /// where one is not written as a type is
+    pub fn trait_const_closed(&self, c: &TraitConst) -> Option<String> {
+        let source = self.trait_const_source(c);
+        let written = |ty: Ty| match ty.const_argument_bits() {
+            Some(bits) => Some(bits.to_string()),
+            None => {
+                let text = format!("<{}>", self.tn(ty));
+                // (`<S>::C` is parsed as the path `S::C`)
+                let q = match crate::parse::parse_expr(&format!("{text}::C")).ok()? {
+                    crate::parse::Expr::Path(Some(q), _) => *q,
+                    crate::parse::Expr::Path(None, mut p) => {
+                        p.segs.pop();
+                        crate::parse::Ty::Path(None, p)
+                    }
+                    _ => return None,
+                };
+                let read = self.resolve_env(&crate::ast_types::tysyn(&q, None).ok()?, &TyEnv::default()).ok()?;
+                (read == ty).then_some(text)
+            }
+        };
+        let mut failed = false;
+        let closed = crate::parse::rewrite_tokens(&source, &mut |k, toks| {
+            if k > 0 && (toks[k - 1].text == "." || toks[k - 1].text == ":" && k > 1 && toks[k - 2].text == ":" && toks[k - 2].joint) {
+                return None;
+            }
+            let name = toks[k].text.as_str();
+            let ty = if name == "Self" { c.self_ty } else { c.params.iter().find(|(param, _)| param == name)?.1 };
+            let Some(text) = written(ty) else {
+                failed = true;
+                return None;
+            };
+            let path = toks.get(k + 1).is_some_and(|t| t.text == ":" && t.joint) && toks.get(k + 2).is_some_and(|t| t.text == ":");
+            Some(if path || ty.const_argument_bits().is_some() { text } else { text[1..text.len() - 1].to_string() })
+        });
+        if failed { None } else { Some(closed.unwrap_or(source)) }
+    }
+
+    /// Whether the constant that trait_const found has a value for each type: the trait's default, or one of an impl with
+    /// parameters
+    pub fn trait_const_is_generic(&self, c: &TraitConst) -> bool {
+        self.trait_const_types.contains_key(&self.consts[c.index as usize].name)
+            || c.params.iter().any(|(name, _)| !name.starts_with(TRAIT_ARG))
+    }
+
+    /// The value of an integer constant that trait_const found
+    pub fn trait_const_int(&self, c: &TraitConst, depth: u32) -> R<(i128, Option<It>)> {
+        if depth > 64 {
+            return Err(format!("cycle while evaluating constant `{}`", self.consts[c.index as usize].name));
+        }
+        let expr = crate::parse::parse_expr(&self.trait_const_source(c))?;
+        let declared = c.value_ty.and_then(It::of_ty);
+        let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&self.trait_const_env(c)))?;
+        Ok(match declared {
+            Some(ty) => (ty.wrap(value), Some(ty)),
+            None => (value, inferred),
+        })
+    }
+
+    /// trait_const of the path `q::p` in the fn root: `<T as Tr<A>>::C`, `Self::C` in a default fn of the trait, or `T::C`
+    /// of a type parameter whose bound names the trait
+    #[inline]
+    pub fn trait_const_of_path(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path, env: &TyEnv, root: Option<u32>) -> Option<TraitConst> {
+        if self.param_trait_consts.is_empty() || p.segs.len() + usize::from(q.is_some()) < 2
+            || !self.is_param_trait_const(&p.segs[p.segs.len() - 1].name)
+        {
+            return None;
+        }
+        self.trait_const_at_path(q, p, env, root, false)
+    }
+
+    /// trait_const_of_path of any trait and type: for a use that cannot read the constant by its name
+    pub fn any_trait_const_of_path(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path, env: &TyEnv, root: Option<u32>) -> Option<TraitConst> {
+        if p.segs.len() + usize::from(q.is_some()) < 2 || !self.const_by_last.contains_key(&p.segs[p.segs.len() - 1].name) {
+            return None;
+        }
+        self.trait_const_at_path(q, p, env, root, true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trait_const_at_path(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path, env: &TyEnv, root: Option<u32>, any: bool) -> Option<TraitConst> {
+        let of_self = TySyn::Named("Self".into());
+        if let (Some(q), [member]) = (q, p.segs.as_slice()) {
+            let ty = self.resolve_env(&crate::ast_types::tysyn(q, Some(&of_self)).ok()?, env).ok()?;
+            return self.trait_const_of_type(ty, &member.name, any).or_else(|| self.trait_const_of_pred(ty, &member.name, env, root, any))
+                .or_else(|| self.trait_const_of_projection(ty, q, &member.name, env, root, any));
+        }
+        let [.., owner, member] = p.segs.as_slice() else { return None };
+        if !member.args.is_empty() || member.fn_args.is_some() || owner.fn_args.is_some() {
+            return None;
+        }
+        if let Some(q) = q {
+            if !any && !self.param_trait_consts.contains_key(&owner.name) {
+                return None;
+            }
+            // (`<T as Tr<_>>::C`: as `T::C`, where that is the trait's)
+            if !owner.args.is_empty() && owner.args.iter().all(|a| matches!(a, crate::parse::GArg::Ty(crate::parse::Ty::Infer))) {
+                let named = match q {
+                    crate::parse::Ty::Path(None, of) if of.segs.len() == 1 => of.segs.first(),
+                    _ => None,
+                };
+                let bare = crate::parse::Path { segs: named.into_iter().chain([member]).cloned().collect(), ..p.clone() };
+                return self.trait_const_at_path(if named.is_some() { None } else { Some(q) }, &bare, env, root, any)
+                    .filter(|constant| constant.tr == owner.name);
+            }
+            let ty = self.resolve_env(&crate::ast_types::tysyn(q, Some(&of_self)).ok()?, env).ok()?;
+            return self.trait_const(ty, &owner.name, &self.segment_args(owner, env)?, &member.name, any);
+        }
+        if p.global || p.segs.len() != 2 {
+            return None;
+        }
+        let sig = root.and_then(|root| self.sigs.get(root as usize));
+        let Some(sig) = sig.filter(|sig| owner.args.is_empty()
+            && if owner.name == "Self" { sig.trait_of.is_some() } else { sig.generics.iter().any(|(name, _)| *name == owner.name) })
+        else {
+            let written = crate::parse::Ty::Path(None, crate::parse::Path { segs: vec![owner.clone()], ..p.clone() });
+            let ty = self.resolve_env(&crate::ast_types::tysyn(&written, Some(&of_self)).ok()?, env).ok()?;
+            return self.trait_const_of_type(ty, &member.name, any).or_else(|| self.trait_const_of_pred(ty, &member.name, env, root, any));
+        };
+        if owner.name == "Self" {
+            let tr = sig.trait_of.as_deref()?;
+            let bound = match self.trait_params.get(tr) {
+                Some(params) => format!("{tr}<{}>", params.join(", ")),
+                None => tr.to_string(),
+            };
+            return self.trait_const_of_bound(env.self_ty?, &bound, &member.name, env, any);
+        }
+        let ty = env.params.iter().find(|(name, _)| *name == owner.name)?.1;
+        let (_, bounds) = sig.generics.iter().find(|(name, _)| *name == owner.name)?;
+        let mut found: Option<TraitConst> = None;
+        for bound in bounds {
+            if let Some(one) = self.trait_const_of_bound(ty, bound, &member.name, env, any) {
+                if found.as_ref().is_some_and(|f| f.index != one.index || f.params != one.params) {
+                    return None;
+                }
+                found = Some(one);
+            }
+        }
+        found
+    }
+
+    /// The constant `ty::member` that the declaration of the associated type q gives ty, `<T::A>::C` of a `T: Has` with
+    /// `trait Has { type A: Tr<u8>; }`
+    fn trait_const_of_projection(&self, ty: Ty, q: &crate::parse::Ty, member: &str, env: &TyEnv, root: Option<u32>, any: bool) -> Option<TraitConst> {
+        let crate::parse::Ty::Path(None, of) = q else { return None };
+        let ([owner, item], sig) = (of.segs.as_slice(), self.sigs.get(root? as usize)?) else { return None };
+        let own;
+        let (owner_ty, bounds) = if owner.name == "Self" {
+            let tr = sig.trait_of.as_deref()?;
+            own = [match self.trait_params.get(tr) {
+                Some(params) => format!("{tr}<{}>", params.join(", ")),
+                None => tr.to_string(),
+            }];
+            (env.self_ty?, &own[..])
+        } else {
+            let (_, bounds) = sig.generics.iter().find(|(name, _)| *name == owner.name)?;
+            (env.params.iter().find(|(name, _)| *name == owner.name)?.1, bounds.as_slice())
+        };
+        // (by the bound's trait or a supertrait of it that declares the type)
+        self.assoc_bounds.iter().filter(|((_, name), _)| *name == item.name).find_map(|((tr, _), declared)| {
+            let written = bounds.iter().find_map(|bound| self.bound_as_trait(bound, tr, &owner.name))?;
+            let (_, args) = crate::ast_summary::bound_args(&written)?;
+            let args = args.iter().map(|a| self.resolve_env(a, env).ok()).collect::<Option<Vec<_>>>()?;
+            let names = self.trait_params.get(tr).map_or(&[][..], Vec::as_slice);
+            let env = TyEnv { self_sid: None, self_ty: Some(owner_ty), params: names.iter().cloned().zip(args).collect() };
+            declared.iter().find_map(|bound| self.trait_const_of_bound(ty, bound, member, &env, any))
+        })
+    }
+
+    /// The constant `ty::member` that a where clause of the fn root gives ty, `where S: Tr<X>`
+    fn trait_const_of_pred(&self, ty: Ty, member: &str, env: &TyEnv, root: Option<u32>, any: bool) -> Option<TraitConst> {
+        let preds = self.fn_preds.get(&root?)?;
+        let sig = self.sigs.get(root? as usize)?;
+        let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let types: Vec<Ty> = names.iter().map(|name| env.params.iter().find(|(n, _)| n == name).map(|&(_, t)| t)).collect::<Option<_>>()?;
+        let mut found = preds.iter().filter(|(subject, qualifier, _)| self.pred_subject(subject, qualifier, sig, &names, &types) == Some(ty))
+            .flat_map(|(_, _, bounds)| bounds).filter_map(|bound| self.trait_const_of_bound(ty, bound, member, env, any));
+        let first = found.next()?;
+        found.all(|other| other.index == first.index && other.params == first.params).then_some(first)
+    }
+
+    /// The constant `ty::member` that ty has by its one impl of a trait with parameters. None where ty has it itself
+    fn trait_const_of_type(&self, ty: Ty, member: &str, any: bool) -> Option<TraitConst> {
+        if self.has_param(ty) || self.const_index.get(&format!("{}::{member}", self.tn(ty)))
+            .is_some_and(|index| self.const_impls.get(index).is_none_or(|im| im.trait_name.is_none()))
+        {
+            return if any && !self.is_unnamed_type(ty) { self.named_const_of_type(ty, member) } else { None };
+        }
+        let mut found = None;
+        for tr in self.param_trait_consts.iter().filter(|(_, names)| names.iter().any(|n| n == member)).map(|(tr, _)| tr) {
+            if self.trait_parameters(tr).is_empty() {
+                if self.is_unnamed_type(ty) && self.tdb.clauses.get(tr).into_iter().flatten().any(|clause| {
+                    clause.self_ty.is_some_and(|of| crate::traits::mtch(self, of, ty, &mut vec![None; clause.n], false, 0))
+                }) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(self.trait_const(ty, tr, &[], member, false)?);
+                }
+                continue;
+            }
+            for (of, args, count) in self.impl_targs.get(tr).into_iter().flatten() {
+                let mut solved = vec![None; *count];
+                if !crate::traits::mtch(self, *of, ty, &mut solved, false, 0) {
+                    continue;
+                }
+                self.solve_impl_arguments(tr, *of, args, &mut solved, 0);
+                let args: Vec<_> = args.iter().map(|&a| self.partial_subst(a, &solved)).collect();
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(self.trait_const(ty, tr, &args, member, false)?);
+            }
+        }
+        if found.is_none() && any && !self.is_unnamed_type(ty) {
+            return self.named_const_of_type(ty, member);
+        }
+        found
+    }
+
+    /// The parameters of the impl of tr for `of` that the one impl of a bound tells, `X` of `impl<T: Tr<X>, X> Tr<X> for &T`
+    /// and `&S`
+    fn solve_impl_arguments(&self, tr: &str, of: Ty, args: &[Ty], solved: &mut Vec<Option<Ty>>, depth: u32) {
+        if depth > 16 || !args.iter().any(|&a| self.has_param(self.partial_subst(a, solved))) {
+            return;
+        }
+        let Some(clause) = self.tdb.clauses.get(tr).into_iter().flatten()
+            .find(|clause| clause.n == solved.len() && clause.self_ty == Some(of) && clause.args.as_deref() == Some(args))
+        else { return };
+        for pred in &clause.body {
+            let (subject, Some(patterns)) = (self.partial_subst(pred.ty, solved), &pred.args) else { continue };
+            if self.has_param(subject) || !patterns.iter().any(|&a| self.has_param(self.partial_subst(a, solved))) {
+                continue;
+            }
+            let mut fit = self.impl_targs.get(&pred.tr).into_iter().flatten().filter_map(|(of, args, count)| {
+                let mut inner = vec![None; *count];
+                crate::traits::mtch(self, *of, subject, &mut inner, false, 0).then_some((of, args, inner))
+            });
+            if let (Some((of, args, mut inner)), None) = (fit.next(), fit.next()) {
+                self.solve_impl_arguments(&pred.tr, *of, args, &mut inner, depth + 1);
+                for (&pattern, &arg) in patterns.iter().zip(args) {
+                    let arg = self.partial_subst(arg, &inner);
+                    if !self.has_param(arg) {
+                        crate::traits::mtch(self, pattern, arg, solved, false, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether more than one impl of the trait tr with parameters gives ty the constant member, of a type that does not
+    /// tell them apart, and ty has none of the name itself
+    pub fn trait_const_is_ambiguous(&self, ty: Ty, tr: &str, member: &str) -> bool {
+        self.param_trait_consts.get(tr).is_some_and(|names| names.iter().any(|n| n == member))
+            && !self.trait_const_type_tells(tr, member)
+            && self.impl_targs.get(tr).into_iter().flatten()
+                .filter(|(of, _, count)| crate::traits::mtch(self, *of, ty, &mut vec![None; *count], false, 0)).count() > 1
+            && self.const_index.get(&format!("{}::{member}", self.tn(ty))).is_none_or(|index| self.const_impls.contains_key(index))
+    }
+
+    /// Whether the type of the trait's constant names a parameter of the trait (or is not known), which the type a use
+    /// expects can then decide
+    pub fn trait_const_type_tells(&self, tr: &str, member: &str) -> bool {
+        let names: Vec<&str> = self.trait_parameters(tr).iter().map(String::as_str).chain(["Self"]).collect();
+        self.trait_const_types.get(&format!("{tr}::{member}"))
+            .is_none_or(|t| self.resolve_g(t, &names).is_ok_and(|t| self.has_param(t)))
+    }
+
+    /// The arguments of the trait that a constant trait_const found is of
+    pub fn trait_const_args(&self, c: &TraitConst) -> Vec<Ty> {
+        (0..self.trait_parameters(&c.tr).len())
+            .filter_map(|i| c.params.iter().find(|(name, _)| *name == trait_arg_name(i)).map(|&(_, t)| t)).collect()
+    }
+
+    /// The constant `ty::member` that a type with a name has by the one trait that gives it one. None where ty has it
+    /// itself
+    fn named_const_of_type(&self, ty: Ty, member: &str) -> Option<TraitConst> {
+        let mut traits = self.trait_const_types.keys().filter_map(|name| name.rsplit_once("::").filter(|(_, last)| *last == member))
+            .filter(|(tr, _)| self.implements(ty, tr));
+        let (tr, _) = traits.next()?;
+        if traits.next().is_some() {
+            return None;
+        }
+        let owner = match ty {
+            Ty::Struct(sid) => self.structs[self.base_of(sid) as usize].name.clone(),
+            ty => self.tn(ty),
+        };
+        if self.const_index.get(&format!("{owner}::{member}")) != self.const_index.get(&format!("{owner} as {tr}::{member}")) {
+            return None;
+        }
+        self.named_trait_const(ty, tr, member)
+    }
+
+    /// Whether the type has no name of a definition: a reference, pointer, `Box`, tuple, array, slice, object or `str`.
+    /// Its impls' constants have no name of their own in const_index
+    pub fn is_unnamed_type(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_) | Ty::Box(_) | Ty::Array(..) | Ty::Slice(_) | Ty::Dyn(_) | Ty::Str | Ty::Unit | Ty::Never => true,
+            Ty::Struct(sid) => self.is_tuple(sid),
+            _ => false,
+        }
+    }
+
+    /// The type and const arguments a path's segment writes
+    pub fn segment_args(&self, segment: &crate::parse::Seg, env: &TyEnv) -> Option<Vec<Ty>> {
+        use crate::parse::GArg;
+        let of_self = TySyn::Named("Self".into());
+        segment.args.iter().filter(|a| !matches!(a, GArg::Lifetime(_) | GArg::Bind(..))).map(|a| match a {
+            GArg::Ty(t) => self.resolve_env(&crate::ast_types::tysyn(t, Some(&of_self)).ok()?, env).ok(),
+            GArg::Const(e) => self.resolve_env(&crate::ast_types::const_arg_syn(e).ok()?, env).ok(),
+            _ => None,
+        }).collect()
+    }
+
+    /// The arguments with which a bound names the trait tr, itself or by a supertrait, over the parameters `names`
+    pub fn bound_names_trait(&self, bound: &str, tr: &str, names: &[&str], subject: Option<&str>) -> Option<Vec<Ty>> {
+        let (head, arguments) = bound.split_once('<').unwrap_or((bound, ""));
+        let head = head.trim().path_tail().unwrap_or(head.trim());
+        let above;
+        let bound = if head == tr {
+            bound
+        } else {
+            above = self.super_written_of(head, &written_type_args(arguments.trim_end().strip_suffix('>').unwrap_or(arguments)), tr, subject)?;
+            &above
+        };
+        crate::ast_summary::bound_args(bound)?.1.iter().map(|a| self.resolve_g(a, names).ok()).collect()
+    }
+
+    /// The arguments with which the bounds of a type parameter name the trait tr, themselves or by a supertrait
+    pub fn trait_args_of_bounds(&self, bounds: &[String], tr: &str, env: &TyEnv, subject: &str) -> Option<Vec<Ty>> {
+        bounds.iter().find_map(|bound| {
+            let (head, inner) = bound.split_once('<').unwrap_or((bound, ""));
+            let head = head.trim().path_tail().unwrap_or(head.trim());
+            let above;
+            let bound = if head == tr {
+                bound.as_str()
+            } else {
+                above = self.super_written_of(head, &written_type_args(inner.trim_end().strip_suffix('>').unwrap_or(inner)), tr, Some(subject))?;
+                &above
+            };
+            crate::ast_summary::bound_args(bound)?.1.iter().map(|a| self.resolve_env(a, env).ok()).collect()
+        })
+    }
+
+    /// `T::m` in the fn root, as `<T as Tr<A>>::m`: by the one trait of the program's with parameters that a bound of T
+    /// (or a supertrait of it) gives a fn m, with the arguments it has there. `Self::m` too, in a trait's own fns. None
+    /// for other paths, and where the bounds have the fn by more than one trait or with other arguments
+    #[inline]
+    pub fn qualified_bound_path(&self, p: &crate::parse::Path, root: u32) -> Option<crate::parse::Expr> {
+        let [owner, member] = p.segs.as_slice() else { return None };
+        if p.global || !owner.args.is_empty() || self.user_traits.is_empty() {
+            return None;
+        }
+        let sig = self.sigs.get(root as usize)?;
+        let bounds = match sig.generics.iter().find(|(name, _)| *name == owner.name) {
+            Some((_, bounds)) if owner.name != "Self" => &bounds[..],
+            _ if owner.name == "Self" && sig.trait_of.is_some() => &[],
+            _ => return None,
+        };
+        self.bound_path_of(sig, bounds, owner, member, p.pos)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bound_path_of(&self, sig: &FnSig, bounds: &[String], owner: &crate::parse::Seg, member: &crate::parse::Seg, pos: crate::parse::Pos)
+        -> Option<crate::parse::Expr>
+    {
+        use crate::parse::{Expr, GArg};
+        let own;
+        let bounds = match sig.trait_of.as_deref() {
+            Some(tr) if owner.name == "Self" => {
+                own = [format!("{tr}<{}>", self.trait_parameters(tr).join(", "))];
+                &own[..]
+            }
+            _ => bounds,
+        };
+        let mut found: Option<(&str, String)> = None;
+        let declaring = self.fns_named(&member.name)?.iter().filter_map(|&id| self.sigs[id as usize].trait_of.as_deref());
+        for tr in declaring {
+            for bound in bounds {
+                let (head, arguments) = bound.split_once('<').unwrap_or((bound, ""));
+                let head = head.trim().path_tail().unwrap_or(head.trim());
+                let written = if head == tr {
+                    bound.clone()
+                } else if self.trait_leads_to(head, tr) {
+                    let arguments = written_type_args(arguments.trim_end().strip_suffix('>').unwrap_or(arguments));
+                    match self.super_written_of(head, &arguments, tr, Some(&owner.name)) {
+                        Some(written) => written,
+                        None if self.trait_parameters(tr).is_empty() => tr.to_string(),
+                        None => return None,
+                    }
+                } else {
+                    continue;
+                };
+                if found.as_ref().is_some_and(|f| f.0 != tr || f.1 != written) {
+                    return None;
+                }
+                found = Some((tr, written));
+            }
+        }
+        let (tr, written) = found?;
+        if !self.user_traits.contains(tr) || self.trait_parameters(tr).is_empty() {
+            return None;
+        }
+        let Expr::Path(q, mut path) = crate::parse::parse_expr_at(&format!("<{} as {written}>::{}", owner.name, member.name), pos).ok()? else { return None };
+        path.pos = pos;
+        let [.., of_trait, last] = path.segs.as_mut_slice() else { return None };
+        of_trait.args.retain(|a| matches!(a, GArg::Ty(_) | GArg::Const(_)));
+        *last = member.clone();
+        Some(Expr::Path(q, path))
+    }
+
+    /// The fn that a path names as a value, where its trait is one of the program's with parameters, and what the fn's
+    /// own parameters are: `<S as Tr<A>>::m`, `T::m` and `Self::m` by the bounds of the name in the fn root, `Tr::<A>::m`
+    /// where given, the parameters of the fn asked for, has Self in it. That of the impl for these arguments, or the
+    /// trait's default where the impl leaves it out (not what another impl of the trait for the type has)
+    #[cold]
+    #[inline(never)]
+    pub fn trait_fn_of_path(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path, env: &TyEnv, root: u32, given: Option<&[Ty]>)
+        -> Option<(u32, Vec<Option<Ty>>)>
+    {
+        let [.., owner, member] = p.segs.as_slice() else { return None };
+        let has_parameters = |tr: &str| self.user_traits.contains(tr) && !self.trait_parameters(tr).is_empty();
+        let named = |id: u32| self.names[id as usize].path_tail().is_some_and(|n| n.split('#').next() == Some(&member.name));
+        let declaration = |tr: &str| self.traits.get(tr)?.iter().copied().find(|&id| named(id));
+        let own;
+        let (tr, subject, mut args) = if has_parameters(&owner.name) {
+            let subject = match q {
+                Some(q) => self.resolve_env(&crate::ast_types::tysyn(q, Some(&TySyn::Named("Self".into()))).ok()?, env).ok()?,
+                None => {
+                    let sig = &self.sigs[declaration(&owner.name)? as usize];
+                    let mut solution = vec![None; sig.generics.len()];
+                    for (&want, &got) in sig.params.iter().zip(given?) {
+                        self.match_ty(want, got, &mut solution);
+                    }
+                    solution.first().copied().flatten()?
+                }
+            };
+            (owner.name.as_str(), subject, self.segment_args(owner, env)?)
+        } else if q.is_none() && p.segs.len() == 2 {
+            let sig = self.sigs.get(root as usize)?;
+            let (subject, bounds) = if owner.name == "Self" {
+                let tr = sig.trait_of.as_deref()?;
+                own = [format!("{tr}<{}>", self.trait_parameters(tr).join(", "))];
+                (env.self_ty?, &own[..])
+            } else {
+                let (_, bounds) = sig.generics.iter().find(|(name, _)| *name == owner.name)?;
+                (env.params.iter().find(|(name, _)| *name == owner.name)?.1, &bounds[..])
+            };
+            self.fns_named(&member.name)?.iter().filter_map(|&id| self.sigs[id as usize].trait_of.as_deref()).filter(|tr| has_parameters(tr))
+                .find_map(|tr| Some((tr, subject, self.trait_args_of_bounds(bounds, tr, env, &owner.name)?)))?
+        } else {
+            return None;
+        };
+        self.fill_trait_type_defaults(tr, subject, &mut args).ok()?;
+        if args.len() != self.trait_parameters(tr).len() || std::iter::once(&subject).chain(&args).any(|&t| self.has_param(t)) {
+            return None;
+        }
+        if let Some((id, mut solution)) = self.impl_method_for(subject, tr, &args, &member.name) {
+            solution.resize(self.sigs[id as usize].generics.len(), None);
+            return Some((id, solution));
+        }
+        // (an impl the solver has not told apart: as without this)
+        let of_impl = |id: &u32| self.sigs[*id as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr);
+        let abstract_subject = self.holds_placeholder(subject, 0);
+        let implemented = |name: &str| self.fns_named(name).is_some_and(|ids| ids.iter().any(of_impl));
+        if !abstract_subject && self.tdb.select(self, subject, tr, Some(&args)).is_none()
+            && (implemented(&member.name) || !self.ref_impls.is_empty() && implemented(&format!("__ref_{}", member.name)))
+        {
+            return None;
+        }
+        let id = declaration(tr).filter(|&id| abstract_subject || self.sigs[id as usize].has_body)?;
+        let mut solution: Vec<_> = std::iter::once(subject).chain(args).map(Some).collect();
+        solution.resize(self.sigs[id as usize].generics.len(), None);
+        Some((id, solution))
+    }
+
+    /// The constant that the trait of a bound, or one of its supertraits, gives ty
+    fn trait_const_of_bound(&self, ty: Ty, bound: &str, member: &str, env: &TyEnv, any: bool) -> Option<TraitConst> {
+        let of = |bound: &str| {
+            let (tr, args) = crate::ast_summary::bound_args(bound)?;
+            let own;
+            let env = if names_word(bound, "__Subject") {
+                own = TyEnv { params: env.params.iter().cloned().chain([("__Subject".to_string(), ty)]).collect(), ..env.clone() };
+                &own
+            } else {
+                env
+            };
+            let args = args.iter().map(|a| self.resolve_env(a, env).ok()).collect::<Option<Vec<_>>>()?;
+            self.trait_const(ty, &tr, &args, member, any)
+        };
+        let (head, inner) = bound.split_once('<').unwrap_or((bound, ""));
+        let head = head.trim().path_tail().unwrap_or(head.trim());
+        if self.param_trait_consts.get(head).is_some_and(|names| names.iter().any(|n| n == member))
+            || any && self.trait_const_types.contains_key(&format!("{head}::{member}"))
+        {
+            return of(bound);
+        }
+        let args = written_type_args(inner.trim_end().strip_suffix('>').unwrap_or(inner));
+        let listed = self.param_trait_consts.iter().filter(|(_, names)| names.iter().any(|n| n == member)).find_map(|(tr, _)| {
+            if self.trait_parameters(tr).is_empty() {
+                return self.bound_implies(bound, &[tr], false, 0).then(|| self.trait_const(ty, tr, &[], member, any))?;
+            }
+            of(&self.super_written_of(head, &args, tr, Some("__Subject"))?)
+        });
+        if listed.is_some() || !any {
+            return listed;
+        }
+        self.trait_const_types.keys().filter_map(|name| name.rsplit_once("::").filter(|(_, last)| *last == member)).find_map(|(tr, _)| {
+            (self.trait_parameters(tr).is_empty() && self.bound_implies(bound, &[tr], false, 0)).then(|| self.named_trait_const(ty, tr, member))?
+        })
     }
 
     /// Of the consts of ci's group (const_groups), the one of the impl a use names: by the self type t (an exact match
@@ -35520,16 +36542,30 @@ impl Program {
     /// u64>`, `PartialEq < Foo >` of `trait Root: Mid<Foo>` with `trait Mid<T>: PartialEq<T>`. None when no supertrait
     /// on the way writes arguments, or one names a parameter no argument is given for, or one trait names dn twice
     pub fn super_written(&self, tr: &str, args: &[&str], dn: &str) -> Option<String> {
+        self.super_written_in(tr, args, dn, false)
+    }
+
+    /// super_written: with `only`, None where the supertraits give dn with other arguments too, on another way (`trait
+    /// Child<I>: Mid<I> + Consumer<u16>` with `trait Mid<I>: Consumer<I>`)
+    fn super_written_in(&self, tr: &str, args: &[&str], dn: &str, only: bool) -> Option<String> {
         if self.trait_super_args.is_empty() {
             return None;
         }
+        let mut found: Option<String> = None;
         let mut todo: Vec<(&str, Vec<String>)> = vec![(tr, args.iter().map(|a| a.to_string()).collect())];
-        let mut seen = Vec::<&str>::new();
+        let mut seen = Vec::<(&str, Vec<String>)>::new();
         while let Some((t, targs)) = todo.pop() {
-            if seen.contains(&t) || seen.len() > 16 {
+            if let Some((_, other)) = seen.iter().find(|s| s.0 == t) {
+                // (a trait on the way, reached twice with two sets of arguments)
+                if only && *other != targs && self.trait_leads_to(t, dn) {
+                    return None;
+                }
                 continue;
             }
-            seen.push(t);
+            if seen.len() > 16 {
+                continue;
+            }
+            seen.push((t, if only { targs.clone() } else { vec![] }));
             let mut written = vec![];
             if let Some((tps, sups)) = self.trait_super_args.get(t) {
                 // (a supertrait's text, the trait's parameters replaced by its arguments)
@@ -35551,7 +36587,14 @@ impl Program {
                     return None;
                 }
                 if let Some(s) = sups.iter().find(named) {
-                    return subst(s);
+                    let given = subst(s);
+                    if !only {
+                        return given;
+                    }
+                    if given.is_none() || found.is_some() && found != given {
+                        return None;
+                    }
+                    found = given;
                 }
                 // (a deeper trait takes the arguments it is written with here)
                 for s in sups {
@@ -35577,7 +36620,7 @@ impl Program {
                 todo.push((x.as_str(), first.unwrap_or_default()));
             }
         }
-        None
+        found
     }
 
     /// Whether trait tr names dn among its supertraits, or among theirs (super_written's walk, without arguments)

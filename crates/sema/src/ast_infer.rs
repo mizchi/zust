@@ -6328,6 +6328,17 @@ impl Inf<'_> {
             Expr::Index(base, ix, _) => self.index(base, ix),
             Expr::For(_, p, it, body) => self.for_loop(p, it, body),
             Expr::Block(_, _, b) => self.block_expected(b, self.aggregate_var(e)),
+            // (a constant of a trait with parameters, `<S as Tr<A>>::C`)
+            Expr::Path(q, p) if let Some(ty) = self.prog.trait_const_of_path(q.as_deref(), p, self.env, self.body_root()).and_then(|c| c.value_ty) => {
+                self.known(ty)
+            }
+            // (and of a projection, `<T::A>::C`)
+            Expr::Path(q @ Some(owner), p)
+                if matches!(&**owner, PTy::Path(None, owner) if owner.segs.len() > 1)
+                    && let Some(ty) = self.prog.any_trait_const_of_path(q.as_deref(), p, self.env, self.body_root()).and_then(|c| c.value_ty) =>
+            {
+                self.known(ty)
+            }
             // (`T::BYTES` with T a type parameter: the type the impls' `BYTES` all have, `cur.add(2 * V::BYTES)`)
             Expr::Path(None, p)
                 if p.segs.len() == 2 && (self.env.params.iter().any(|(g, _)| *g == p.segs[0].name) || p.segs[0].name == "Self") && self.prog.const_by_last.contains_key(&p.segs[1].name)
@@ -6927,7 +6938,9 @@ impl Inf<'_> {
                     } else if let Some(call) = self.bound_call(sp.at, e)
                         // (a trait with arguments, of a parameter the receiver's written type names: its bound's
                         // arguments choose the impl, below, but where an impl for a reference may be the one)
+                        // (nor of a trait of one impl, which leaves them open)
                         && (call.bound.is_none() || self.prog.has_reference_method(name)
+                            || self.prog.impl_targs.get(&call.tr).is_none_or(|impls| impls.len() == 1)
                             || !matches!(self.gen_ty(recv, 0).map(Self::strip_refs_ty), Some(Ty::Param(_))))
                     {
                         if !self.prog.user_traits.contains(&call.tr) {
@@ -8356,6 +8369,12 @@ impl Inf<'_> {
             Expr::Path(_, path) => self.call_place(path.pos),
             _ => None,
         };
+        // (`T::m(..)` of `T: Tr<A>`: `<T as Tr<A>>::m(..)`)
+        if let Expr::Path(None, path) = f && path.segs.len() == 2 && !self.env.params.is_empty()
+            && let Some(qualified) = self.body_root().and_then(|root| self.prog.qualified_bound_path(path, root))
+        {
+            return self.call(&qualified, args, expected);
+        }
         if matches!(f, Expr::Call(..)) && let Some(hint) = self.invoked_factory(f, args) {
             self.record_opaque_call_types(hint);
         }
@@ -9371,7 +9390,8 @@ impl Inf<'_> {
                     let arguments = args.iter().map(|a| self.expr(a)).collect();
                     return self.apply(Some(id), arguments, 0);
                 }
-                if let (Some(d), false) = (decl, tseg.args.is_empty()) {
+                let defaulted = self.prog.has_trait_type_defaults(&tseg.name) && self.prog.user_traits.contains(&tseg.name);
+                if let (Some(d), false) = (decl, tseg.args.is_empty() && !defaulted) {
                     let sig = &self.prog.sigs[d as usize];
                     let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
                     let known = |t: Ty| !self.prog.has_param(t);
@@ -9387,7 +9407,18 @@ impl Inf<'_> {
                             *x = Some(t);
                         }
                     }
-                    if sol.iter().skip(1).any(|x| x.is_some()) && sig.params.len() == args.len() {
+                    // (the defaults of the parameters that are not written)
+                    if defaulted && let Some(subject) = sol.first().copied().flatten()
+                        && let given = tseg.args.iter().filter(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))).count()
+                        && let Some(mut all) = sol.get(1..=given).and_then(|known| known.iter().copied().collect::<Option<Vec<_>>>())
+                        && self.prog.fill_trait_type_defaults(&tseg.name, subject, &mut all).is_ok()
+                    {
+                        sol.iter_mut().skip(1).zip(all).for_each(|(x, t)| *x = Some(t));
+                    }
+                    // (also where only const arguments are written, for a result that names no parameter)
+                    if (sol.iter().skip(1).any(|x| x.is_some()) || sol.first().is_some_and(Option::is_some) && !self.prog.has_param(sig.ret))
+                        && sig.params.len() == args.len()
+                    {
                         let (ps, ret) = (sig.params.clone(), sig.ret);
                         // (Self's associated types of the impl these trait arguments select, where they are all known,
                         //  in the parameters as in the result)
@@ -9404,6 +9435,16 @@ impl Inf<'_> {
                             None => prog.partial_subst(t, &sol),
                         };
                         let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
+                        // (the fn's own parameters that the result names are open: `let (xs, ys) = <K as Tr<u8>>::items(x)`
+                        //  of a `fn items<T>(..) -> (&[T], ..)` has the T that the uses of xs tell)
+                        if all.is_some() && mseg.args.is_empty() && (count..sol.len()).any(|i| prog.names_param(ret, i as u8)) {
+                            let mut vars = vec![None; sol.len()];
+                            for (a, pt) in avs.into_iter().zip(ps) {
+                                let param = self.known_g(subst(pt), &mut vars);
+                                self.unify(a, param);
+                            }
+                            return self.known_g(subst(ret), &mut vars);
+                        }
                         for (a, pt) in avs.into_iter().zip(ps) {
                             let pt = subst(pt);
                             if !prog.has_param(pt) {
@@ -11744,7 +11785,8 @@ impl Inf<'_> {
         let ty = self.resolve(receiver)?;
         if let Some(bound) = &call.bound {
             // (the trait's own declaration, at the bound's arguments)
-            let arguments = prog.bound_arguments(self.body_root()?, bound, &self.env.params)?;
+            let mut arguments = prog.bound_arguments(self.body_root()?, bound, &self.env.params)?;
+            prog.fill_trait_type_defaults(tr, ty, &mut arguments).ok()?;
             let own = prog.trait_ngen.get(tr).copied().unwrap_or(1);
             if arguments.len() + 1 != own { return None; }
             // (or the method of the one impl for them, whose result is not a projection of Self: several impls for Self may

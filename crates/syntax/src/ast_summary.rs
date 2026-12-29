@@ -7433,7 +7433,10 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
             let hidden: Vec<&str> = o.generics.iter().map(|g| g.0.as_str()).collect();
             let self_ty = if hidden.is_empty() { Some(&o.self_ty) } else { None };
             let hidden = if self_ty.is_some() { hidden } else { std::iter::once("Self").chain(hidden).collect() };
-            let identity = format!("{:?} {:?}", o.self_ty, o.impl_trait).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            // (and its arguments: `impl Tr<u8> for S` and `impl Tr<u16> for S`)
+            let arguments = if o.trait_args.is_empty() { String::new() } else { format!("{:?}", o.trait_args) };
+            let identity = format!("{:?} {:?}{arguments}", o.self_ty, o.impl_trait).bytes()
+                .fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             initializer_callbacks(&format!("{}${n}${identity:x}", o.base), &item.init_text, sm, self_ty, &hidden)
         }
         Some(o) if matches!(t, PTy::Fn(..)) => {

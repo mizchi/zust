@@ -727,6 +727,10 @@ fn encode_blob_with(b: &Blob, prog: &Program, out: &mut Vec<u8>, put: impl Fn(&m
             for &(l, s) in &rg.known {
                 out.extend_from_slice(&[l, s]);
             }
+            put_uv(out, rg.open.len() as u64);
+            for &(l, s) in &rg.open {
+                out.extend_from_slice(&[l, s]);
+            }
             put_uv(out, rg.lts.len() as u64);
             for (n, c) in &rg.lts {
                 put_bytes(out, n.as_bytes());
@@ -784,6 +788,9 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
         }
         for _ in 0..r.uv()? {
             rg.known.push((r.u8()?, r.u8()?));
+        }
+        for _ in 0..r.uv()? {
+            rg.open.push((r.u8()?, r.u8()?));
         }
         for _ in 0..r.uv()? {
             let n = get_name(r)?.to_string();

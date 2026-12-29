@@ -1830,7 +1830,7 @@ impl Cx<'_> {
             && self.prog.impl_sized_args_fit(id, &solution)
     }
 
-    fn bind_impl_targs(&self, id: u32, patterns: &[Ty], actual: &[Ty], solution: &mut [Option<Ty>]) -> bool {
+    pub(crate) fn bind_impl_targs(&self, id: u32, patterns: &[Ty], actual: &[Ty], solution: &mut [Option<Ty>]) -> bool {
         // A bound can spell a trailing argument that the impl leaves at
         // its default. Compare that default in the impl's parameter space.
         let mut expanded;
@@ -3463,10 +3463,6 @@ impl Cx<'_> {
         // (the generic body's call of a bound's method: not the instance's type's own method of the name)
         if self.user_code && self.explicit_trait.is_none() && !self.env.params.is_empty() && self.prog.bound_call_of(method, &self.env.params, Some(self.root))
             && let Some(call) = self.bound_call(msp.at, e)
-            // (a trait with arguments, of a parameter the receiver's written type names: its bound's arguments choose the
-            // impl, below, but where an impl for a reference may be the one)
-            && (call.bound.is_none() || self.prog.has_reference_method(method)
-                || !matches!(self.gen_ty(recv, 0).map(|t| self.strip_refs(t)), Some(Ty::Param(_))))
         {
             if !self.prog.user_traits.contains(&call.tr) {
                 if self.std_bound_beside_namesake(recv, method, &call) {
@@ -14042,15 +14038,29 @@ impl Cx<'_> {
                         continue;
                     }
                     for cb in bs {
-                        let Some((n, ys)) = crate::ast_summary::bound_args(cb) else { continue };
-                        let direct = caller == st && n == tr && ys.len() == want.len();
+                        let Some((mut n, mut ys)) = crate::ast_summary::bound_args(cb) else { continue };
+                        // (Self of a fn of the trait `trait Sub<X>: Tr<X>` itself: `Self: Sub<X>`, so `Self: Tr<X>`)
+                        let own = index == 0 && ys.is_empty() && self.prog.sigs[self.root as usize].trait_of.as_ref() == Some(&n);
+                        let parameters = if own { self.prog.trait_parameters(&n) } else { &[] };
+                        if own {
+                            ys = parameters.iter().map(|name| crate::types::TySyn::Named(name.clone())).collect();
+                        }
+                        if caller == st && n != tr && self.prog.trait_supers.contains_key(&n) {
+                            let written = own.then(|| format!("{n}<{}>", parameters.join(", ")));
+                            if let Some(args) = self.prog.inherited_bound_args(written.as_deref().unwrap_or(cb), &n, &tr) {
+                                (n, ys) = (tr.clone(), args);
+                            }
+                        }
+                        let defaults = ys.len() < want.len() && self.prog.has_trait_type_defaults(&tr);
+                        let direct = caller == st && n == tr && (ys.len() == want.len() || defaults);
                         let forwards = (caller != st || n != tr) && self.prog.tdb.clauses.get(&tr).is_some_and(|clauses| {
                             clauses.iter().any(|clause| clause.body.iter().any(|pred| pred.tr == n && pred.args.is_some()))
                         });
                         if (direct || forwards)
-                            && let Some(args) = ys.iter().map(|y| {
+                            && let Some(mut args) = ys.iter().map(|y| {
                                 self.prog.resolve_env_bound_type(y, cg, &self.env).ok()
                             }).collect::<Option<Vec<Ty>>>()
+                            && (!direct || !defaults || self.prog.fill_trait_type_defaults(&tr, st, &mut args).is_ok() && args.len() == want.len())
                         {
                             if direct {
                                 cands.push(args);
@@ -14242,7 +14252,15 @@ impl Cx<'_> {
         let ty = self.prog.subst(ty, &types);
         let mut assumptions = Vec::new();
         self.caller_pred_targs(&path.name, ty, args.len(), &names, &types, &mut assumptions);
-        if !assumptions.contains(&args) && self.prog.tdb.holds_with(self.prog, ty, &path.name, args) == crate::traits::Ans::No {
+        // (what the parameter's own bounds, and their supertraits, give)
+        let by_bound = || {
+            let PTy::Path(None, subject) = subject else { return false };
+            let Some((name, bounds)) = ident_of(subject).and_then(|name| caller.generics.iter().find(|(n, _)| n == name)) else { return false };
+            bounds.iter().any(|bound| self.prog.bound_names_trait(bound, &path.name, &names, Some(name)).is_some_and(|given| {
+                given.len() == args.len() && given.iter().zip(&args).all(|(&g, &a)| self.prog.subst(g, &types) == a)
+            }))
+        };
+        if !assumptions.contains(&args) && !by_bound() && self.prog.tdb.holds_with(self.prog, ty, &path.name, args) == crate::traits::Ans::No {
             let trait_path = crate::parse::Path { call_origin: None, global: false, segs: vec![path.clone()], pos };
             let subject = crate::parse::ty_text(subject);
             let bound = crate::parse::path_text(&trait_path);
@@ -23767,6 +23785,10 @@ impl Cx<'_> {
     }
 
     pub(crate) fn builtin_ufcs(&self, q: &crate::parse::Ty, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
+        // (the fn pointer that a constant of a trait's impl holds, `(<[u8; 2]>::CALL)(1)`, is no method)
+        if self.prog.trait_const_of_path(Some(q), p, &self.env, self.bounds_root()).is_some() {
+            return None;
+        }
         // (`<[u8]>::get_unchecked(s, ..mid)` / `<str>::len(s)`: an inherent method of a slice, array or `str` by its
         // path, which no impl of the program's gives: the method call on the first argument as a `&Q`, as above
         // (zerocopy's `SplitByteSlice for &[u8]`))

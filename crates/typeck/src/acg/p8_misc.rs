@@ -1456,6 +1456,7 @@ impl Cx<'_> {
         {
             return err(path.pos, "multiple applicable items in scope (E0034)");
         }
+        self.check_const_path(p)?;
         let saved = std::mem::replace(&mut self.const_initializer, true);
         let r = self.const_value_in(p, ci, hint);
         self.const_initializer = saved;
@@ -1557,7 +1558,13 @@ impl Cx<'_> {
         }
         let prog = self.prog;
         let c = &prog.consts[ci as usize];
-        let (mut t, src) = (c.ty, c.expr.clone());
+        let (mut t, mut src) = (c.ty, c.expr.clone());
+        // (of a trait with parameters: the constant of the impl for these arguments, or the trait's default for them)
+        let of_trait = self.trait_const_at(p).filter(|of_trait| of_trait.index == ci);
+        if let Some(of_trait) = &of_trait {
+            t = of_trait.value_ty.unwrap_or(t);
+            src = prog.trait_const_source(of_trait);
+        }
         if matches!(t, Ty::Fn(_)) && prog.has_param(t)
             && c.name.rsplit_once("::").is_some_and(|(tr, _)| prog.trait_decls.contains(tr))
         {
@@ -1570,7 +1577,7 @@ impl Cx<'_> {
         if !prog.const_regions.is_empty() { self.rg_const_regions(p, ci, t); }
         if matches!(t, Ty::Ref(false, Ty::Struct(_) | Ty::Dyn(_)))
             && !has_hole(prog, t) && !prog.has_param(t)
-            && !prog.const_generics.contains_key(&ci)
+            && !prog.const_generics.contains_key(&ci) && of_trait.is_none()
             && let Ok(data) = crate::ast_consteval::eval_promoted_src(prog, &src, t)
         {
             // Loading a shared constant reference must keep its pointee out of the stack frame.
@@ -1581,8 +1588,8 @@ impl Cx<'_> {
         }
         // Integer consts are folded (`u8::MAX.ilog10() as usize + 1` is not computed at every use). The evaluation is typed, so `!` is also
         // at the type's width (`!0u8` is 255). Out-of-range results (u128 bit patterns) and expressions that cannot be evaluated are computed at run time
-        if t.is_int() && !prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params) {
-            match prog.const_int(&c.name, 0) {
+        if t.is_int() && (of_trait.is_some() || !prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params)) {
+            match of_trait.as_ref().map_or_else(|| prog.const_int(&c.name, 0), |of_trait| prog.trait_const_int(of_trait, 0).map(|(value, _)| value)) {
                 Ok(v) => {
                     let (lo, hi) = (crate::program::prim_assoc_const(t, "MIN").unwrap_or(0), crate::program::prim_assoc_const(t, "MAX").unwrap_or(0));
                     let in_range = if t == Ty::U128 { v >= 0 } else { lo <= v && v <= hi };
@@ -1592,7 +1599,12 @@ impl Cx<'_> {
                 }
                 // (an overflow is the constant's error at compile time, as rustc's E0080: not a wrap or a panic at run
                 // time)
-                Err(e) if crate::program::const_eval_err(&e) => return Err(format!("{}:1: in constant `{}`: {e}", SP.line, c.name)),
+                // (a trait's default, or an impl's for its parameters, has a value for each type: only a build needs it)
+                Err(e) if crate::program::const_eval_err(&e)
+                    && !(self.inl.check_only && of_trait.as_ref().is_some_and(|of_trait| prog.trait_const_is_generic(of_trait))) =>
+                {
+                    return Err(format!("{}:1: in constant `{}`: {e}", SP.line, c.name));
+                }
                 Err(_) => {}
             }
         }
@@ -1633,7 +1645,10 @@ impl Cx<'_> {
             Expr::Path(None, path) => prog.path_self(path, &this.env),
             _ => None,
         };
-        let inst = self.generic_const_inst(p, ci, hint);
+        let inst = match of_trait {
+            Some(of_trait) => Some((of_trait.self_ty, Some(t), of_trait.params)),
+            None => self.generic_const_inst(p, ci, hint),
+        };
         // Different instances of a generic associated constant can refer to each other without forming a cycle.
         thread_local! {
             static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>, Vec<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };

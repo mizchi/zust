@@ -28471,6 +28471,7 @@ fn a_from_bound_between_two_std_types_is_std_s() {
         ("VecDeque<u8>", "Vec<u8>"), ("BTreeMap<u8, u8>", "[(u8, u8); 2]"), ("Option<u8>", "u8"), ("std::cell::RefCell<String>", "String"),
         ("usize", "NonZero<usize>"), ("u32", "std::net::Ipv4Addr"), ("(u8, u8)", "[u8; 2]"), ("[u8; 2]", "(u8, u8)"), ("u64", "u32"),
         ("String", "&'static String"), ("String", "&'static mut str"), ("[u8; 12]", "(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)"),
+        ("(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)", "[u8; 12]"),
     ] {
         let errors = check(to, from);
         assert!(errors.is_empty(), "{to}: From<{from}> {errors:?}");
@@ -28556,4 +28557,91 @@ fn receivers_of_reference_impls_by_scope_and_behind_a_box() {
     assert!(errors.is_empty(), "{errors:?}");
     let errors = check(2021, array);
     assert!(errors.len() == 1 && errors[0].msg.contains("no method named `clone`"), "{errors:?}");
+}
+
+/// A path of a constant of a trait: the type has it by an impl or a bound (E0277, E0599), and by one of them only (E0283)
+#[test]
+fn a_path_of_a_trait_constant_names_one_that_the_type_has() {
+    let check = |body: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "trait Tr<X> {{ const C: usize; const D: usize = Self::C + 1; }}\ntrait Un {{ const K: usize; }}\nstruct S; struct G<T>(T);\n\
+             impl Tr<u8> for S {{ const C: usize = 1; }}\nimpl Tr<bool> for S {{ const C: usize = 2; }}\nimpl Tr<u8> for u16 {{ const C: usize = 3; }}\n\
+             impl<T: Copy> Tr<T> for G<T> {{ const C: usize = 4; }}\nimpl Un for S {{ const K: usize = 5; }}\nimpl Un for (u8,) {{ const K: usize = 6; }}\n\
+             impl<T: Copy> Un for &T {{ const K: usize = 7; }}\ntrait Has {{ type A: Tr<u8>; }}\nimpl Has for S {{ type A = S; }}\n\
+             mod m {{ pub trait V<X> {{ const Q: usize; }} impl V<u8> for super::S {{ const Q: usize = 7; }} }}\n{body}\n"
+        ))
+    };
+    for body in [
+        "fn main() { let _ = [<S as Tr<u8>>::C, <S as Tr<bool>>::D, u16::C, u16::D, <u16 as Tr<_>>::C, <G<u8> as Tr<u8>>::C, G::<bool>::C]; }",
+        "fn main() { let _ = [S::K, <(u8,)>::K, <(u8,) as Un>::K, <&u8 as Un>::K, <&&u8>::K, <S as m::V<u8>>::Q]; }",
+        "fn f<T: Tr<X>, X>() -> [usize; 3] { [T::C, <T as Tr<X>>::D, <T as Tr<_>>::C] } fn main() { f::<S, bool>(); f::<S, u8>(); }",
+        "fn f<X>() -> [usize; 2] where S: Tr<X> { [S::C, <S as Tr<X>>::D] } fn main() { f::<bool>(); f::<u8>(); }",
+        "fn f<T: Tr<u8> + Tr<bool>>() -> [usize; 2] { [<T as Tr<u8>>::C, <T as Tr<bool>>::C] } fn main() { f::<S>(); }",
+        "fn f<H: Has>() -> [usize; 2] { [<H::A>::C, <H::A as Tr<u8>>::C] } fn main() { f::<S>(); }",
+        "trait Go<X>: Tr<X> { fn go() -> [usize; 2] { [Self::C, <Self as Tr<X>>::D] } } impl Go<u8> for S {} fn main() { <S as Go<u8>>::go(); }",
+        "trait Go: Has { fn go() -> usize { <Self::A>::C } } impl Go for S {} fn main() { <S as Go>::go(); }",
+        "struct W<T>(T); impl<X, T: Tr<X>> Tr<X> for W<T> { const C: usize = 1; } fn f<X>() -> usize where S: Tr<X> { <W<S> as Tr<X>>::C } fn main() { f::<u8>(); }",
+        // (an initializer's names are the impl's, whatever the fn that uses the constant declares)
+        "struct W<T>(T); impl<T: Tr<u8>> Un for W<T> { const K: usize = T::C; } fn f<T>() -> usize where W<T>: Un { <W<T>>::K } fn main() { f::<S>(); }",
+        "struct W<T>(T); impl<T: Tr<u8>> W<T> { const J: usize = T::C + <T>::D; } fn f<X: Tr<u8>, T>() -> usize { <W<X>>::J } fn main() { f::<S, u8>(); }",
+    ] {
+        let errors = check(body);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    for (body, code) in [
+        ("fn main() { let _ = <S as Tr<u16>>::C; }", "(E0277)"),
+        ("fn main() { let _ = <(u16,) as Un>::K; }", "(E0277)"),
+        ("fn main() { let _ = <&String as Un>::K; }", "(E0277)"),
+        ("fn main() { let _ = <G<String> as Tr<String>>::C; }", "(E0277)"),
+        ("fn f<X>() -> usize { <S as Tr<X>>::C } fn main() { f::<bool>(); }", "(E0277)"),
+        ("fn main() { let _ = S::C; }", "(E0283)"),
+        ("fn main() { let _ = <S as Tr<_>>::C; }", "(E0283)"),
+        ("fn f<T: Tr<u8> + Tr<bool>>() -> usize { T::C } fn main() { f::<S>(); }", "(E0283)"),
+        ("fn main() { let _ = G::<String>::C; }", "(E0599)"),
+        ("fn f<T>() -> usize { T::C } fn main() { f::<S>(); }", "(E0599)"),
+        ("fn main() { let _ = <(u16,)>::K; }", "(E0599)"),
+        ("fn main() { let _ = &<&[u8]>::D; }", "(E0599)"),
+        ("fn main() { let _ = <Box<S>>::C; }", "(E0599)"),
+        ("trait Uo { const K: usize; } impl Uo for (u8,) { const K: usize = 7; } fn main() { let _ = <(u8,)>::K; }", "(E0034)"),
+    ] {
+        let errors = check(body);
+        assert!(errors.len() == 1 && errors[0].line == 14 && errors[0].msg.contains(code), "{body} {errors:?}");
+    }
+}
+
+/// A check after one that was saved sees that an impl or a bound which gave a path its constant is gone
+#[test]
+fn a_saved_check_sees_the_changed_impls_of_a_trait_constant() {
+    let source = |impls: &str, bound: &str| format!(
+        "trait Tr<X> {{ const C: usize; }}\nstruct S;\nimpl Tr<u8> for S {{ const C: usize = 1; }}\n{impls}\n\
+         fn a() -> usize {{ <S as Tr<u16>>::C }}\nfn b() -> usize {{ S::C }}\nfn g<T: {bound}>() -> usize {{ T::C }}\nfn main() {{ a(); b(); g::<S>(); }}\n");
+    let other = "impl Tr<u16> for S { const C: usize = 2; }";
+    let mut session = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() });
+    for (impls, bound, codes) in [
+        ("", "Tr<u8>", vec![(5, "(E0277)")]), (other, "Tr<u8>", vec![(6, "(E0283)")]), ("", "Sized", vec![(5, "(E0277)"), (7, "(E0599)")]),
+        ("", "Tr<u8>", vec![(5, "(E0277)")]),
+    ] {
+        let errors = session.check(&source(impls, bound));
+        assert!(errors.len() == codes.len() && codes.iter().all(|(line, code)| errors.iter().any(|e| e.line == *line && e.msg.contains(code))),
+            "{impls} {bound} {errors:?}");
+    }
+}
+
+/// A generic fn that calls another with a type of the program whose trait also has a blanket impl of more bounds
+/// (`impl<A: Base + Map, F: FnMut(&A::W) -> bool> Match<A> for F` beside `impl<A: Base> Match<A> for No`): the bound is
+/// the first impl's, by whatever path the callee calls the method
+#[test]
+fn a_bounds_method_by_path_is_not_a_blanket_impls_of_more_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "pub trait Base { type Id: Copy; }\npub trait Map: Base { type W; }\npub struct No;\n\
+                 pub trait Match<A: Base, B: Base> { const K: u8; fn on() -> bool; fn me(&mut self, a: &A, id: B::Id) -> bool; }\n\
+                 impl<A: Base, B: Base> Match<A, B> for No { const K: u8 = 1; fn on() -> bool { false } fn me(&mut self, _: &A, _: B::Id) -> bool { true } }\n\
+                 impl<A: Base + Map, B: Base + Map, F: FnMut(&A::W, &B::W) -> bool> Match<A, B> for F { const K: u8 = 2; fn on() -> bool { true } fn me(&mut self, _: &A, _: B::Id) -> bool { false } }\n";
+    for (body, value) in [("n.me(a, b) && !N::on()", "bool"), ("N::me(n, a, b)", "bool"), ("<N as Match<A, B>>::me(n, a, b)", "bool"), ("N::K", "u8"), ("<N as Match<A, B>>::K", "u8")] {
+        let src = format!("{table}fn g<A: Base, B: Base, N: Match<A, B>>(n: &mut N, a: &A, b: B::Id) -> {value} {{ {body} }}\n\
+                           pub fn f<A: Base, B: Base>(a: &A, b: B::Id) -> {value} {{ g::<A, B, No>(&mut No, a, b) }}\n\
+                           pub fn h<A: Base + Map, B: Base + Map, F: FnMut(&A::W, &B::W) -> bool>(mut f: F, a: &A, b: B::Id) -> {value} {{ g::<A, B, F>(&mut f, a, b) }}\nfn main() {{}}\n");
+        let errors = check(&src);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
 }

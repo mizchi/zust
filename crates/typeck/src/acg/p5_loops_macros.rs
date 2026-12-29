@@ -5341,6 +5341,15 @@ impl Cx<'_> {
         self.fn_value_with_owner(e, id, expected, None)
     }
 
+    /// Program::trait_fn_of_path, where a fn pointer of the type expected may be asked for
+    fn path_trait_fn(&self, q: Option<&crate::parse::Ty>, p: &Path, expected: Option<Ty>) -> Option<(u32, Vec<Option<Ty>>)> {
+        let given = match expected {
+            Some(Ty::Fn(f)) => Some(f.params.as_slice()),
+            _ => None,
+        };
+        self.prog.trait_fn_of_path(q, p, &self.env, self.root, given)
+    }
+
     fn fn_value_with_owner(&mut self, e: &Expr, id: u32, expected: Option<Ty>, owner: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
         // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
@@ -5416,6 +5425,9 @@ impl Cx<'_> {
             Some((pattern, _)) => self.prog.alias_inherent_fn(id, pattern).map_err(|e| self.at(p.pos, e))?.unwrap_or(id),
             None => id,
         };
+        // (of a trait with parameters: the impl's for the arguments the path gives the trait, and its parameters)
+        let of_trait = if alias_owner.is_none() && p.segs.len() >= 2 { self.path_trait_fn(q.as_deref(), p, expected) } else { None };
+        let id = of_trait.as_ref().map_or(id, |found| found.0);
         let sig0 = self.prog.sigs[id as usize].clone();
         let last = p.segs.last().unwrap();
         let tf: Option<&[GArg]> = if last.args.is_empty() { None } else { Some(&last.args[..]) };
@@ -5431,6 +5443,11 @@ impl Cx<'_> {
             let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
             if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_owner_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
+            }
+        }
+        if let Some((_, arguments)) = of_trait {
+            for (slot, argument) in sol.iter_mut().zip(arguments).filter(|(slot, _)| slot.is_none()) {
+                *slot = argument;
             }
         }
         // (an impl's method through its self type, `<Box<Num> as Parse>::parse` of `impl<T: Parse> Parse for Box<T>`:
@@ -5474,6 +5491,25 @@ impl Cx<'_> {
                     {
                         return err(p.pos, "the callable does not implement the specified trait arguments (E0277)");
                     }
+                }
+                // (nor where the path's arguments were taken for the impl's parameters first: `F: Fn(A)` of a `fn(u8)`
+                // with A = u16)
+                let names: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
+                let other = sig0.generics.iter().zip(&sol).any(|((_, bounds), ty)| {
+                    let Some(Ty::Fn(f)) = ty else { return false };
+                    bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b)).any(|(_, params, _)| {
+                        params.len() == f.params.len() && params.iter().zip(&f.params).any(|(param, &given)| {
+                            self.prog.resolve_g(param, &names).is_ok_and(|asked| {
+                                let asked = self.prog.partial_subst(asked, &sol);
+                                asked != given && ![asked, given].iter().any(|&t| {
+                                    self.prog.has_param(t) || self.prog.mentions_assoc(t) || self.prog.names_placeholder(t, 0)
+                                })
+                            })
+                        })
+                    })
+                });
+                if other {
+                    return err(p.pos, "the callable does not implement the specified trait arguments (E0277)");
                 }
             }
         }
@@ -5921,6 +5957,10 @@ impl Cx<'_> {
         if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
             self.rg_qpath_obligation(e);
         }
+        if let Some(constant) = self.trait_const_at(e) {
+            return self.const_value(e, constant.index, _expected);
+        }
+        self.check_const_path(e)?;
         // `<u64 as Integer>::MAX_STR_LEN`: the impl's associated const `u64::MAX_STR_LEN`
         if let (Some(q), Some(last)) = (q, p.segs.last()) {
             if let Ok(t) = self.parse_ty(q) {
@@ -6193,7 +6233,7 @@ impl Cx<'_> {
                 return self.expr(ne, _expected);
             }
         }
-        let item = self.fn_item(e);
+        let item = self.fn_item(e).or_else(|| if p.segs.len() >= 2 { Some(self.path_trait_fn(q.as_deref(), p, _expected)?.0) } else { None });
         // The standard Default for a sized Box<T> can share its lookup name with an impl for Box<Dst>.
         // Use the expected Box type before trying to solve the unrelated impl's parameters.
         if q.is_none() && let [owner, member] = p.segs.as_slice()
@@ -6843,8 +6883,190 @@ impl Cx<'_> {
             && self.prog.const_by_last.contains_key(&member.name)).then_some((owner, assoc, member))
     }
 
+    /// The fn whose bounds the names in the body have. None in a constant's initializer, where they are its impl's
+    pub(crate) fn bounds_root(&self) -> Option<u32> {
+        (self.const_depth == 0).then_some(self.root)
+    }
+
+    /// The constant of a trait with parameters that the path e names (Program::trait_const)
+    #[inline]
+    pub(crate) fn trait_const_at(&self, e: &Expr) -> Option<crate::program::TraitConst> {
+        let Expr::Path(q, p) = e else { return None };
+        self.prog.trait_const_of_path(q.as_deref(), p, &self.env, self.bounds_root())
+    }
+
+    /// check_trait_const_path of a path that can name a constant of a type. Not in a constant's initializer, which is
+    /// lowered in each fn that uses it: the fn's bounds are not its own
+    pub(crate) fn check_const_path(&self, e: &Expr) -> R<()> {
+        if self.user_code && self.const_depth == 0 && let Expr::Path(q, p) = e && p.segs.len() + usize::from(q.is_some()) > 1
+            && self.prog.const_by_last.contains_key(&p.segs[p.segs.len() - 1].name)
+        {
+            return self.check_trait_const_path(q.as_deref(), p);
+        }
+        Ok(())
+    }
+
+    /// The path `q::p` of a constant that a trait declares: the type has it by an impl, or in a generic body by a bound
+    /// of the fn (E0277 of `<S as Tr<u16>>::C`, E0599 of `T::C`), and by one impl only (E0283 of `S::C`)
+    #[cold]
+    #[inline(never)]
+    fn check_trait_const_path(&self, q: Option<&crate::parse::Ty>, p: &Path) -> R<()> {
+        use crate::traits::Ans;
+        let prog = self.prog;
+        let [.., member] = p.segs.as_slice() else { return Ok(()) };
+        let open = |t: Ty| prog.has_param(t) || has_hole(prog, t);
+        let ambiguous = |ty: Ty| {
+            err(p.pos, format!("type annotations needed: `{}` has more than one constant `{}` of a trait (E0283)", prog.tn(ty), member.name))
+        };
+        let sig = &prog.sigs[self.root as usize];
+        let of_self = |q: &crate::parse::Ty| matches!(q, crate::parse::Ty::Path(None, p) if ident_of(p) == Some("Self"));
+        if let (Some(q), [tr, _]) = (q, p.segs.as_slice()) {
+            if !prog.tdb.user.contains(&tr.name) || !prog.trait_const_types.contains_key(&format!("{}::{}", tr.name, member.name)) {
+                return Ok(());
+            }
+            let Ok(ty) = self.parse_ty(q) else { return Ok(()) };
+            let inferred = |a: &GArg| matches!(a, GArg::Ty(crate::parse::Ty::Infer));
+            if !tr.args.is_empty() && tr.args.iter().all(inferred) && !open(ty) && !prog.holds_placeholder(ty, 0)
+                && prog.trait_const_is_ambiguous(ty, &tr.name, &member.name) && !self.bounds_give_trait(ty, &tr.name, None)
+            {
+                return ambiguous(ty);
+            }
+            let Some(mut args) = prog.segment_args(tr, &self.env) else { return Ok(()) };
+            if prog.fill_trait_type_defaults(&tr.name, ty, &mut args).is_err() || args.len() != prog.trait_parameters(&tr.name).len() {
+                return Ok(());
+            }
+            if open(ty) || args.iter().any(|&a| open(a)) {
+                return Ok(());
+            }
+            let generic = prog.holds_placeholder(ty, 0) || args.iter().any(|&a| prog.holds_placeholder(a, 0));
+            // (a where clause on other than a parameter, `where S: Tr<X>`, can be what an impl needs)
+            if generic && (sig.trait_of.is_some() || of_self(q) || prog.fn_preds.contains_key(&self.root) || self.bounds_give_trait(ty, &tr.name, Some(&args)))
+                || self.trait_holds_exactly(ty, &tr.name, args.clone()) != Ans::No
+            {
+                return Ok(());
+            }
+            let mut written = crate::parse::path_text(&Path { call_origin: None, global: false, segs: vec![tr.clone()], pos: p.pos });
+            for a in &tr.args {
+                if let GArg::Const(value) = a && let Some(text) = crate::ast_types::const_expr_text(value) {
+                    written = written.replacen("{const}", &text, 1);
+                }
+            }
+            let code = if generic { super::RIGID_CONST_BOUND } else { "(E0277)" };
+            return err(p.pos, format!("the trait bound `{}: {written}` is not satisfied {code}", crate::parse::ty_text(q)));
+        }
+        let owner = match (q, p.segs.as_slice()) {
+            (Some(q), [_]) => q.clone(),
+            (None, [owner, _]) if owner.fn_args.is_none() && self.lookup(&owner.name).is_none() => {
+                crate::parse::Ty::Path(None, Path { segs: vec![owner.clone()], ..p.clone() })
+            }
+            _ => return Ok(()),
+        };
+        if of_self(&owner) {
+            return Ok(());
+        }
+        let Ok(ty) = self.parse_ty(&owner) else { return Ok(()) };
+        if open(ty) {
+            return Ok(());
+        }
+        // (an alias of a projection: the bound of the associated type tells)
+        if let (None, [owner, _]) = (q, p.segs.as_slice()) && self.alias_projection_bounds(owner).is_some() {
+            return Ok(());
+        }
+        let declares = || prog.trait_const_types.keys().filter_map(|name| name.rsplit_once("::").filter(|(_, last)| *last == member.name)).map(|(tr, _)| tr);
+        let parameter = matches!(&owner, crate::parse::Ty::Path(None, p)
+            if ident_of(p).is_some_and(|name| sig.generics.iter().any(|(n, bounds)| n == name && !bounds.iter().any(|b| b == crate::types::CONST_GENERIC))));
+        if parameter {
+            let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+            let (subject, bounds) = matches!(&owner, crate::parse::Ty::Path(None, p) if p.segs.len() == 1).then(|| {
+                sig.generics.iter().find(|(name, _)| matches!(&owner, crate::parse::Ty::Path(None, p) if *name == p.segs[0].name))
+            }).flatten().map_or((None, &[][..]), |(name, bounds)| (Some(name.as_str()), bounds.as_slice()));
+            // (two bounds of one trait with other arguments, `T: Tr<u8> + Tr<bool>`)
+            if declares().any(|tr| {
+                let mut given = bounds.iter().filter_map(|bound| prog.bound_names_trait(bound, tr, &names, subject));
+                given.next().is_some_and(|first| given.any(|other| other != first)) && !prog.trait_const_type_tells(tr, &member.name)
+            }) {
+                return ambiguous(ty);
+            }
+            let blanket = |tr: &str| prog.tdb.clauses.get(tr).into_iter().flatten()
+                .any(|clause| clause.self_ty.is_none_or(|of| crate::traits::mtch(prog, of, ty, &mut vec![None; clause.n], false, 0)));
+            if matches!(ty, Ty::Struct(sid) if prog.is_placeholder(sid)) && sig.trait_of.is_none() && declares().next().is_some()
+                && !declares().any(|tr| !prog.tdb.user.contains(tr) || self.bounds_give_trait(ty, tr, None) || blanket(tr))
+            {
+                return err(p.pos, format!("no associated function or constant named `{}` found for type parameter `{}` in the current scope {}",
+                    member.name, crate::parse::ty_text(&owner), super::RIGID_METHOD_BOUND));
+            }
+            return Ok(());
+        }
+        if prog.holds_placeholder(ty, 0) {
+            return Ok(());
+        }
+        // (of a trait with parameters, whose arguments the path leaves out: one impl gives them)
+        if prog.is_param_trait_const(&member.name) && declares().any(|tr| prog.trait_const_is_ambiguous(ty, tr, &member.name))
+            && !declares().any(|tr| self.bounds_give_trait(ty, tr, None))
+            && prog.trait_const_of_path(q, p, &self.env, self.bounds_root()).is_none()
+        {
+            return ambiguous(ty);
+        }
+        if let Some(constant) = prog.trait_const_of_path(q, p, &self.env, self.bounds_root())
+            && self.trait_holds_exactly(ty, &constant.tr, prog.trait_const_args(&constant)) == Ans::No
+        {
+            return err(p.pos, format!("the associated function or constant `{}` exists for type `{}`, but its trait bounds were not satisfied (E0599)",
+                member.name, prog.tn(ty)));
+        }
+        // (a type that no definition names has the constants of its traits only)
+        if prog.is_unnamed_type(ty) {
+            let has = |tr: &str| prog.tdb.clauses.get(tr).into_iter().flatten()
+                .any(|clause| clause.self_ty.is_none_or(|of| crate::traits::mtch(prog, of, ty, &mut vec![None; clause.n], false, 0)));
+            let mut given = declares().filter(|tr| has(tr) || self.bounds_give_trait(ty, tr, None));
+            let first = given.next();
+            if first.is_none() && declares().next().is_some() {
+                return err(p.pos, format!("no associated function or constant named `{}` found for type `{}` in the current scope (E0599)", member.name, prog.tn(ty)));
+            }
+            let certain = |tr: &str| prog.trait_parameters(tr).is_empty() && !prog.struct_trait_hidden(tr) && self.trait_holds_exactly(ty, tr, vec![]) == Ans::Yes;
+            if let (Some(first), Some(second)) = (first, given.next()) && certain(first) && certain(second) {
+                return err(p.pos, "multiple applicable items in scope (E0034)");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether ty implements tr<args>, each argument as it is written
+    fn trait_holds_exactly(&self, ty: Ty, tr: &str, args: Vec<Ty>) -> crate::traits::Ans {
+        crate::traits::EXPLICIT_ARGS.with(|flag| {
+            let previous = flag.replace(true);
+            let answer = self.prog.tdb.holds_with(self.prog, ty, tr, args);
+            flag.set(previous);
+            answer
+        })
+    }
+
+    /// Whether a bound of the fn, of a type parameter or in a where clause, gives ty the trait tr, itself or by a
+    /// supertrait, with the arguments given
+    fn bounds_give_trait(&self, ty: Ty, tr: &str, args: Option<&[Ty]>) -> bool {
+        let prog = self.prog;
+        let sig = &prog.sigs[self.root as usize];
+        let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let Some(types) = names.iter().map(|name| self.env.params.iter().find(|(n, _)| n == name).map(|&(_, t)| t)).collect::<Option<Vec<_>>>() else {
+            return true;
+        };
+        let gives = |bounds: &[String], subject: Option<&str>| bounds.iter().any(|bound| {
+            match (prog.bound_names_trait(bound, tr, &names, subject), args) {
+                (Some(given), Some(args)) if given.len() == args.len() => given.iter().zip(args).all(|(&g, &a)| prog.subst(g, &types) == a),
+                (Some(_), _) => true,
+                (None, _) => prog.bound_implies(bound, &[tr], false, 0),
+            }
+        });
+        sig.generics.iter().zip(&types).any(|((name, bounds), &t)| t == ty && gives(bounds, Some(name)))
+            || prog.fn_preds.get(&self.root).into_iter().flatten().any(|(subject, qualifier, bounds)| {
+                gives(bounds, None) && prog.pred_subject(subject, qualifier, sig, &names, &types).is_none_or(|subject| subject == ty)
+            })
+    }
+
     pub(crate) fn const_of(&self, e: &Expr) -> Option<u32> {
         let Expr::Path(qself, p) = e else { return None };
+        if let Some(constant) = self.trait_const_at(e) {
+            return Some(constant.index);
+        }
         // (fast check: a multi-segment path whose last name has no const is not a const)
         if p.segs.len() >= 2 {
             let last = &p.segs.last()?.name;
@@ -7037,7 +7259,7 @@ impl Cx<'_> {
         // (`<&S>::C` / `<W<u8>>::C` / `<S as Tr>::C` as a place (`&<&S>::C`), of an impl for a reference (der's `impl
         // FixedTag for &OctetStringRef`) or a const of more impls (const_groups): under the name of the type its impls
         // give it, a reference's under its referent's, as path_value reads them; the trait impl's by its qualified
-        // name. Other qualified paths are read as before)
+        // name)
         if let Some(q) = qself.as_ref().filter(|_| p.segs.len() <= 2 && p.segs.last().is_some_and(|s| self.prog.const_by_last.contains_key(&s.name))) {
             let n = &p.segs.last()?.name;
             if let Ok(t0) = self.parse_ty(q) {
@@ -7055,7 +7277,8 @@ impl Cx<'_> {
                     _ => format!("{base}::{n}"),
                 };
                 let found = self.prog.const_index.get(&key).copied().filter(|&ci| self.prog.consts[ci as usize].stat.is_none());
-                if let Some(ci) = found.filter(|ci| matches!(t0, Ty::Ref(..)) || self.prog.const_group.contains_key(ci)) {
+                // (and of a trait's default, `<S as Tr>::D`)
+                if let Some(ci) = found.or_else(|| Some(self.prog.any_trait_const_of_path(Some(q), p, &self.env, self.bounds_root())?.index)) {
                     return Some(ci);
                 }
             }

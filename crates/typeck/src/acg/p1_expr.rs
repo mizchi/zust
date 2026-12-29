@@ -951,7 +951,10 @@ impl Cx<'_> {
                                     self.b.def_var(var, v);
                                     Ok(Place::Var(var, Ty::F64))
                                 }
-                                None => err(SP, format!("cannot find value `{id}`")),
+                                None => {
+                                    self.check_const_path(e)?;
+                                    err(SP, format!("cannot find value `{id}`"))
+                                }
                             },
                         },
                     },
@@ -4630,7 +4633,36 @@ impl Cx<'_> {
         value
     }
 
+    /// The static data of a constant that Program::trait_const finds: of its initializer, with the types that Self and
+    /// the parameters of the trait and the impl are there
+    #[cold]
+    fn promote_trait_const(&self, path: &Expr, constant: &crate::program::TraitConst, expected: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
+        let ty = constant.value_ty.or(expected)?;
+        let init = crate::ast_consteval::trait_const_value(self.prog, constant)?;
+        // (the constant of a type parameter is judged by its type, as rustc does, and so is a value that is not read in
+        // parts (`Self::C.a * 2`))
+        let generic = !self.env.params.is_empty() || matches!(path, Expr::Path(_, p) if p.segs[0].name == "Self");
+        if self.promote_blocked(ty) && (generic || self.promote_blocked_val(&init, ty, 0)) {
+            return None;
+        }
+        let data = crate::ast_consteval::eval(self.prog, &init, ty).ok()?;
+        (!data.bytes.is_empty()).then_some((data, ty))
+    }
+
     fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
+        let path = strip_paren(rexpr);
+        if let Some(constant) = self.trait_const_at(path) {
+            return self.promote_trait_const(path, &constant, inner_exp);
+        }
+        let promoted = self.promote_plain_val(rexpr, inner_exp);
+        if promoted.is_none() && let Expr::Path(q, p) = path && (q.is_some() || p.segs.len() > 1) {
+            let constant = self.prog.any_trait_const_of_path(q.as_deref(), p, &self.env, self.bounds_root())?;
+            return self.promote_trait_const(path, &constant, inner_exp);
+        }
+        promoted
+    }
+
+    fn promote_plain_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
             Expr::Lit(l, _) => match lit::lit(l) {
@@ -11847,6 +11879,14 @@ impl Cx<'_> {
                 return self.call(ne, expected);
             }
         }
+        // (`T::m(..)` of `T: Tr<A>`: `<T as Tr<A>>::m(..)`, as the inference reads it)
+        if let Expr::Path(None, path) = &**func && path.segs.len() == 2 && !self.env.params.is_empty()
+            && let Some(qualified) = self.prog.qualified_bound_path(path, self.root)
+        {
+            let call = self.keep_expr(Expr::Call(Box::new(qualified), cargs.clone()));
+            self.copy_lets(c, call);
+            return self.call(call, expected);
+        }
         // A type alias whose target is one of its parameters has no
         // nominal owner until the parameter is supplied.
         if let Expr::Path(None, path) = &**func
@@ -13116,7 +13156,7 @@ impl Cx<'_> {
             let user = self.prog.traits.contains_key(&p.segs[0].name) && (direct.is_none() || !p.segs[0].args.is_empty())
                 && !(p.segs.len() == 2 && self.names_type_param(&p.segs[0].name));
             // (`Foo::<i32>::get(&x)`: the trait's arguments pick its impl; with one impl of the trait, it is that one)
-            let targs_ok = p.segs[0].args.is_empty() || (user && self.prog.impl_targs.get(&p.segs[0].name).map_or(0, |v| v.len()) <= 1);
+            let targs_ok = p.segs[0].args.is_empty() || (user && !self.prog.impls_differ_in_arguments(&p.segs[0].name));
             // (nor under a `where Self: Tr<T>` of a trait whose impls differ in its arguments: path_call_by_self_bound)
             let by_args = user && p.segs.len() == 2 && self.path_call_by_self_bound(&p.segs[0].name, &p.segs[1].name);
             if !p.global && p.segs.len() == 2 && targs_ok && (known || user) && !by_args
@@ -13378,7 +13418,7 @@ impl Cx<'_> {
                 // (and the trait's arguments, when they are written and known: `<S as Get<u8>>::get`. Of `impl Get<u64>
                 // for S`, which overrides `get`, and `impl Get<u8> for S {}`, the path found the other impl's method:
                 // the trait's is called instead (its default for `u8`))
-                let written: Vec<_> = p.segs[0].args.iter().filter_map(|argument| match argument {
+                let mut written: Vec<_> = p.segs[0].args.iter().filter_map(|argument| match argument {
                     GArg::Ty(ty) => Some(match crate::ast_types::bool_arg(ty) {
                         Some(value) => self.resolve_body_ty(&value).ok(),
                         None => self.parse_ty(ty).ok(),
@@ -13386,6 +13426,15 @@ impl Cx<'_> {
                     GArg::Const(value) => Some(self.resolve_const_turbofish_arg(value, None).ok()),
                     _ => None,
                 }).collect();
+                // (`<S as Tr>::m(..)` of `trait Tr<X = u8>`: the defaults of those that are not written)
+                if qs.is_some() && let Some(subject) = self.seg_self
+                    && let tr = &p.segs[0].name && self.prog.has_trait_type_defaults(tr) && self.prog.user_traits.contains(tr)
+                    && written.len() < self.prog.trait_parameters(tr).len()
+                    && let Some(mut args) = written.iter().map(|t| t.filter(|&t| !has_hole(self.prog, t))).collect::<Option<Vec<_>>>()
+                    && self.prog.fill_trait_type_defaults(tr, subject, &mut args).is_ok()
+                {
+                    written = args.into_iter().map(Some).collect();
+                }
                 if !written.is_empty() {
                     let written = written.into_iter().collect::<Option<Vec<_>>>();
                     if let Some(wa) = written.as_ref()
