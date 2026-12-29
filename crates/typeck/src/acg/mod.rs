@@ -154,6 +154,9 @@ const RIGID_METHOD_AMBIGUITY: &str = "(E0034, solved)";
 const RIGID_CALLABLE: &str = "(E0618, solved)";
 const RIGID_FN_ARITY: &str = "(E0593, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
+/// (after the bound that the path of a trait's constant needs and a placeholder instance surely does not have,
+/// check_trait_const_path)
+pub(crate) const RIGID_CONST_BOUND: &str = "(E0277, constant bound)";
 const RIGID_REPEAT_BOUND: &str = "(E0277, repeat operand bound)";
 /// A formatting trait (`Debug` for `{:?}`, `LowerHex` for `{:x}`) that a type parameter's placeholder surely lacks by
 /// its bounds alone (fmt_placeholder_lacking): rustc's E0277 at the generic body, whatever the parameter is
@@ -1899,7 +1902,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let method_alone = recheck_method && !recheck && recheck_static.is_none() && !recheck_env && !recheck_ret;
         let kept = |e: &String| {
             if method_alone {
-                return e.contains(RIGID_METHOD_BOUND) && e.contains("found for type parameter `");
+                return e.contains(RIGID_METHOD_BOUND) && e.contains("found for type parameter `") || e.contains(RIGID_CONST_BOUND);
             }
             // A generic function without a concrete instance can still contain an
             // ordinary type mismatch (for example, assigning an integer to a String).
@@ -1913,6 +1916,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || concrete_mismatch
                 || recheck_static == Some(false) && e.ends_with(RIGID_ASSOC_MISMATCH)
                 || e.contains(RIGID_UFCS_BOUND)
+                || e.contains(RIGID_CONST_BOUND)
                 || e.ends_with(RIGID_REPEAT_BOUND)
                 || e.contains(RIGID_METHOD_BOUND)
                 || e.contains("type annotations needed for projected trait parameter `")
@@ -1956,7 +1960,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             if e.ends_with("(E0320)") {
                 return Err(e.replace('#', ""));
             }
-            return Err(e.replace("#`", "`").replace(RIGID_NO_BOUND, "").replace(RIGID_FMT_BOUND, "(E0277)").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
+            return Err(e.replace("#`", "`").replace(RIGID_NO_BOUND, "").replace(RIGID_FMT_BOUND, "(E0277)").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_CONST_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
                 .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)").replace(RIGID_FN_ARITY, "(E0593)"));
         }
         let b = cx.b;
@@ -2181,7 +2185,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.ends_with(RIGID_REPEAT_BOUND)
         || e.ends_with(RIGID_FMT_BOUND)
         || e.ends_with(RIGID_NO_BOUND)
-        || e.contains(RIGID_UFCS_BOUND);
+        || e.contains(RIGID_UFCS_BOUND)
+        || e.contains(RIGID_CONST_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
     // Fresh call parameters with no inputs remain ambiguous under every
     // substitution for the enclosing impl.
@@ -2245,6 +2250,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             .replace(RIGID_REPEAT_BOUND, "(E0277)")
             .replace(RIGID_FMT_BOUND, "(E0277)")
             .replace(RIGID_UFCS_BOUND, "(E0277)")
+            .replace(RIGID_CONST_BOUND, "(E0277)")
             .replace(RIGID_NO_BOUND, "")
     } else {
         e
@@ -8888,6 +8894,16 @@ impl Cx<'_> {
             })
     }
 
+    /// placeholder_holds_trait for a trait with arguments or lifetimes, `T: Tr<'r, X>`, which the bound gives
+    #[cold]
+    fn placeholder_holds_trait_with_arguments(&self, subject: Ty, trait_name: &str) -> bool {
+        let Ty::Struct(sid) = subject else { return false };
+        self.prog.tdb.user.contains(trait_name)
+            && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| {
+                bounds.iter().any(|bound| !bound.starts_with('&') && self.prog.bound_implies(bound, &[trait_name], false, 0))
+            })
+    }
+
     /// The fn m of the type t: of its own impls, else the default of a trait it implements
     pub(crate) fn type_fn(&self, t: Ty, m: &str) -> Option<u32> {
         match t {
@@ -8942,6 +8958,11 @@ impl Cx<'_> {
                     && let Some(id) = self.prog.traits.get(tr).and_then(|items| items.iter().copied().find(|&id| {
                         self.prog.names[id as usize].rsplit("::").next() == Some(m.as_str())
                     }))
+                {
+                    return Some((id, &self.prog.sigs[id as usize]));
+                }
+                if p.segs.len() == 2 && self.prog.is_placeholder_ty(t) && self.placeholder_holds_trait_with_arguments(t, tr)
+                    && let Some(id) = self.prog.trait_declaration(tr, &m)
                 {
                     return Some((id, &self.prog.sigs[id as usize]));
                 }

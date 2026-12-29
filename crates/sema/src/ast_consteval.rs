@@ -173,6 +173,20 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
     while let Expr::Paren(inner) = expr {
         expr = inner;
     }
+    // (`<S as Tr<u8>>::m`: the fn of the impl for these arguments, or the trait's own)
+    if let Expr::Path(q, path) = expr
+        && path.segs.len() >= 2
+        && let Some((id, mut solution)) =
+            prog.trait_fn_of_path(q.as_deref(), path, &crate::program::TyEnv::default(), u32::MAX, Some(&expected.params))
+    {
+        let sig = &prog.sigs[id as usize];
+        let fits = sig.has_body && !sig.is_extern && !sig.variadic && !expected.variadic && sig.foreign_abi == expected.foreign_abi
+            && (expected.is_unsafe || !sig.pointer_is_unsafe()) && sig.params.len() == expected.params.len()
+            && sig.params.iter().zip(&expected.params).all(|(&a, &b)| prog.match_ty_exact(a, b, &mut solution))
+            && prog.match_ty_exact(sig.ret, expected.ret, &mut solution);
+        let args: Vec<_> = solution.into_iter().collect::<Option<_>>().filter(|_| fits)?;
+        return Some(if args.is_empty() { DRef::Func(id) } else { DRef::FuncInst(id, args) });
+    }
     let (id, callback) = match expr {
         Expr::MethodCall(receiver, method, types, args, _) if args.is_empty() && types.is_empty() =>
             return const_method_function(prog, receiver, method, expected),
@@ -314,6 +328,80 @@ fn const_path<'a>(prog: &'a Program, qualifier: Option<&crate::parse::Ty>, path:
                 let (name, &id) = prog.const_index.get_key_value(&name)?;
                 Some((id, name.as_str()))
             }),
+    }
+}
+
+/// The expression of a trait's constant, to be read anywhere: the types in place of Self and the parameters, and the
+/// constants of traits it names in turn by their own expressions (`<S as Tr>::C.a * 2`)
+#[cold]
+pub fn trait_const_value(prog: &Program, constant: &crate::program::TraitConst) -> Option<Expr> {
+    let source = crate::parse::parse_expr(&prog.trait_const_closed(constant)?).ok()?;
+    Some(expand_trait_consts(prog, &source, &mut 256))
+}
+
+/// The syntax of a type's name, a primitive's
+fn type_named(name: &str) -> Option<crate::parse::Ty> {
+    match crate::parse::parse_expr(name).ok()? {
+        Expr::Path(None, p) => Some(crate::parse::Ty::Path(None, p)),
+        _ => None,
+    }
+}
+
+/// trait_const_value of a path that the names of constants do not find: a trait's default (`S::D`), one of a generic impl
+#[cold]
+pub(crate) fn any_trait_const_value(prog: &Program, q: Option<&crate::parse::Ty>, p: &Path) -> Option<Expr> {
+    trait_const_value(prog, &prog.any_trait_const_of_path(q, p, &crate::program::TyEnv::default(), None)?)
+}
+
+/// An expression of type `f32` with its literals written as such: read elsewhere, nothing else says that they are not
+/// `f64`
+fn single_literals(e: &Expr) -> Expr {
+    let boxed = |x: &Expr| Box::new(single_literals(x));
+    match e {
+        Expr::Lit(text, at) if text.ends_with(|c: char| c.is_ascii_digit() || c == '.') && !text.starts_with("0x") && !text.ends_with("f32") => {
+            Expr::Lit(format!("{text}{}f32", if text.ends_with('.') { "0" } else { "" }).into(), *at)
+        }
+        Expr::Paren(x) => Expr::Paren(boxed(x)),
+        Expr::Unary(op, x, at) => Expr::Unary(op.clone(), boxed(x), *at),
+        Expr::Binary(op, a, b, at) => Expr::Binary(op.clone(), boxed(a), boxed(b), *at),
+        _ => e.clone(),
+    }
+}
+
+/// e with the constants of traits it names replaced by their expressions, an integer's cast to its type. At most `left`
+/// of them: each may name others
+fn expand_trait_consts(prog: &Program, e: &Expr, left: &mut u32) -> Expr {
+    let mut all = |xs: &[Expr]| xs.iter().map(|x| expand_trait_consts(prog, x, left)).collect::<Vec<_>>();
+    let one = |xs: Vec<Expr>| Box::new(xs.into_iter().next().unwrap());
+    let mut boxed = |x: &Expr| one(all(std::slice::from_ref(x)));
+    match e {
+        Expr::Paren(x) => Expr::Paren(boxed(x)),
+        Expr::Ref(false, x) => Expr::Ref(false, boxed(x)),
+        Expr::Unary(op, x, at) => Expr::Unary(op.clone(), boxed(x), *at),
+        Expr::Binary(op, a, b, at) => Expr::Binary(op.clone(), boxed(a), boxed(b), *at),
+        Expr::Cast(x, ty) => Expr::Cast(boxed(x), ty.clone()),
+        Expr::Field(x, name, at) => Expr::Field(boxed(x), name.clone(), *at),
+        Expr::Index(x, i, at) => Expr::Index(boxed(x), boxed(i), *at),
+        Expr::Repeat(x, n) => Expr::Repeat(boxed(x), n.clone()),
+        Expr::MethodCall(x, name, types, args, at) => Expr::MethodCall(boxed(x), name.clone(), types.clone(), all(args), *at),
+        Expr::Call(f, args) => Expr::Call(f.clone(), all(args)),
+        Expr::Tuple(xs) => Expr::Tuple(all(xs)),
+        Expr::Array(xs) => Expr::Array(all(xs)),
+        Expr::Struct(name, fields, None) => {
+            Expr::Struct(name.clone(), fields.iter().map(|(field, x)| (field.clone(), *boxed(x))).collect(), None)
+        }
+        Expr::Path(q, p) if *left > 0 => {
+            let Some(constant) = prog.any_trait_const_of_path(q.as_deref(), p, &crate::program::TyEnv::default(), None) else { return e.clone() };
+            let Some(source) = prog.trait_const_closed(&constant).and_then(|source| crate::parse::parse_expr(&source).ok()) else { return e.clone() };
+            *left -= 1;
+            let value = Expr::Paren(Box::new(expand_trait_consts(prog, &source, left)));
+            match constant.value_ty {
+                Some(ty) if ty.is_int() && let Some(ty) = type_named(&prog.tn(ty)) => Expr::Cast(Box::new(value), Box::new(ty)),
+                Some(Ty::F32) => single_literals(&value),
+                _ => value,
+            }
+        }
+        _ => e.clone(),
     }
 }
 
@@ -485,6 +573,14 @@ pub(crate) fn qualified_assoc_const<'a>(prog: &'a Program, q: &crate::parse::Ty,
     if tp.global || ty.name == "Self" || !ty.args.is_empty() || ty.fn_args.is_some() || !name.args.is_empty() || name.fn_args.is_some() {
         return None;
     }
+    // (a trait with parameters has a constant for each of its arguments, which this index does not tell apart: of
+    // those, one whose initializer is the same wherever it is read)
+    if !prog.param_trait_consts.is_empty() && prog.param_trait_consts.contains_key(&tr.name) && !prog.trait_parameters(&tr.name).is_empty() {
+        let found = prog.trait_const_of_path(Some(q), p, &crate::program::TyEnv::default(), None)?;
+        let constant = &prog.consts[found.index as usize];
+        let free = !crate::program::names_word(&constant.expr, "Self") && !found.params.iter().any(|(name, _)| crate::program::names_word(&constant.expr, name));
+        return free.then_some((found.index, constant.name.as_str()));
+    }
     let qualified = format!("{} as {}::{}", ty.name, tr.name, name.name);
     let plain = format!("{}::{}", ty.name, name.name);
     let (key, &ci) = prog.const_index.get_key_value(qualified.as_str())
@@ -537,6 +633,11 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
             }).collect::<Option<Vec<_>>>()?;
             Some((ByteArray, contents))
         }
+        // (of a trait's constant: its type is not looked at, as its expression is all there is)
+        Expr::Path(q, path) if const_path(prog, q.as_deref(), path).is_none() && path.segs.len() + usize::from(q.is_some()) > 1 => {
+            const_string_bytes(prog, &any_trait_const_value(prog, q.as_deref(), path)?, depth + 1)
+        }
+        Expr::Field(..) | Expr::Index(..) => const_string_bytes(prog, &const_part(prog, e, depth + 1)?, depth + 1),
         Expr::Path(None, path) => {
             let id = ident(path).and_then(|name| prog.const_index.get(name).copied())
                 .or_else(|| assoc_const(prog, path).map(|(id, _)| id))?;
@@ -1065,8 +1166,8 @@ pub fn invalid_const_union_read(prog: &Program, base: &Expr, field: &str, depth:
             let raw = if ty == Ty::Bool { i128::from(bool_from_bits(raw)) } else { raw };
             bytes = raw.to_le_bytes();
         }
-        Ty::F32 => bytes[..4].copy_from_slice(&(eval_float(prog, value, depth + 1).ok()? as f32).to_le_bytes()),
-        Ty::F64 => bytes[..8].copy_from_slice(&eval_float(prog, value, depth + 1).ok()?.to_le_bytes()),
+        Ty::F32 => bytes[..4].copy_from_slice(&(eval_float(prog, value, Ty::F32, depth + 1).ok()? as f32).to_le_bytes()),
+        Ty::F64 => bytes[..8].copy_from_slice(&eval_float(prog, value, Ty::F64, depth + 1).ok()?.to_le_bytes()),
         Ty::Unit if matches!(strip_parens(value), Expr::Tuple(values) if values.is_empty()) => {}
         Ty::Ref(..) => {
             let known_reference = match strip_parens(value) {
@@ -1358,6 +1459,13 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             _ => break,
         }
     }
+    // (`<S as Tr<A>>::C`: what the impl for those arguments, or the trait, gives it)
+    if let Expr::Path(q, p) = e
+        && let Some(constant) = prog.trait_const_of_path(q.as_deref(), p, &crate::program::TyEnv::default(), None)
+        && let Some(value) = trait_const_value(prog, &constant)
+    {
+        return write(prog, &value, ty, v, off, depth + 1);
+    }
     // (a chain of a struct's builder-style const methods, `Style::new().bold().fg_color(Some(c))`: the struct literal
     // it builds)
     if let Ty::Struct(sid) = ty
@@ -1616,6 +1724,9 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             }
             let ce = prog.const_initializer(id, &prog.consts[ci as usize].expr)?;
             return write(prog, &ce, ty, v, off, depth + 1);
+        }
+        if let Some(value) = any_trait_const_value(prog, q.as_deref(), p) {
+            return write(prog, &value, ty, v, off, depth + 1);
         }
         if q.is_none() && matches!(ty, Ty::Array(Ty::Array(..), _)) && !prog.const_generics.is_empty()
             && let Some(value) = generic_array_assoc_value(prog, p, ty, depth + 1)
@@ -1883,7 +1994,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 (Expr::Match(scrutinee, arms), _, _) if let Some(arm) = const_enum_match(prog, scrutinee, arms, Some(ty), depth + 1) => {
                     return write(prog, &arm?, ty, v, off, depth + 1);
                 }
-                _ => return Err("unsupported reference constant".to_string()),
+                // (a part of another constant, `S::T.1`)
+                _ => match const_part(prog, e, depth + 1) {
+                    Some(part) => return write(prog, &part, ty, v, off, depth + 1),
+                    None => return Err("unsupported reference constant".to_string()),
+                },
             };
             v.relocs.push((off, target));
             if let Some(n) = len {
@@ -2145,12 +2260,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             Err("unsupported floating-point value in a promoted reference".into())
         }
         Ty::F64 => {
-            let x = eval_float(prog, e, depth)?;
+            let x = eval_float(prog, e, Ty::F64, depth)?;
             v.bytes[off as usize..off as usize + 8].copy_from_slice(&x.to_le_bytes());
             Ok(())
         }
         Ty::F32 => {
-            let x = eval_float(prog, e, depth)? as f32;
+            let x = eval_float(prog, e, Ty::F32, depth)? as f32;
             v.bytes[off as usize..off as usize + 4].copy_from_slice(&x.to_le_bytes());
             Ok(())
         }
@@ -3819,30 +3934,33 @@ pub(crate) fn matches_scalar_pattern(prog: &Program, pat: &crate::parse::Pat, va
     })
 }
 
-fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
+/// The value of a float expression of type ty. Each operation of an f32 is rounded to one, as it is at run time
+fn eval_float(prog: &Program, e: &Expr, ty: Ty, depth: u32) -> R<f64> {
     if depth > 64 {
         return Err("constant is too deeply nested".to_string());
     }
+    let round = |x: f64| if ty == Ty::F32 { f64::from(x as f32) } else { x };
     Ok(match e {
-        Expr::Paren(x) => eval_float(prog, x, depth + 1)?,
+        Expr::Paren(x) => eval_float(prog, x, ty, depth + 1)?,
         Expr::Lit(t, _) => {
             let s: String = t.chars().filter(|&c| c != '_').collect();
             let s = s.trim_end_matches("f64").trim_end_matches("f32");
-            s.parse::<f64>().map_err(|_| "not a float constant".to_string())?
+            let value = if ty == Ty::F32 { s.parse::<f32>().map(f64::from) } else { s.parse::<f64>() };
+            value.map_err(|_| "not a float constant".to_string())?
         }
-        Expr::Unary(op, x, _) if op == "-" => -eval_float(prog, x, depth + 1)?,
+        Expr::Unary(op, x, _) if op == "-" => -eval_float(prog, x, ty, depth + 1)?,
         Expr::Binary(op, l, r, _) => {
-            let (l, r) = (eval_float(prog, l, depth + 1)?, eval_float(prog, r, depth + 1)?);
-            match op.as_str() {
+            let (l, r) = (eval_float(prog, l, ty, depth + 1)?, eval_float(prog, r, ty, depth + 1)?);
+            round(match op.as_str() {
                 "+" => l + r,
                 "-" => l - r,
                 "*" => l * r,
                 "/" => l / r,
                 _ => return Err("unsupported operator in a float constant".to_string()),
-            }
+            })
         }
         // (`f64::from_bits(u)` / `f32::from_bits(u)`)
-        Expr::Call(f, args) if args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[1].name == "from_bits" && matches!(p.segs[0].name.as_str(), "f64" | "f32")) => {
+        Expr::Call(f, args) if args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[1].name == "from_bits" && matches!(p.segs[0].name.as_str(), "f32" | "f64")) => {
             let Expr::Path(None, p) = &**f else { unreachable!() };
             let u = prog.eval_const(&args[0], 0)?;
             if p.segs[0].name == "f64" { f64::from_bits(u as u64) } else { f32::from_bits(u as u32) as f64 }
@@ -3853,35 +3971,172 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
         {
             let (ps, body) = &prog.const_fns[ident(p).unwrap()];
             let tail = inline_const_fn(prog, ps, body, args)?;
-            eval_float(prog, &tail, depth + 1)?
+            eval_float(prog, &tail, ty, depth + 1)?
         }
-        Expr::Cast(x, _) => match eval_float(prog, x, depth + 1) {
-            Ok(f) => f,
-            Err(_) => prog.eval_const(x, 0)? as f64,
+        // (a float of its own type first, `A as f64` of an `A: f32`; an integer is rounded once)
+        Expr::Cast(x, _) => match const_float_type(prog, x, depth + 1) {
+            Some(from) => round(eval_float(prog, x, from, depth + 1)?),
+            None => {
+                let value = prog.eval_const(x, 0)?;
+                if ty == Ty::F32 { f64::from(value as f32) } else { value as f64 }
+            }
         },
-        Expr::Path(None, p) => {
-            if let [ty, name] = p.segs.as_slice()
-                && let Some(ty) = Ty::prim(&ty.name)
-                && let Some(value) = float_inherent_const(ty, &name.name)
+        Expr::Path(q, p) => {
+            if let (None, [owner, name]) = (q, p.segs.as_slice())
+                && let Some(owner) = Ty::prim(&owner.name)
+                && let Some(value) = float_inherent_const(owner, &name.name)
             {
                 return Ok(value);
             }
             // (`std::f32::consts::E`, `core::f64::consts::PI`, `f64::consts::TAU`: std's constant, an f32's rounded)
             let names: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
             if let [.., module, "consts", name] = names.as_slice()
-                && matches!(*module, "f32" | "f64")
+                && q.is_none() && matches!(*module, "f32" | "f64")
                 && matches!(&names[..names.len() - 3], [] | ["std" | "core"])
                 && let Some(value) = float_consts_const(name)
             {
                 return Ok(if *module == "f32" { value as f32 as f64 } else { value });
             }
-            let id = ident(p).ok_or("unsupported float constant")?;
-            let ci = *prog.const_index.get(id).ok_or("unsupported float constant")?;
-            let ce = crate::parse::parse_expr(&prog.consts[ci as usize].expr)?;
-            eval_float(prog, &ce, depth + 1)?
+            let value = match const_path(prog, q.as_deref(), p) {
+                Some((index, name)) => prog.const_initializer(name, &prog.consts[index as usize].expr)?,
+                None => any_trait_const_value(prog, q.as_deref(), p).ok_or("unsupported float constant")?,
+            };
+            eval_float(prog, &value, ty, depth + 1)?
         }
-        _ => return Err("unsupported float constant".to_string()),
+        _ => match const_part(prog, e, depth + 1) {
+            Some(part) => eval_float(prog, &part, ty, depth + 1)?,
+            None => return Err("unsupported float constant".to_string()),
+        },
     })
+}
+
+/// The float type that e has whatever is expected of it, and `f64` for a literal without a suffix. None for another type
+fn const_float_type(prog: &Program, e: &Expr, depth: u32) -> Option<Ty> {
+    let float = |ty: Ty| matches!(ty, Ty::F32 | Ty::F64).then_some(ty);
+    // (by an alias too: `type Float = f64;`)
+    let named = |name: &str| Ty::prim(name).or_else(|| prog.early_prim_ty(&crate::types::TySyn::Named(name.to_string()))).and_then(float);
+    if depth > 64 {
+        return None;
+    }
+    match e {
+        Expr::Paren(x) | Expr::Unary(_, x, _) => const_float_type(prog, x, depth + 1),
+        Expr::Lit(text, _) => match crate::lit::lit(text)? {
+            crate::lit::Lit::Float(value) => Some(if value.suffix() == "f32" { Ty::F32 } else { Ty::F64 }),
+            crate::lit::Lit::Int(value) => match value.suffix() { "f32" => Some(Ty::F32), "f64" => Some(Ty::F64), _ => None },
+            _ => None,
+        },
+        // (a literal without a suffix takes the other operand's)
+        Expr::Binary(op, a, b, _) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
+            let (a, b) = (const_float_type(prog, a, depth + 1)?, const_float_type(prog, b, depth + 1)?);
+            Some(if a == Ty::F32 || b == Ty::F32 { Ty::F32 } else { Ty::F64 })
+        }
+        Expr::Cast(_, ty) => match &**ty {
+            crate::parse::Ty::Path(None, p) => named(ident(p)?),
+            _ => None,
+        },
+        Expr::Call(f, _) => {
+            let Expr::Path(None, p) = strip_parens(f) else { return None };
+            match p.segs.as_slice() {
+                [owner, name] if name.name == "from_bits" => named(&owner.name),
+                _ => named(&prog.const_fn_tys.get(ident(p)?)?.1),
+            }
+        }
+        Expr::Path(q, p) => {
+            if let (None, [.., module, name]) = (q, p.segs.as_slice())
+                && (float_inherent_const(Ty::prim(&module.name).unwrap_or(Ty::Unit), &name.name).is_some())
+            {
+                return Ty::prim(&module.name);
+            }
+            if let [.., module, consts, _] = p.segs.as_slice() && consts.name == "consts" && let Some(ty) = Ty::prim(&module.name).and_then(float) {
+                return Some(ty);
+            }
+            match const_path(prog, q.as_deref(), p) {
+                Some((index, _)) => float(prog.consts[index as usize].ty),
+                None => prog.any_trait_const_of_path(q.as_deref(), p, &crate::program::TyEnv::default(), None)?.value_ty.and_then(float),
+            }
+        }
+        Expr::Field(x, name, _) => match prog.const_ty_of(x)? {
+            Ty::Struct(sid) => prog.field(sid, name).and_then(|(ty, _)| float(ty)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The expression that constructs a constant's value: what a path or a part of one leads to
+fn const_constructed(prog: &Program, e: &Expr, depth: u32) -> Option<Expr> {
+    if depth > 64 {
+        return None;
+    }
+    let e = strip_parens(e);
+    match e {
+        Expr::Path(q, p) => {
+            let found = match const_path(prog, q.as_deref(), p) {
+                Some((index, name)) => prog.const_initializer(name, &prog.consts[index as usize].expr).ok()?,
+                None => match any_trait_const_value(prog, q.as_deref(), p) {
+                    Some(found) => found,
+                    None => return Some(e.clone()),
+                },
+            };
+            const_constructed(prog, &found, depth + 1)
+        }
+        Expr::Field(..) | Expr::Index(..) => const_constructed(prog, &const_part(prog, e, depth + 1)?, depth + 1),
+        _ => Some(e.clone()),
+    }
+}
+
+/// Whether a constant's value is `Some(..)`, of an `Option`'s constructors. None for one not read here; an error where
+/// what the `Some` holds has none (`Some(fail()).is_some()`)
+#[cold]
+pub(crate) fn const_option_some(prog: &Program, e: &Expr, depth: u32) -> Option<Result<bool, String>> {
+    let made = const_constructed(prog, e, depth)?;
+    let callee = if let Expr::Call(f, _) = &made { strip_parens(f) } else { &made };
+    let Expr::Path(None, p) = callee else { return None };
+    let name = p.segs[p.segs.len() - 1].name.as_str();
+    // (`const fn Some(..)`, `struct Some(..)` of the program's own)
+    let owned = match p.segs.as_slice() {
+        [_] => !prog.index.contains_key(name) && !prog.struct_index.contains_key(name) && !prog.const_index.contains_key(name),
+        segs => segs[segs.len() - 2].name == "Option",
+    };
+    match (&made, name) {
+        (Expr::Call(_, args), "Some") if owned && let [held] = args.as_slice() => {
+            if held_evaluates(held) {
+                return Some(Ok(true));
+            }
+            Some(prog.eval_const(held, 0).map(|_| true))
+        }
+        (Expr::Path(..), "None") if owned => Some(Ok(false)),
+        _ => None,
+    }
+}
+
+/// An expression whose evaluation cannot fail: literals, constants and what is made of them
+fn held_evaluates(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(..) | Expr::Path(..) => true,
+        Expr::Paren(x) | Expr::Ref(_, x) => held_evaluates(x),
+        Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().all(held_evaluates),
+        Expr::Struct(_, fields, None) => fields.iter().all(|(_, x)| held_evaluates(x)),
+        Expr::Call(f, args) => matches!(strip_parens(f), Expr::Path(None, p) if matches!(p.segs[p.segs.len() - 1].name.as_str(), "Some" | "Ok" | "Err")) && args.iter().all(held_evaluates),
+        _ => false,
+    }
+}
+
+/// The expression of the part of a constant's value that a field access or an index names (`S { a: 1.5 }.a`)
+fn const_part(prog: &Program, e: &Expr, depth: u32) -> Option<Expr> {
+    match e {
+        Expr::Field(x, name, _) => match const_constructed(prog, x, depth)? {
+            Expr::Struct(_, fields, None) => fields.into_iter().find(|(field, _)| field == name).map(|(_, x)| x),
+            Expr::Tuple(xs) => xs.into_iter().nth(name.parse().ok()?),
+            _ => None,
+        },
+        Expr::Index(x, at, _) => match const_constructed(prog, x, depth)? {
+            Expr::Array(xs) => xs.into_iter().nth(usize::try_from(prog.eval_const_as(at, Ty::Usize).ok()?).ok()?),
+            Expr::Repeat(x, n) => (prog.eval_const_as(at, Ty::Usize).ok()? < prog.eval_const_as(&n, Ty::Usize).ok()?).then_some(*x),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// A local of a constant block: an integer, a bool, or an array of either, each integer with its type where it

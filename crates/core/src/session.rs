@@ -34610,6 +34610,18 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
                 called.iter().any(|&(receiver, method)| receiver == name && acg::bounds_surely_lack(p, bounds, method))
             })
         };
+        // (or that reads a constant of a trait the parameters' bounds do not give: `T::C`, or `<S as Tr<T>>::C`, which an
+        // instance's own types can have)
+        let checks_const = || {
+            !p.trait_const_types.is_empty()
+                && p.item_of[id].filter(|&ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false))
+                    .and_then(|ii| a.items.get(ii as usize))
+                    .is_some_and(|it| it.idents.iter().any(|&(start, end)| {
+                        let before = &a.src[it.start..start as usize];
+                        before.trim_end().ends_with("::") && p.const_by_last.contains_key(&a.src[start as usize..end as usize])
+                            && unbounded_const_path(p, &sig.generics, before, &a.src[start as usize..end as usize])
+                    }))
+        };
         let (mut recheck, mut recheck_static, mut recheck_env, mut recheck_ret, recheck_method) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
@@ -34623,7 +34635,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
                 let literal = literal_ret();
-                let method = checks_method();
+                let method = checks_method() || checks_const();
                 if !moves && !statics && !env && !checks_unsized_result && !checks_field && !literal && !method {
                     if !wanted() {
                         continue;
@@ -34952,6 +34964,38 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
         }
     }
     std::mem::take(&mut g.pending)
+}
+
+/// Whether the path of a trait's constant, written `before` its name (`.. T::`, `.. <S as Tr<T>>::`), is of a type
+/// parameter or names one, while no bound of the parameters gives it the trait as it is written
+#[cold]
+fn unbounded_const_path(p: &Program, generics: &[(String, Vec<String>)], before: &str, name: &str) -> bool {
+    let Some(owner) = before.trim_end().strip_suffix("::").map(str::trim_end) else { return false };
+    let bounds_of = |parameter: &str| generics.iter().find(|(name, _)| name == parameter).map(|(_, bounds)| bounds);
+    let Some(inside) = owner.strip_suffix('>') else {
+        let word = &owner[owner.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len()..];
+        return bounds_of(word).is_some_and(|bounds| {
+            !p.trait_const_types.keys().filter_map(|key| key.rsplit_once("::").filter(|(_, last)| *last == name))
+                .any(|(tr, _)| bounds.iter().any(|bound| p.bound_implies(bound, &[tr], false, 0)))
+        });
+    };
+    let mut depth = 1;
+    let Some(open) = inside.char_indices().rev().find_map(|(i, c)| {
+        match c {
+            '>' if !inside[..i].ends_with(['-', '=']) => depth += 1,
+            '<' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(i)
+    }) else {
+        return false;
+    };
+    let Some((subject, tr)) = inside[open + 1..].split_once(" as ") else { return false };
+    let (subject, tr) = (subject.trim(), tr.trim());
+    if let Some(bounds) = bounds_of(subject).filter(|_| !tr.contains('<')) {
+        return !bounds.iter().any(|bound| p.bound_implies(bound, &[tr], false, 0));
+    }
+    generics.iter().any(|(name, _)| names_word(subject, name) || names_word(tr, name))
 }
 
 /// A part of the table of types (Session::type_at): one top-level fn's, its closures' with it. An entry (line, column
@@ -37425,7 +37469,9 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             };
             // (or a type alias's name (`Byte` for `u8`): taken to give it)
             let alias = |a: &str| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| prog.aliases.contains_key(w));
-            want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g))
+            // (and what the path leaves to inference, `<T as Get<_>>`)
+            let inferred = |a: &str| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "_");
+            want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g) || inferred(w))
         };
         let inner_of = |b: &str| -> String { b.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or("")).to_string() };
         let gives = |b: &String| {

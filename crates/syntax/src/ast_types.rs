@@ -96,7 +96,7 @@ fn local_unit(item: &crate::parse::Item, path: &[crate::parse::Seg]) -> bool {
 }
 
 /// Text of an integer const expression or None when the expression cannot be serialized here.
-pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
+pub fn const_expr_text(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Lit(t, _) => t.clone(),
         // A type alias need not evaluate a diverging array length until use.
@@ -118,11 +118,16 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
         {
             const_path_text(p, 0, true)?
         }
-        Expr::Path(Some(q), p) if p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()) => {
+        Expr::Path(Some(q), p) if p.segs.iter().all(|s| s.fn_args.is_none()) && p.segs.last().is_some_and(|s| s.args.is_empty()) => {
             let owner = const_ty_text(q, 0)?;
             match p.segs.as_slice() {
                 [member] => format!("<{owner}>::{}", member.name),
-                [tr, member] => format!("<{owner} as {}>::{}", tr.name, member.name),
+                [tr, member] if tr.args.is_empty() => format!("<{owner} as {}>::{}", tr.name, member.name),
+                // (a trait's with its arguments, `<S as Tr<u8>>::C`)
+                [tr, member] => {
+                    let of_trait = Path { call_origin: None, global: false, segs: vec![tr.clone()], pos: p.pos };
+                    format!("<{owner} as {}>::{}", const_path_text(&of_trait, 0, false)?, member.name)
+                }
                 _ => return None,
             }
         }
@@ -449,7 +454,9 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                 }
                 // (`[u8; <Foo as Bar>::SIZE]`: the impl's associated const, `Foo as Bar::SIZE` when an inherent
                 // `Foo::SIZE` took the plain name, else `Foo::SIZE`)
-                Expr::Path(Some(q), p) if p.segs.len() == 2 && matches!(&**q, PTy::Path(None, qp) if qp.segs.len() == 1 && qp.segs[0].args.is_empty()) => {
+                Expr::Path(Some(q), p) if p.segs.len() == 2 && p.segs[0].args.is_empty()
+                    && matches!(&**q, PTy::Path(None, qp) if qp.segs.len() == 1 && qp.segs[0].args.is_empty()) =>
+                {
                     let PTy::Path(None, qp) = &**q else { unreachable!() };
                     ArrLen::Const(format!("{} as {}::{}", self_name(&qp.segs[0].name, self_ty), p.segs[0].name, p.segs[1].name))
                 }
@@ -462,7 +469,7 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     // (at the length, its line in the item's text: tysyn's only error with a position)
                     _ => match const_expr_text(x) {
                         // (`Self::N` in a struct's own field type: the struct's const)
-                        Some(t) if t.contains("Self::") => ArrLen::Const(self_in_text(&t, self_ty)),
+                        Some(t) if t.contains("Self::") || t.contains("Self as ") => ArrLen::Const(self_in_text(&t, self_ty)),
                         Some(t) => ArrLen::Const(t),
                         None => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                     },
@@ -1076,7 +1083,11 @@ fn self_in_text(t: &str, self_ty: Option<&TySyn>) -> String {
     let mut i = 0;
     while i < t.len() {
         let word = |j: usize| j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_');
-        if t[i..].starts_with("Self") && (i == 0 || !word(i - 1)) && !word(i + 4) {
+        // (a string's text is no path: `"Self as ".len()`)
+        if let Some(n) = quoted_len(&t[i..], &out) {
+            out.push_str(&t[i..i + n]);
+            i += n;
+        } else if t[i..].starts_with("Self") && (i == 0 || !word(i - 1)) && !word(i + 4) {
             out.push_str(&n);
             i += 4;
         } else {
@@ -1086,6 +1097,25 @@ fn self_in_text(t: &str, self_ty: Option<&TySyn>) -> String {
         }
     }
     out
+}
+
+/// The length of the string literal that t begins with (its quotes with it), after the text `before` (`r#`)
+fn quoted_len(t: &str, before: &str) -> Option<usize> {
+    if t.starts_with("'\"'") {
+        return Some(3);
+    }
+    let body = t.strip_prefix('"')?;
+    let hashes = before.len() - before.trim_end_matches('#').len();
+    if before[..before.len() - hashes].ends_with('r') {
+        let end = format!("\"{}", "#".repeat(hashes));
+        return Some(body.find(&end)? + 1 + end.len());
+    }
+    let mut escaped = false;
+    body.bytes().position(|c| {
+        let end = c == b'"' && !escaped;
+        escaped = c == b'\\' && !escaped;
+        end
+    }).map(|k| k + 2)
 }
 
 fn self_name(a: &str, self_ty: Option<&TySyn>) -> String {

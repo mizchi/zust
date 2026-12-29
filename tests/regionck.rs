@@ -8902,7 +8902,7 @@ fn part61_qualified_projections_review_cases() {
     errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Mid<B>: Sub<B> {}\ntrait Plain: Mid<u8> {}\nfn h<T: Plain>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(5, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "plain through levels differs");
     errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Mid<B>: Sub<B> {}\ntrait Top<C>: Mid<Vec<C>> {}\ntrait Plain: Mid<u8> {}\nfn f<T: Mid<u8>>(_: Option<<T as Get<u8>>::Out>) {}\nfn g<T: Top<u8>>(_: Option<<T as Get<Vec<u8>>>::Out>) {}\nfn h<T: Plain>(_: Option<<T as Get<u8>>::Out>) {}\nfn main() {}\n", &[], "levels match");
     // (a blanket impl's constant by its const arguments too: `PickN<(), 4>` is not `impl<T> PickN<T, 3> for T`'s)
-    errors_at("trait PickN<A, const N: usize> { const Q: u32; }\nimpl<T> PickN<T, 3> for T { const Q: u32 = 3; }\nfn main() { println!(\"{}\", <() as PickN<(), 4>>::Q); }\n", &[(3, "cannot find value")], "const argument differs");
+    errors_at("trait PickN<A, const N: usize> { const Q: u32; }\nimpl<T> PickN<T, 3> for T { const Q: u32 = 3; }\nfn main() { println!(\"{}\", <() as PickN<(), 4>>::Q); }\n", &[(3, "the trait bound `(): PickN<(), 4>` is not satisfied (E0277)")], "const argument differs");
 }
 
 #[test]
@@ -28111,5 +28111,103 @@ fn nested_option_callback_keeps_the_data_borrow_independent_of_the_getter() {
     for bad in [reborrow, local] {
         assert_ne!(src, bad);
         assert!(!check(&bad).is_empty());
+    }
+}
+
+
+/// An impl's constant of a fn pointer type may assume that the impl's types are well formed (`Evil<'a, 'b>` of a `struct
+/// Evil<'a, 'b: 'a>`): a use makes sure that they are
+#[test]
+fn a_use_of_an_impls_constant_has_its_types_well_formed() {
+    let table = "struct Evil<'a, 'b: 'a>(Option<&'a &'b ()>);\ntrait Foo<'a, 'b, T> { const C: fn(&'b u32) -> &'a u32; }\n\
+                 impl<'a, 'b> Foo<'a, 'b, Evil<'a, 'b>> for () { const C: fn(&'b u32) -> &'a u32 = |u| u; }\n\
+                 impl<'a, 'b> Evil<'a, 'b> { const D: fn(&'b u32) -> &'a u32 = |u| u; const N: &'a u32 = &4; }\n";
+    for body in [
+        "<()>::C(b)", "<Evil>::D(b)", "Evil::D(b)", "(Evil::<'a, 'b>::D)(b)", "{ let f = <Evil<'a, 'b>>::D; f(b) }", "{ let f = <() as Foo<'a, 'b, _>>::C; f(b) }",
+    ] {
+        let errors = check(&format!("{table}fn f<'a, 'b>(b: &'b u32) -> &'a u32 {{ {body} }}\nfn main() {{}}\n"));
+        assert!(errors.len() == 1 && errors[0].0 == 5 && errors[0].1.contains("may not live long enough"), "{body} {errors:?}");
+        let errors = check(&format!("{table}fn f<'a, 'b: 'a>(b: &'b u32) -> &'a u32 {{ {body} }}\nfn main() {{ let x = 5; let _ = *f(&x) + *Evil::N; }}\n"));
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+}
+
+/// A call of a method that a type parameter's bound with arguments gives, by its path (`<T as Tr<'r, X>>::m(t)`,
+/// `T::m(t)`): what it takes and gives is as the trait's declaration says for the bound's lifetimes
+#[test]
+fn a_path_call_of_a_bounds_method_has_the_lifetimes_of_the_bound() {
+    let table = "trait Get<'r, X> { fn get(&'r self, x: X) -> &'r u8; }\n";
+    let plain = "trait Get<X> { fn get(&self, x: X) -> &u8; }\n";
+    for (tr, bounds, params, ret, call, ok) in [
+        (table, "'r, T: Get<'r, u8>", "t: &'r T", "&'r u8", "T::get(t, 1)", true),
+        (table, "'r, T: Get<'r, u8>", "t: &'r T", "&'r u8", "<T as Get<'r, u8>>::get(t, 1)", true),
+        (table, "'r, T: Get<'r, u8>", "t: &'r T", "&'r u8", "<T as Get<u8>>::get(t, 1)", true),
+        (table, "'r, X, T: Get<'r, X>", "t: &'r T, x: X", "&'r u8", "<T as Get<'r, X>>::get(t, x)", true),
+        (table, "'r, T: Get<'r, u8>", "t: &T", "u8", "*T::get(t, 1)", false),
+        (table, "'r, T: Get<'r, u8>", "t: &T", "u8", "*<T as Get<'r, u8>>::get(t, 1)", false),
+        (table, "'r, T: Get<'r, u8>", "t: &'r T", "&'static u8", "T::get(t, 1)", false),
+        (table, "'r, 'a, T: Get<'r, u8>", "t: &'a T", "&'a u8", "<T as Get<u8>>::get(t, 1)", false),
+        (plain, "T: Get<u8>", "t: &T", "&u8", "T::get(t, 1)", true),
+        (plain, "X, T: Get<X>", "t: &T, x: X", "&u8", "<T as Get<X>>::get(t, x)", true),
+        (plain, "T: Get<u8>", "t: &T", "&'static u8", "T::get(t, 1)", false),
+        (plain, "X, T: Get<X>", "t: &T, x: X", "&'static u8", "<T as Get<X>>::get(t, x)", false),
+    ] {
+        let src = format!("{tr}fn f<{bounds}>({params}) -> {ret} {{ {call} }}\nfn main() {{}}\n");
+        let errors = check(&src);
+        if ok {
+            assert!(errors.is_empty(), "{src} {errors:?}");
+        } else {
+            assert!(errors.len() == 1 && errors[0].0 == 2 && errors[0].1.contains("may not live long enough"), "{src} {errors:?}");
+        }
+    }
+}
+
+/// A closure in a closure: what the outer one leaves to its caller to relate (its parameters' lifetimes, those of the
+/// function it is in) the inner one leaves to it, and what neither may assume is an error of the inner one
+#[test]
+fn a_closure_in_a_closure_leaves_the_same_lifetimes_to_its_caller() {
+    let table = "fn call<A, R>(a: A, f: impl FnOnce(A) -> R) -> R { f(a) }\nfn hr<R>(f: impl for<'x> FnOnce(&'x u8) -> R) -> R { f(&1) }\nfn stat(_: &'static str) {}\n";
+    for body in [
+        "<'a>(v: &mut &'a u8, w: &'a u8) { call(v, |x| { call(1, |_| { *x = w; }); }); }",
+        "<'a>(v: &mut &'a u8, w: &'a u8) { call(v, |x| { call(1, |_| { call(2, |_| { *x = w; }); }); }); }",
+        "() { call(\"a\", |x| { call(1, |_| stat(x)); }); }",
+        "() { let mut v: Vec<&'static str> = vec![]; call(\"a\", |x| { call(1, |_| v.push(x)); }); }",
+        "<T>(p: T, next: &mut Option<T>) { call(next, |next| { call(1, |_| { *next = Some(p); }); }); }",
+        "<T: ?Sized>(p: std::ptr::NonNull<T>, next: &mut Option<std::ptr::NonNull<T>>) { call(next, |next| { call(1, |_| { *next = Some(p); }); }); }",
+    ] {
+        let errors = check(&format!("{table}pub fn f{body}\nfn main() {{}}\n"));
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    for body in [
+        "(v: &mut &u8) { hr(|x| { call(1, |_| { *v = x; }); }); }",
+        "<'a, 'b>(v: &mut &'a u8, w: &'b u8) { call(1, |_| { call(1, |_| { *v = w; }); }); }",
+        "() { let mut z: Vec<&u8> = vec![]; hr(|x| { call(1, |_| { z.push(x); }); }); }",
+        "<'a, 'b>(v: &mut &'a u8, w: &'b u8, u: &u8) { call(u, |x| { call(1, |_| { let _ = x; *v = w; }); }); }",
+    ] {
+        let errors = check(&format!("{table}pub fn f{body}\nfn main() {{}}\n"));
+        assert!(errors.len() == 1 && errors[0].0 == 4 && errors[0].1.contains("may not live long enough"), "{body} {errors:?}");
+    }
+}
+
+/// `self: Pin<&mut Self>` in an impl for a type of which one argument projects another (`Two<F, F::Output>`): the two have
+/// the lifetimes that they have in every other type
+#[test]
+fn a_pinned_receiver_of_a_type_with_a_projected_argument() {
+    let table = "use std::future::Future;\nuse std::pin::Pin;\npub struct Two<A, B>(A, B);\npub struct Proj<'p, A, B>(&'p mut A, &'p mut B);\n\
+                 impl<A, B> Two<A, B> { fn project<'p>(self: Pin<&'p mut Self>) -> Proj<'p, A, B> { todo!() } }\n\
+                 pub trait Done<I> { type E; fn done<'s>(self: Pin<&'s mut Self>) -> Option<&'s mut I>; }\n";
+    for (item, ok) in [
+        ("impl<F: Future> Two<F, F::Output> { pub fn g(mut self: Pin<&mut Self>) { let _x = self.as_mut().project(); } }", true),
+        ("impl<F: Future, I> Done<I> for Two<F, F::Output> where F::Output: Done<I> { type E = <F::Output as Done<I>>::E; fn done<'s>(mut self: Pin<&'s mut Self>) -> Option<&'s mut I> { let _x = self.as_mut().project(); None } }", true),
+        ("impl<F: Future> Two<F, F::Output> { pub fn g<'s>(self: Pin<&'s mut Self>) -> &'s mut F::Output { self.project().1 } }", true),
+        ("impl<F: Future> Two<F, F::Output> { pub fn g<'s, 'u>(self: Pin<&'s mut Self>, _: &'u u8) -> Pin<&'u mut Self> { self } }", false),
+        ("impl<F: Future> Two<F, F::Output> { pub fn g<'s, 'u>(self: &'s mut Self, _: &'u u8) -> &'u mut F::Output { &mut self.1 } }", false),
+    ] {
+        let errors = check(&format!("{table}{item}\nfn main() {{}}\n"));
+        if ok {
+            assert!(errors.is_empty(), "{item} {errors:?}");
+        } else {
+            assert!(errors.len() == 1 && errors[0].0 == 7 && errors[0].1.contains("may not live long enough"), "{item} {errors:?}");
+        }
     }
 }

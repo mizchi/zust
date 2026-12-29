@@ -4699,6 +4699,14 @@ impl Cx<'_> {
                 let Some(Lit::Int(i)) = lit::lit(l) else { unreachable!() };
                 i.base10_digits().parse::<u32>().or_else(|er| err(SP, er))
             }
+            Expr::Path(q, p) if let Some(constant) = self.trait_const_at(e) => {
+                // (only a bound of the fn tells which constant it is, `where (): Tr<N>` of `[0; <()>::C]`)
+                if self.user_code && self.prog.trait_const_of_path(q.as_deref(), p, &self.env, None).is_none() {
+                    return Err(self.at(p.pos, "constant expression depends on a generic parameter".to_string()));
+                }
+                let (n, _) = self.prog.trait_const_int(&constant, 0).or_else(|er| err(SP, er))?;
+                u32::try_from(n).map_err(|_| "array length exceeds the supported range".into())
+            }
             Expr::Path(..) if let Some(n) = self.const_generic(e) => {
                 u32::try_from(n).map_err(|_| "array length exceeds the supported range".into())
             }

@@ -145,6 +145,15 @@ pub struct Clause {
     pub maybe_unsized: u64,
 }
 
+impl Clause {
+    /// Whether the solution gives a parameter of the program's impl that is Sized an unsized type: `impl<T> Tr for
+    /// Arc<T>` is no `Arc<dyn Tr>`'s, that of a `T: ?Sized` is
+    fn unsized_for_sized(&self, p: &Program, sol: &[Option<Ty>]) -> bool {
+        (self.item as u32) < p.std_items_from
+            && sol.iter().enumerate().any(|(k, ty)| ty.is_some_and(Ty::is_unsized) && (k >= 64 || self.maybe_unsized & 1 << k == 0))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ImplProjection {
     item: usize,
@@ -2646,6 +2655,9 @@ impl TraitDb {
             {
                 continue;
             }
+            if c.unsized_for_sized(p, &sol) {
+                continue;
+            }
             // (or one not exact only by a std bound's bindings, `Fut: Future<Output = Res>`, which the proof read)
             if found.is_some() || !(c.exact || c.loose) || !c.where_ok {
                 return None;
@@ -2684,6 +2696,9 @@ impl TraitDb {
                 _ => return None,
             }
             cx.infer_projection_parameters(c, &mut sol);
+            if c.unsized_for_sized(p, &sol) {
+                continue;
+            }
             if cx.body(FUEL, c, &sol) != Ans::Yes {
                 continue;
             }
