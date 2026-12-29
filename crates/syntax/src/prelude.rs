@@ -9062,6 +9062,7 @@ fn writes_array_len(src: &str) -> bool {
 /// literal (`let a = [1, 2]; a.map(f)`): not an Option's `w.map(f)` or an iterator's `v.iter().map(f)`
 fn map_on_array(src: &str) -> bool {
     let b = src.as_bytes();
+    let mut seen: Vec<&str> = vec![];
     crate::lexer::match_indices_mm(src, ".map(").any(|(i, _)| {
         if i == 0 {
             return false;
@@ -9076,13 +9077,17 @@ fn map_on_array(src: &str) -> bool {
             return true;
         }
         let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
-        st < i && !b[st].is_ascii_digit() && bound_to_array(src, &src[st..i], 0)
+        st < i && !b[st].is_ascii_digit() && bound_to_array(src, &src[st..i], &mut seen)
     })
 }
 
 /// Whether some `name = ..` of the text is of an array literal, also in a pointer (`let a = Box::new([1, 2]);`), or of a
-/// reference to a name that is (`let r = &a;`)
-fn bound_to_array(src: &str, name: &str, depth: u32) -> bool {
+/// reference to a name that is (`let r = &a;`). Each name is looked for once: those of seen are bound to none
+fn bound_to_array<'a>(src: &'a str, name: &'a str, seen: &mut Vec<&'a str>) -> bool {
+    if seen.contains(&name) {
+        return false;
+    }
+    seen.push(name);
     let bound = format!("{name} = ");
     crate::lexer::match_indices_mm(src, &bound).any(|(at, _)| {
         let value = &src[at + bound.len()..];
@@ -9092,7 +9097,7 @@ fn bound_to_array(src: &str, name: &str, depth: u32) -> bool {
         let word = |s: &str| s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')).unwrap_or(s.len());
         if let Some(target) = value.strip_prefix('&') {
             let target = target.strip_prefix("mut ").unwrap_or(target);
-            return depth < 2 && word(target) > 0 && bound_to_array(src, &target[..word(target)], depth + 1);
+            return word(target) > 0 && bound_to_array(src, &target[..word(target)], seen);
         }
         value[..word(value)].ends_with("::new") && value[word(value)..].starts_with("([")
     })
@@ -9108,6 +9113,11 @@ fn arrays_bound_to_names() {
     for code in ["let a = Some(1); a.map(f)", "let a = Cell::new(1); a.map(f)", "let a = &a; a.map(f)", "let r = &o; let o = Some([1]); r.map(f)"] {
         assert!(!map_on_array(code), "{code}");
     }
+    // (each name is looked for once, however many bindings refer to it)
+    let shadowed = "fn f() { let a = Some(1); let a = &a; a.map(g); }\n".repeat(400);
+    let start = std::time::Instant::now();
+    assert!(!map_on_array(&shadowed));
+    assert!(start.elapsed().as_secs() < 5);
 }
 
 #[cfg(test)]

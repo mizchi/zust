@@ -6236,6 +6236,10 @@ pub fn ty_text(t: &Ty) -> String {
         Ty::Slice(i) => format!("[{}]", ty_text(i)),
         Ty::Array(i, _) => format!("[{}; N]", ty_text(i)),
         Ty::Tuple(v) => {
+            // (`(T,)`: without its comma it is T in parentheses, which the text is read as again)
+            if let [one] = v.as_slice() {
+                return format!("({},)", ty_text(one));
+            }
             let v: Vec<String> = v.iter().map(ty_text).collect();
             format!("({})", v.join(", "))
         }

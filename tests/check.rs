@@ -28815,6 +28815,7 @@ fn a_loop_borrows_what_its_reference_does() {
         ("fn h(mut m: HashMap<u8, u8>) { let r = &mut m; for (k, v) in r { *v = m.len() as u8; } }", "cannot use `m` because it was mutably borrowed"),
         ("fn h(m: &mut HashMap<u8, Vec<u8>>) { for x in m.get_mut(&1).unwrap() { m.clear(); } }", "cannot use `m` because it was mutably borrowed"),
         ("fn h(m: &mut HashMap<u8, Vec<u8>>) { for x in m.entry(1).or_default() { m.clear(); } }", "cannot use `m` because it was mutably borrowed"),
+        ("fn h(c: &std::cell::RefCell<Vec<u8>>) { let mut g = c.borrow_mut(); for x in g[1..][..1].iter_mut() { *x = g.len() as u8; } }", "cannot use `g` because it was mutably borrowed"),
         ("fn h(mut o: Option<u8>) { let r = &o; for x in r.iter() { o = None; } }", "(E0506)"),
         ("fn h(mut o: Option<u8>) { let r = &o; for x in r { o = None; } }", "(E0506)"),
         ("fn h(mut o: Option<u8>) { for x in o { o = None; } }", ""),
@@ -29070,4 +29071,39 @@ fn a_vecs_reference_as_a_generic_argument() {
     }
     let errors = check(&format!("{table}impl<T: Key> Set<T> {{ fn m(t: T) -> u8 {{ let mut inner = vec![t]; let k = first(inner.as_mut()); drop(inner); k.key() }} }}\n"));
     assert!(errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains("cannot use `inner` because it was mutably borrowed"), "{errors:?}");
+}
+
+/// The trait's arguments of a bound of the caller's beside those a path writes: an item two of its traits have is each
+/// one's own, a left-out argument is read as a written one is, and a parameter's name is of any letters
+#[test]
+fn a_bounds_arguments_by_their_text() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (source, line) in [
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A + B + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 3),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A + B + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as A>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait Src { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<\u{53c2}\u{6570}: Src + Take<<\u{53c2}\u{6570} as Src>::Item>>() -> u8 {\n\
+          <\u{53c2}\u{6570} as Take<<\u{53c2}\u{6570} as Src>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait Src { type Item; } trait Get<A = <Self as Src>::Item>: Src { fn get() -> u8 { 2 } }\n\
+          fn h<T: Src + Get>() -> u8 {\n<T as Get<<T as Src>::Item>>::get() }\nfn main() {}\n", 0),
+        ("trait Tr { fn t(&self) -> u8; } fn need<U: Tr>(u: U) -> u8 { u.t() } struct W<T>(T);\n\
+          impl<T: Copy> W<T> where (T,): Tr { fn q(&self) -> u8 {\nneed((self.0,)) } }\nfn main() {}\n", 0),
+        ("trait Tr { fn t(&self) -> u8; } fn need<U: Tr>(u: U) -> u8 { u.t() } struct W<T>(T);\n\
+          impl<T: Copy> W<T> where (T,): Tr { fn q(&self) -> u8 {\nneed(self.0) } }\nfn main() {}\n", 3),
+    ] {
+        let errors = check(source);
+        let right = if line == 0 { errors.is_empty() } else { errors.len() == 1 && errors[0].line == line && errors[0].msg.contains("E0277") };
+        assert!(right, "{source} {errors:?}");
+    }
+}
+
+/// A file that ends inside an anonymous constant's `use` is an error, not a panic
+#[test]
+fn a_file_ends_in_an_anonymous_constant() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for source in ["const _: () = { use", "const _: () = { { use", "fn main() {}\nconst _: () = { use", "fn main() {}\nconst _: () = { use crate"] {
+        assert!(!check(source).is_empty(), "{source}");
+    }
 }

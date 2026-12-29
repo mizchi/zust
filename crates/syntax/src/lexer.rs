@@ -5185,7 +5185,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize, crate
                 && is_sym(root + 3, b';');
             // (a trait of the program's own by its name, zerocopy's `use crate::pointer::cast::CastExact;`, goes out
             // under a name of the block's, as a fn body's import does; not `*` nor `as _`)
-            let own_names = matches!(tok(root), b"crate" | b"self" | b"super") && {
+            let own_names = root < toks.len() && matches!(tok(root), b"crate" | b"self" | b"super") && {
                 let mut e = root;
                 while e < toks.len() && !is_sym(e, b';') && !is_sym(e, b'*') && !(ident(e) && tok(e) == b"_") {
                     e += 1;

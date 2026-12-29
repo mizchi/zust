@@ -1602,12 +1602,16 @@ impl Cx<'_> {
         // (`copied` / `cloned` of the elements themselves, references an array or a Vec by value holds: `for x in
         // refs.into_iter().cloned()` of a `Vec<&String>`)
         let mut through = false;
+        let mut through_clone = false;
         for a in &adapters {
             match a.as_str() {
                 "iter" => mode = Some(false),
                 "iter_mut" => mode = Some(true),
                 "copied" | "cloned" => {
-                    through |= mode.is_none();
+                    if mode.is_none() && !through {
+                        through = true;
+                        through_clone = a == "cloned";
+                    }
                     mode = None;
                 }
                 _ => {}
@@ -1692,11 +1696,18 @@ impl Cx<'_> {
         let clone_elems = mode.is_none() && borrowed && !through && adapters.iter().any(|a| a == "cloned") && !prim;
         let (val, vt) = match mode {
             Some(m) => (Some(addr), Ty::Ref(m, intern(elem))),
-            None if through && let Ty::Ref(false, _) = elem => {
+            None if through && let Ty::Ref(false, inner) = elem => {
                 let (reference, _) = self.read(Place::Mem(addr, 0, elem));
-                self.bind("__exr_cl".into(), elem, reference);
-                let ce = self.keep_expr(mcall(path_expr("__exr_cl"), "clone", vec![]));
-                self.expr(ce, None)?
+                if through_clone {
+                    self.bind("__exr_cl".into(), elem, reference);
+                    let ce = self.keep_expr(mcall(path_expr("__exr_cl"), "clone", vec![]));
+                    self.keep_to_std(ce, *inner);
+                    self.expr(ce, Some(*inner))?
+                } else if let Some(reference) = reference {
+                    self.read(Place::Mem(reference, 0, *inner))
+                } else {
+                    (None, *inner)
+                }
             }
             None if clone_elems => {
                 self.bind("__exr_cl".into(), Ty::Ref(false, intern(elem)), Some(addr));

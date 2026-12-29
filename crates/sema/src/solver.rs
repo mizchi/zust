@@ -1974,7 +1974,7 @@ impl<'p> Solver<'p> {
                     if let Ty::Param(i) = a {
                         if let Some(slot) = pv.get_mut(*i as usize) {
                             // (`impl<A> Group for (A, A)`, the one impl it may be: both parts are of A's type)
-                            if let Some(first) = slot.replace(vv) && defs.clone().next().is_none() {
+                            if let Some(first) = slot.replace(vv) && defs.clone().next().is_none() && !prog.blanket_traits.contains(&def.trait_name) {
                                 self.unify(first, vv);
                             }
                         }

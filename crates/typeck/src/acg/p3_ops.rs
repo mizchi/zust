@@ -4177,7 +4177,11 @@ impl Cx<'_> {
                 Expr::Array(values) if values.is_empty() => Some(Ty::Array(intern(element), 0)),
                 _ => self.indexed_method_result(e, element),
             });
-            match self.expr(e, expected)? {
+            // (the parts of a new value are read, also one that is written to: `&mut [*g][..]`)
+            let pm = std::mem::take(&mut self.bk.place_mut);
+            let made = self.expr(e, expected);
+            self.bk.place_mut = pm;
+            match made? {
                 (None, Ty::Never) => return Ok(None),
                 (Some(a), t) if t.is_agg() => {
                     if block {

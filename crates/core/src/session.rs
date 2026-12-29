@@ -37426,6 +37426,12 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             }
             out
         };
+        // (whether a bound of the parameter's gives an associated type of the name by another trait than owner, or a
+        // supertrait of its does: `C::Item` is then not owner's alone)
+        let shared = |owner: &str, item: &str| prog.assoc_bounds.keys().any(|(t, n)| n == item && {
+            let t = t.rsplit("::").next().unwrap_or(t);
+            t != owner && bounds.iter().any(|b| prog.bound_implies(b, &[t], false, 0))
+        });
         // (a projection of the parameter one way, `C::Item`, whether written so, `<C as Src>::Item` or, in a trait's
         // supertraits, `Self::Item`)
         let plain = |t: &str| -> String {
@@ -37445,8 +37451,14 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                     depth == 0
                 });
                 let Some((k, _)) = close else { break };
-                if t[start + k + 1..].trim_start().starts_with("::") {
+                let owner = t[start..start + k].trim_start().trim_start_matches("as ").split('<').next().unwrap_or("").trim();
+                let owner = owner.rsplit("::").next().unwrap_or(owner);
+                let Some(item) = t[start + k + 1..].trim_start().strip_prefix("::") else { continue };
+                let item = item.trim_start();
+                let item = &item[..item.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(item.len())];
+                if !shared(owner, item) {
                     t = format!("{}{}{}", &t[..at], s.name, &t[start + k + 1..]);
+                    from = at + s.name.len();
                 }
             }
             bare(&t)
@@ -37481,7 +37493,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                         }
                         out.push(c);
                     }
-                    v.push(bare(&out));
+                    v.push(plain(&out));
                 }
                 Some(v)
             };
