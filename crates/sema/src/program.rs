@@ -13392,6 +13392,25 @@ impl Program {
         })
     }
 
+    /// Whether the methods of tr on t, a type parameter's placeholder, are those of a bound of t that writes no type
+    /// arguments of its trait (`T: Tr<'a>`, `T: Tr` of `trait Tr<R = u8>`), so that `T::Out` is the bound's own, too
+    /// (assoc_of0, defaulted_bound_projection). args: the trait's type arguments of the call
+    #[cold]
+    #[inline(never)]
+    pub fn bound_without_args_gives(&self, t: Ty, tr: &str, args: &[Ty]) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        self.user_traits.contains(tr)
+            && (args.is_empty() || self.has_trait_type_defaults(tr) && self.trait_args_with_defaults(tr, t, &[], args.len()).as_deref() == Some(args))
+            && self.structs[sid as usize].placeholder.iter().flatten().any(|bound| {
+                let head = bound.split('<').next().unwrap_or(bound).trim();
+                let head = head.path_tail().unwrap_or(head);
+                if head != tr {
+                    return self.trait_leads_to(head, tr);
+                }
+                !bound.contains('=') && bound.split_once('<').is_none_or(|(_, args)| written_type_args(args.trim_end().trim_end_matches('>')).is_empty())
+            })
+    }
+
     /// How many arguments tr takes, for a trait with defaults
     fn trait_arity(&self, tr: &str) -> usize {
         if self.right_side_is_self(tr) { 1 } else { self.trait_type_defaults.get(tr).map_or(0, |(_, defaults)| defaults.len()) }

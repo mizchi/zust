@@ -28924,3 +28924,64 @@ fn a_bounds_fn_is_not_the_blanket_impls() {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// The same beside an impl for any type whose bounds do hold, and through references: the call and the associated type
+/// are both the bound's, so they agree. An associated type of a trait with a lifetime keeps the loans it was made with
+#[test]
+fn a_bounds_fn_beside_a_blanket_impl_that_holds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (parameters, bound, lifetime) in [("", "Tr", ""), ("<'a>", "Tr<'a>", "'a, "), ("<R = u8>", "Tr", "")] {
+        let of = if lifetime.is_empty() { "" } else { parameters };
+        for blanket in ["", "T", "T: Clone"] {
+            let blanket = match blanket {
+                "" => String::new(),
+                b => format!("impl<{lifetime}{b}> Tr{of} for T {{ type D = W<u8>; fn mk(&self) -> W<u8> {{ W(1) }} }}"),
+            };
+            for (parameter, ret, body) in [
+                ("x: T", "T::D", "x.mk()"),
+                ("x: &T", "T::D", "x.mk()"),
+                ("x: &T", "T::D", "T::mk(x)"),
+                ("x: &T", "T::D", "<T as Tr>::mk(x)"),
+                ("x: &mut T", "T::D", "x.mk()"),
+                ("x: Vec<T>", "T::D", "x[0].mk()"),
+                ("x: &T", "T::D", "let d: T::D = x.mk(); d"),
+                ("x: Option<&T>", "Option<T::D>", "x.map(|j| j.mk())"),
+                ("x: &[T]", "Vec<T::D>", "x.iter().map(|j| j.mk()).collect()"),
+            ] {
+                // (an impl for any `T` holds of `&mut T` itself, which the method call finds first)
+                if blanket.contains("T> Tr") && parameter == "x: &mut T" {
+                    continue;
+                }
+                let copies = if blanket.contains("Clone") { " + Clone" } else { "" };
+                let source = format!(
+                    "struct W<T>(T);\ntrait Tr{parameters} {{ type D; fn mk(&self) -> Self::D; }}\n{blanket}\n\
+                     fn f<{lifetime}T: {bound}{copies}>({parameter}) -> {ret} {{ {body} }}\nfn main() {{}}\n"
+                );
+                let errors = check(&source);
+                assert!(errors.is_empty(), "{source} {errors:?}");
+            }
+        }
+    }
+    let table = "trait Foo<'a> { type Bar; fn get(&'a self) -> Self::Bar; }\n\
+                 impl<'a, T: 'a> Foo<'a> for T { type Bar = &'a T; fn get(&'a self) -> &'a T { self } }\n\
+                 fn den<'a, T: Foo<'a>>(x: &'a T) -> <T as Foo<'a>>::Bar { x.get() }\n\
+                 fn main() {}\n";
+    for call in ["den(&x)", "x.get()", "T::get(&x)", "Foo::get(&x)", "<T as Foo>::get(&x)"] {
+        for (after, moved) in [("drop(x); drop(b);", true), ("drop(b); drop(x);", false)] {
+            let source = format!("{table}fn f<T: for<'a> Foo<'a>>(x: T) {{ let b = {call}; {after} }}\n");
+            let errors = check(&source);
+            let right = if moved { errors.len() == 1 && errors[0].line == 5 && errors[0].msg.contains("x") } else { errors.is_empty() };
+            assert!(right, "{source} {errors:?}");
+        }
+    }
+    // (jni's: a trait's fn whose result has an `impl Trait` in it)
+    let errors = check(
+        "use std::ops::Deref;\n\
+         struct Env<'e>(&'e u8);\n\
+         trait Reference<'l> { fn look<'c>(env: &'c Env<'l>) -> Result<impl Deref<Target = u8> + 'c, u8>; }\n\
+         impl<'l> Reference<'l> for u16 { fn look<'c>(env: &'c Env<'l>) -> Result<impl Deref<Target = u8> + 'c, u8> { Ok(env.0) } }\n\
+         fn f<'l, T: Reference<'l>>(env: &Env<'l>) -> u8 { match T::look(env) { Ok(c) => *c, Err(e) => e } }\n\
+         fn main() {}\n",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}

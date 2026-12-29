@@ -15932,7 +15932,8 @@ impl Cx<'_> {
                     let count = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
                     args.get(1..count).is_some_and(|trait_args| self.has_structured_bound(tr, args[0], trait_args))
                 });
-            let held_parameter = tr0.is_some_and(|tr| self.placeholder_holds_trait(args[0], tr));
+            let held_parameter = tr0.is_some_and(|tr| self.placeholder_holds_trait(args[0], tr)
+                || self.prog.is_placeholder_ty(args[0]) && self.prog.bound_without_args_gives(args[0], tr, args.get(1..self.prog.trait_ngen.get(tr).copied().unwrap_or(1)).unwrap_or(&[])));
             let from_where = held_debug || held_user || held_parameter || (self.is_prelude_sub_declaration(id)
                 && matches!(args.as_slice(), [lhs, rhs] if self.has_structured_sub_bound(*lhs, *rhs)));
             let imp = match args[0] {

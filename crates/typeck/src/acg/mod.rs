@@ -8987,12 +8987,16 @@ impl Cx<'_> {
             if p.segs.len() >= 2 {
                 let tr = &p.segs[p.segs.len() - 2].name;
                 let by_bound = || p.segs[0].args.is_empty()
-                    && (self.placeholder_holds_trait(t, tr) || self.prog.any_placeholder() && self.where_clause_holds_trait(t, tr))
-                    || self.prog.is_placeholder_ty(t) && self.placeholder_holds_trait_with_arguments(t, tr);
-                if p.segs.len() == 2 && by_bound()
+                    && (self.placeholder_holds_trait(t, tr) || self.where_clause_holds_trait(t, tr));
+                // (not one whose result hides a type that is not known here, `fn load<'c>() -> Result<impl Deref + 'c, E>`,
+                // whose declaration has `()` for it)
+                let by_bound_args = |id: u32| self.prog.is_placeholder_ty(t) && self.placeholder_holds_trait_with_arguments(t, tr)
+                    && !(self.prog.sigs[id as usize].ret == Ty::Unit && self.prog.sigs[id as usize].ret_from >> 63 == 0);
+                if p.segs.len() == 2 && self.prog.any_placeholder()
                     && let Some(id) = self.prog.traits.get(tr).and_then(|items| items.iter().copied().find(|&id| {
                         self.prog.names[id as usize].rsplit("::").next() == Some(m.as_str())
                     }))
+                    && (by_bound() || by_bound_args(id))
                 {
                     return Some((id, &self.prog.sigs[id as usize]));
                 }

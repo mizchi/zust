@@ -13294,6 +13294,14 @@ impl Inf<'_> {
                 }).or(Some(id))
             })
         });
+        // (nor, of a type parameter's placeholder, that of an impl for any type of a trait its own bound gives: the bound's
+        // (placeholder_decl), whose associated types are not the impl's)
+        if let (Some(id), Some(s)) = (callee, sid) && self.rigid_calls.is_some()
+            && matches!(prog.sigs[id as usize].self_ty, Some(Ty::Param(_)))
+            && prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| prog.bound_without_args_gives(Ty::Struct(s), crate::traits::trait_name(tr), &[]))
+        {
+            callee = None;
+        }
         // (a method with `self` of both `impl Tr for S` and `impl Tr for &S`, `(&s).into_iter()`: rustc's probe takes
         // the reference's impl at the receiver's own step, before the struct's at the deref's (`S::__ref_m`, as the
         // lowering calls it), also while the struct's arguments are not known yet, `Stack { items: vec![1, 2] }`)
