@@ -6171,3 +6171,145 @@ pub mod fmt {
     assert_eq!(want, "false true false\nSome(10)\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn std_module_import_beside_a_glob_and_a_fn_of_its_name() {
+    // cexpr's `use std::char;`, `use nom::character::complete::{char, ..};` and `use nom::*;`: the module, the fn and
+    // the primitive type are three things of one name
+    let (got, want) = zustc_and_rustc(
+        "std_module_beside_glob",
+        &[
+            ("ws.txt", "lib nomx nomx.rs edition=2018\nlib cex cex.rs nomx edition=2018\nbin app app.rs cex edition=2021\n"),
+            ("nomx.rs", r#"
+pub mod character {
+    pub mod complete {
+        pub fn char(c: char) -> impl Fn(&str) -> Option<char> {
+            move |text| text.chars().next().filter(|&d| d == c)
+        }
+        pub fn one_of(set: &'static str) -> impl Fn(&str) -> Option<char> {
+            move |text| text.chars().next().filter(|&d| set.contains(d))
+        }
+    }
+}
+pub mod internal {
+    pub enum Needed {
+        Size(usize),
+    }
+}
+pub use self::internal::*;
+"#),
+            ("cex.rs", r#"
+pub mod literal {
+    use nomx::character::complete::{char, one_of};
+    use nomx::*;
+    use std::char;
+    use std::str::{self, FromStr};
+    #[derive(Debug)]
+    pub enum CChar {
+        Char(char),
+        Raw(u64),
+    }
+    pub fn escaped(text: &str) -> Option<CChar> {
+        let found = char('\\')(text)?;
+        char::from_u32(found as u32 + 1).map(CChar::Char)
+    }
+    pub fn show() {
+        let _ = Needed::Size(1);
+        println!("{:?} {:?} {:?}", escaped("\\x"), escaped("y"), one_of("ab")("b"));
+        println!("{:?} {:?} {:?}", str::from_utf8(b"a"), u8::from_str("3"), CChar::Raw(1));
+    }
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    cex::literal::show();
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "Some(Char(']')) None Some('b')\nOk(\"a\") Ok(3) Raw(1)\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn where_clause_with_the_traits_default_argument_meets_a_dependency_impl() {
+    // elliptic-curve and p256: `where Self: CtEq` with `trait CtEq<Rhs = Self>`, for a fn of a trait another crate
+    // declares under the same name (the generic body, which only a check looks at)
+    let dir = std::env::temp_dir().join(format!("zustc_ws_where_default_argument_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, text) in [
+        ("ws.txt", "lib a a.rs edition=2018\nlib b b.rs a edition=2021\nbin app app.rs b a edition=2021\n"),
+        ("a.rs", r#"
+pub trait ConstantTimeEq {
+    fn ct_eq(&self, other: &Self) -> bool;
+}
+"#),
+        ("b.rs", r#"
+pub trait CtEq<Rhs = Self>
+where
+    Rhs: ?Sized,
+{
+    fn ct_eq(&self, other: &Rhs) -> u8;
+}
+pub trait CtEqSlice: CtEq + Sized {}
+impl CtEq for u8 {
+    fn ct_eq(&self, other: &u8) -> u8 {
+        (self == other) as u8
+    }
+}
+impl CtEqSlice for u8 {}
+impl<T: CtEqSlice> CtEq for [T] {
+    fn ct_eq(&self, other: &[T]) -> u8 {
+        self.iter().zip(other).all(|(a, b)| a.ct_eq(b) != 0) as u8
+    }
+}
+impl<T, const N: usize> CtEq for [T; N]
+where
+    T: CtEqSlice,
+{
+    fn ct_eq(&self, other: &[T; N]) -> u8 {
+        self.as_slice().ct_eq(other.as_slice())
+    }
+}
+pub struct CtOption<T> {
+    value: T,
+    some: u8,
+}
+impl<T> CtOption<T> {
+    pub fn new(value: T) -> Self {
+        CtOption { value, some: 1 }
+    }
+}
+impl<T: CtEq> CtEq for CtOption<T> {
+    fn ct_eq(&self, other: &CtOption<T>) -> u8 {
+        (self.some & other.some & self.value.ct_eq(&other.value)) | ((1 - self.some) & (1 - other.some))
+    }
+}
+impl<T: CtEq> CtEqSlice for CtOption<T> {}
+impl<T> a::ConstantTimeEq for CtOption<T>
+where
+    Self: CtEq,
+{
+    fn ct_eq(&self, other: &Self) -> bool {
+        CtEq::ct_eq(self, other) != 0
+    }
+}
+"#),
+        ("app.rs", r#"
+use a::ConstantTimeEq;
+fn main() {
+    let some = b::CtOption::new([1u8, 2]);
+    println!("{} {}", some.ct_eq(&b::CtOption::new([1u8, 2])), some.ct_eq(&b::CtOption::new([1u8, 3])));
+}
+"#),
+    ] {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    rustc_build(&crates, &dir.join("target_rustc"));
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    let checks = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+    let errors: Vec<_> = checks.into_iter().flat_map(|x| x.errors).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(errors.is_empty(), "{errors:?}");
+}

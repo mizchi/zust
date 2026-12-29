@@ -3435,12 +3435,15 @@ impl<'p> Solver<'p> {
             let Some(pattern) = c.self_ty else { continue };
             let mut fit = ImplFit { concrete: Some(Default::default()), ..ImplFit::default() };
             if self.fits_in(recv, pattern, 0, &mut fit) {
-                fitting.push((c, fit.concrete.unwrap_or_default()));
+                fitting.push((c, fit));
             }
         }
+        let mut params = vec![];
         let c = match (fitting.len(), of_base.as_slice()) {
             (1, _) => {
-                let (c, concrete) = fitting.pop().unwrap();
+                let (c, fit) = fitting.pop().unwrap();
+                params = fit.params;
+                let concrete = fit.concrete.unwrap_or_default();
                 for (var, ty) in concrete {
                     let r = self.find(var);
                     if self.shape[r as usize].is_none() && self.int_lit.get(r as usize).copied().unwrap_or(false) && ty.is_int() {
@@ -3459,7 +3462,15 @@ impl<'p> Solver<'p> {
             return;
         }
         let blanket = clauses.iter().any(|c| matches!(c.self_ty, None | Some(Ty::Param(_))));
-        for (&a, v) in args.iter().zip(vars) {
+        // (and what the impl's type parameters are within an argument, a union's `A` in `TupleUnion<(WA<A>, WA<B>)>`:
+        // the literals of a union in it, by the parameter's own bounds)
+        let within: Vec<(Ty, u32)> = params.iter().enumerate()
+            .filter_map(|(g, binds)| match binds.first() {
+                Some(&FitBind::Var(v)) => Some((Ty::Param(g as u8), v)),
+                _ => None,
+            })
+            .filter(|(g, _)| !args.contains(g)).collect();
+        for (a, v) in args.iter().copied().zip(vars).chain(within) {
             let Ty::Param(_) = a else {
                 // (a type without parameters the impl writes, `impl Sink for W<u16>` or `.. for W<Option<u16>>`: an
                 // argument with a literal in it is that type, as rustc selects the one impl for `W<{integer}>`, not

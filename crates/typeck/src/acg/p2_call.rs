@@ -3044,7 +3044,9 @@ impl Cx<'_> {
     fn assoc_placeholder_bound_args(&self, sid: u32, trait_name: &str) -> Option<Vec<Ty>> {
         self.prog.assoc_placeholder_of(sid)?;
         let mut found = Vec::new();
-        for bound in self.prog.structs[sid as usize].placeholder.as_ref()? {
+        // (`AsRef<JClass>` of `type Output: AsRef<T>` in a `trait Desc<T>`: not this fn's T)
+        let declared = self.prog.declared_bounds_written(sid);
+        for bound in declared.as_ref().map_or(self.prog.structs[sid as usize].placeholder.as_ref()?, |bounds| bounds) {
             let name = bound.split('<').next().unwrap_or(bound).trim();
             if name.rsplit("::").next() != Some(trait_name) {
                 continue;
@@ -3867,7 +3869,8 @@ impl Cx<'_> {
         // dereferences to, as the type inference's)
         if self.user_code && self.explicit_trait.is_none() && self.prog.has_ref_self_method(method)
             && let Some(rt) = self.peek(recv)
-            && let written = self.gen_ty(recv, 0)
+            // (string_text's own `s.as_str()`, a call the source does not write, is String's whatever bounds s's type has)
+            && let written = if msp.at.line == 0 && matches!(method.as_str(), "as_str" | "as_mut_str") { None } else { self.gen_ty(recv, 0) }
             && (written.is_some() || !crate::program::reference_of_param(rt, &self.env.params, self.prog.sigs.get(self.root as usize)))
             && let Some((id, derefs, borrow)) = self.prog.ref_self_pick(rt, method, written.and_then(crate::program::refs_to_param))
         {
@@ -9540,7 +9543,12 @@ impl Cx<'_> {
             if (referent_only || copied_out || copied_self) && let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(recv)
                 && let Some(at) = recv_mark.0.checked_sub(1)
             {
-                let c = self.bk_copy_out_of(p.local, *u);
+                // (of a result that names a type parameter alone, what the parameter's values hold: `root.value()` of a
+                // `root: &Attribute<R>` made from a cursor that borrows something else too, gimli's Unit::new)
+                let c = match self.ret_param_type(id, 0, recv_ty).filter(|_| referent_only && self.bk_ret_names_no_region(id)) {
+                    Some(t) => self.bk_param_contents(p.local, t),
+                    None => self.bk_copy_out_of(p.local, *u),
+                };
                 if copied_self {
                     self.bk.referent_copies.insert(e as *const Expr as usize, vec![c]);
                 }
@@ -10495,7 +10503,9 @@ impl Cx<'_> {
     /// The type arguments the bound of placeholder sid on trait tr writes (`FnLike<&'a isize, u8>`: `&isize`, `u8`),
     /// each None where it is not a type this function knows
     pub(crate) fn placeholder_bound_targs(&self, sid: u32, tr: &str) -> Option<Vec<Option<Ty>>> {
-        let bs = self.prog.structs[sid as usize].placeholder.as_ref()?;
+        // (`AsRef<JClass>` of `type Output: AsRef<T>` in a `trait Desc<T>`: not this fn's T, jni)
+        let declared = self.prog.declared_bounds_written(sid);
+        let bs = declared.as_ref().map_or(self.prog.structs[sid as usize].placeholder.as_ref()?, |bounds| bounds);
         let short = tr.split('<').next().unwrap_or(tr).trim();
         let short = short.rsplit("::").next().unwrap_or(short);
         let mut of = bs.iter().filter(|b| {
@@ -10808,13 +10818,24 @@ impl Cx<'_> {
     /// also beside a trait's by-value `fn as_str(self)`, which `r.as_str()` would take
     pub(crate) fn string_text(&self, r: Expr, mutable: bool) -> Expr {
         let (key, name) = if mutable { ("String::as_mut_str", "as_mut_str") } else { ("String::as_str", "as_str") };
-        if self.prog.overloads.contains_key(key) && match self.peek(&r) {
-            Some(t) => !matches!(t, Ty::Ref(..)),
-            None => !mutable,
-        } {
-            return mcall(paren(Expr::Ref(mutable, Box::new(paren(r)))), name, vec![]);
+        let of_string = self.prog.overloads.contains_key(key);
+        if !of_string && !self.prog.has_reference_method(name) {
+            return mcall(r, name, vec![]);
         }
-        mcall(r, name, vec![])
+        match self.peek(&r) {
+            // (a `&&String`: the `&String` it refers to, as a trait's method for `&String` takes a `&&String`)
+            Some(Ty::Ref(_, mut inner)) => {
+                let mut text = r;
+                while let Ty::Ref(_, next) = *inner {
+                    text = paren(Expr::Unary("*".into(), Box::new(paren(text)), Default::default()));
+                    inner = next;
+                }
+                mcall(text, name, vec![])
+            }
+            Some(_) if of_string => mcall(paren(Expr::Ref(mutable, Box::new(paren(r)))), name, vec![]),
+            None if of_string && !mutable => mcall(paren(Expr::Ref(false, Box::new(paren(r)))), name, vec![]),
+            _ => mcall(r, name, vec![]),
+        }
     }
 
     /// 組み込みの AsRef (`s.as_ref()` → `s.as_bytes()` / `&s[..]`)。受け手が as_ref を持つ構造体 (Option など) なら None
@@ -11469,11 +11490,21 @@ impl Cx<'_> {
     /// itself for any other bound with arguments
     fn bound_or_super(&self, b: &str, tr: &str) -> Option<String> {
         let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
-        if b.contains('<') || self.prog.trait_super_args.is_empty() {
+        if self.prog.trait_super_args.is_empty() {
             return Some(b);
         }
-        let s = self.prog.super_written(b.rsplit("::").next().unwrap_or(&b), &[], tr)?;
-        Some(s.chars().filter(|c| !c.is_whitespace()).collect())
+        let name = b.split('<').next().unwrap_or(&b);
+        let name = name.rsplit("::").next().unwrap_or(name);
+        if name == tr {
+            return Some(b);
+        }
+        // (a bound's own arguments are in the supertrait's: `ResizableVec<u8>` of a `trait ResizableVec<T>: AsMut<[T]>`
+        // gives `AsMut<[u8]>`, exr)
+        let args = b.find('<').zip(b.rfind('>')).map_or(vec![], |(from, to)| crate::program::written_type_args(&b[from + 1..to]));
+        match self.prog.super_written(name, &args, tr) {
+            Some(s) => Some(s.chars().filter(|c| !c.is_whitespace()).collect()),
+            None => b.contains('<').then_some(b),
+        }
     }
 
     /// 組み込みの AsRef の結果の型

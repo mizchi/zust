@@ -8757,18 +8757,24 @@ impl Program {
                     // (whether its object writes a lifetime other than 'static: the header's regions say, as the
                     // text the summary keeps of the object does not)
                     let any_lt = !sm.hdr_regions.as_deref().is_some_and(|r| r.self_slots.first() == Some(&crate::types::R_STATIC));
-                    if sm.impl_generics.is_empty() {
-                        p.dyn_impls_exact.insert((tr.clone(), dyn_first(d)));
-                        if any_lt {
-                            p.dyn_impls_lt.insert((tr.clone(), dyn_first(d)));
-                        }
+                    let object = if sm.impl_generics.is_empty() {
+                        dyn_first(d)
                     } else {
                         let first = d.split('+').next().unwrap_or(d).trim();
                         let name = first.split(|c: char| c == '(' || c == '<').next().unwrap_or(first).trim();
-                        p.dyn_impls.insert((tr.clone(), name.path_tail().unwrap_or(name).to_string()));
+                        name.path_tail().unwrap_or(name).to_string()
+                    };
+                    // (a comparison with the object itself is the plain one, `impl<'a, 'b> PartialEq<dyn Tr + 'b> for
+                    // dyn Tr + 'a`)
+                    let plain = tr.split_once('<').map(|(name, _)| name).filter(|name| {
+                        matches!(*name, "PartialEq" | "PartialOrd") && matches!(sm.impl_trait_args.as_slice(), [TySyn::Dyn(other)] if other == d)
+                    });
+                    for tr in std::iter::once(tr.as_str()).chain(plain) {
+                        let key = (tr.to_string(), object.clone());
                         if any_lt {
-                            p.dyn_impls_lt.insert((tr.clone(), name.path_tail().unwrap_or(name).to_string()));
+                            p.dyn_impls_lt.insert(key.clone());
                         }
+                        if sm.impl_generics.is_empty() { &mut p.dyn_impls_exact } else { &mut p.dyn_impls }.insert(key);
                     }
                 }
             }
@@ -9054,7 +9060,12 @@ impl Program {
                     p.static_blankets.insert(tr.clone(), true);
                 }
                 // (one list of bounds per impl: `impl<T: A> Tr<u8> for T` and `impl<T: B> Tr<u16> for T` are two)
-                let bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
+                let mut bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
+                // (T declared `?Sized`, as in note_ref_impl: only then is the impl for a `dyn Read`, byteorder-lite's
+                // `impl<R: Read + ?Sized> ReadBytesExt for R`)
+                if sm.adt_unsized.contains(sn) && !bs.iter().any(|b| b.trim() == "?Sized") {
+                    bs.push("?Sized".to_string());
+                }
                 p.blanket_bounds.entry(tr.clone()).or_default().push(bs);
                 // (the trait's default methods are methods of every type)
                 let ids: Vec<u32> = p.traits.get(tr).cloned().unwrap_or_default();
@@ -13529,7 +13540,7 @@ impl Program {
 
     /// The arguments of a trait of self_ty with those left out given by their defaults, count in all: `impl Add for A`
     /// is of `Add<A>` (`Rhs = Self` of std's operators), `Join` of `trait Join<R = Self>` is `Join<A>`
-    fn with_default_trait_args(&self, tr: &str, self_ty: Ty, args: &[Ty], count: usize) -> Option<Vec<Ty>> {
+    pub(crate) fn with_default_trait_args(&self, tr: &str, self_ty: Ty, args: &[Ty], count: usize) -> Option<Vec<Ty>> {
         let mut full = args.to_vec();
         if full.len() < count {
             if self.user_traits.contains(tr) {
@@ -22715,7 +22726,8 @@ impl Program {
         let own = self.structs[sid as usize].placeholder_of.and_then(|(id, k)| self.sigs.get(id as usize)?.trait_of.as_deref().filter(|_| k == 0))
             .filter(|own| !self.trait_parameters(own).is_empty())
             .map(|own| (own, format!("{own}<{}>", self.trait_parameters(own).join(", "))));
-        let written = self.structs[sid as usize].placeholder.as_ref()?.iter()
+        let declared = self.declared_bounds_written(sid);
+        let written = declared.as_ref().map_or(self.structs[sid as usize].placeholder.as_ref()?, |d| d).iter()
             .map(|b| own.as_ref().filter(|own| own.0 == b).map_or(b, |own| &own.1)).collect::<Vec<_>>();
         let mut bounds = written.iter().copied().filter(of_trait);
         let Some(bound) = bounds.next() else {
@@ -22730,6 +22742,48 @@ impl Program {
         };
         let bound = bound.clone();
         bounds.next().is_none().then_some(bound)
+    }
+
+    /// The bounds of the placeholder sid of an associated type, those its declaration gives with the arguments of the
+    /// bound it is of for the trait's parameters: `AllocatedSlice<u32>` of `A::AllocatedMemory` with `A: Allocator<u32>`
+    /// and `trait Allocator<T> { type AllocatedMemory: AllocatedSlice<T>; }`, whose T is not one of the fn's. Without a
+    /// bound that names what is not written (an argument left out). None where they are as sid has them
+    #[cold]
+    pub fn declared_bounds_written(&self, sid: u32) -> Option<Vec<String>> {
+        let (parent, of, name) = self.assoc_placeholder_of(sid)?;
+        let bounds = self.structs[sid as usize].placeholder.as_ref()?;
+        let (head, _) = of.split_once('<').unwrap_or((&of, ""));
+        let head = head.trim().path_tail().unwrap_or(head.trim());
+        let parameters = self.trait_parameters(head);
+        // (the where clauses' come after the declaration's)
+        let declared = self.assoc_bounds.get(&(head.to_string(), name))?.iter().filter(|b| !b.starts_with('\'')).count();
+        if !bounds.iter().take(declared).any(|b| names_word(b, "Self") || parameters.iter().any(|p| names_word(b, p))) {
+            return None;
+        }
+        let of = match self.declared_bounds_written(parent) {
+            Some(written) => {
+                let place = self.structs[parent as usize].placeholder.as_ref()?.iter().position(|b| *b == of)?;
+                written.into_iter().nth(place).filter(|b| !b.is_empty())
+            }
+            None => Some(of),
+        };
+        let of = of.unwrap_or_default();
+        let arguments = written_type_args(of.split_once('<').and_then(|(_, r)| r.trim_end().strip_suffix('>')).unwrap_or(""));
+        let subject = self.structs[parent as usize].placeholder_of
+            .and_then(|(id, k)| Some(self.sigs.get(id as usize)?.generics.get(k as usize)?.0.as_str()));
+        Some(bounds.iter().enumerate().map(|(i, bound)| {
+            let mut unknown = false;
+            let written = (i < declared).then(|| crate::parse::rewrite_tokens(bound, &mut |k, toks| {
+                let argument = if toks[k].text == "Self" {
+                    subject
+                } else {
+                    arguments.get(parameters.iter().position(|p| *p == toks[k].text)?).copied()
+                };
+                unknown |= argument.is_none();
+                argument.map(str::to_string)
+            })).flatten();
+            if unknown { String::new() } else { written.unwrap_or_else(|| bound.clone()) }
+        }).collect())
     }
 
     /// The arguments of the trait bound of a call of the generic fn root's body, in the instance whose type parameters

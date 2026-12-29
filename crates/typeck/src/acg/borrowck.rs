@@ -10804,17 +10804,30 @@ impl Cx<'_> {
         fn root(e: &Expr) -> Option<&str> {
             match e {
                 Expr::Path(None, p) => ident_of(p),
-                Expr::Paren(x) | Expr::Field(x, ..) => root(x),
+                Expr::Paren(x) | Expr::Field(x, ..) | Expr::Index(x, ..) => root(x),
                 Expr::Unary(op, x, _) if op == "*" => root(x),
                 _ => None,
             }
         }
         let plain = |x: &Expr| self.peek(x).is_some_and(|t| !self.prog.has_param(t) && !has_refs(self.prog, t, 0));
+        let used = |x: &Expr| self.bk_used_by_value(x, n);
         if root(e) == Some(n) {
+            let mut place = e;
+            while let Expr::Paren(x) | Expr::Field(x, ..) | Expr::Unary(_, x, _) | Expr::Index(x, ..) = place {
+                if matches!(place, Expr::Index(_, i, _) if !used(i)) {
+                    return false;
+                }
+                place = x;
+            }
             return plain(e);
         }
         let apart = |x: &Expr| !mentions(x, n) && !has_macro(x);
-        let used = |x: &Expr| self.bk_used_by_value(x, n);
+        // (a key is only looked up: `map[n]`, `map.get(n.as_str())`)
+        let key = |x: &Expr| match strip_paren(x) {
+            Expr::Ref(false, x) => root(x) == Some(n),
+            Expr::MethodCall(x, _, _, args, _) if args.is_empty() => root(x) == Some(n),
+            x => root(x) == Some(n),
+        };
         // (a number's operator, by reference too: `end - begin` of two `&u32`)
         let operand = |x: &Expr| used(x)
             || root(x) == Some(n) && plain(e) && self.peek(x).is_some_and(|t| matches!(self.strip_refs(t), t if t.is_int() || t.is_float()));
@@ -10845,10 +10858,16 @@ impl Cx<'_> {
             Expr::Lit(..) | Expr::Path(..) => true,
             Expr::Paren(x) | Expr::Cast(x, _) | Expr::Try(x) => used(x),
             Expr::Unary(op, x, _) if op != "*" => operand(x),
+            // (a place of something else: `&v[*n].name`, notify's `&self.watches[dir].watch_descriptor`)
+            Expr::Unary(_, x, _) | Expr::Field(x, ..) => used(x),
+            Expr::Ref(_, x) => root(x) != Some(n) && used(x),
+            Expr::Index(x, i, _) => used(x) && (used(i) || key(i) && self.peek(x).is_some_and(|t|
+                matches!(self.strip_refs(t), Ty::Struct(map) if matches!(self.std_struct_name(map), "HashMap" | "BTreeMap")))),
             Expr::Binary(_, a, b, _) => operand(a) && operand(b),
             // (a method of what n points to, given plain values: `s.len()`)
             Expr::MethodCall(x, _, _, args, _) if root(x) == Some(n) => plain(e) && args.iter().all(|a| plain(a) && used(a)),
-            Expr::MethodCall(x, _, _, args, _) => used(x) && args.iter().all(used),
+            Expr::MethodCall(x, _, _, args, _) => used(x) && args.iter().enumerate().all(|(i, a)| used(a)
+                || key(a) && self.peek(a).is_some_and(|t| self.bk_lookup_argument(e, i, t))),
             Expr::Call(f, args) => used(f) && args.iter().all(used),
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().all(used),
             Expr::Struct(_, fields, base) => fields.iter().all(|(_, x)| used(x)) && base.as_deref().is_none_or(used),

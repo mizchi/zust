@@ -5573,6 +5573,7 @@ impl Cx<'_> {
         }
         let f = if sig.variadic { self.b.import_function(&sym_name('f', target), vec![]) } else { self.fref(target, &sig) };
         let v = self.b.ins().func_addr(PTR, f);
+        self.fn_value_id = Some(target);
         let is_unsafe = if matches!(expected, Some(Ty::Fn(_))) {
             self.prog.pointer_is_unsafe_in(&sig, self.root)
         } else {

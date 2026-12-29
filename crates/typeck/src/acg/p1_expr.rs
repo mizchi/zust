@@ -5345,6 +5345,13 @@ impl Cx<'_> {
         {
             borrowck::direct_temps(self.prog, rexpr, &mut self.bk.direct);
         }
+        // (`&X::format` and `&<X as Tr>::format`, the fn item of a type's, not a constant: static data too)
+        let member = !m && mark.is_none() && matches!(strip_paren(rexpr), Expr::Path(q, p) if (q.is_some() || p.segs.len() > 1)
+            && p.segs.last().is_some_and(|member| !member.name.starts_with(|c: char| c.is_ascii_uppercase())));
+        let member = member.then(|| {
+            self.fn_value_id = None;
+            self.lower_mark()
+        });
         let result = self.expr(rexpr, inner_exp);
         self.bk.direct.truncate(direct);
         let (v, t) = result?;
@@ -5411,6 +5418,15 @@ impl Cx<'_> {
                 self.rg_promoted_ref(e, ty);
                 return Ok((Some(a), ty));
             }
+        }
+        if let Some(mark) = member && matches!(t, Ty::Fn(_)) && let Some(id) = self.fn_value_id.take() {
+            self.lower_rollback(mark);
+            let bytes = vec![0; PTR.bytes() as usize];
+            let align = PTR.bytes();
+            let a = self.data_addr_val(crate::ast_consteval::DataVal { bytes, align, relocs: vec![(0, crate::ast_consteval::DRef::Func(id))] })?;
+            let ty = Ty::Ref(false, intern(t));
+            self.rg_promoted_ref(e, ty);
+            return Ok((Some(a), ty));
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {
             self.rg_temp(rexpr, t, m);

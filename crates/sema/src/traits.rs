@@ -531,14 +531,15 @@ pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], par
             if trait_name(bound) != wanted_trait || !lifetimes_of_references_only(bound) {
                 return false;
             }
-            let same_args = if bound.contains('<') {
-                crate::ast_summary::bound_args(bound).is_some_and(|(_, syntax)| {
-                    syntax.len() == trait_patterns.len()
-                        && syntax.iter().zip(trait_patterns).all(|(s, &pat)| resolve(s, "") == Some(p.subst(pat, args)))
-                })
+            // (one that leaves the trait's last arguments out is of their defaults, `Self: CtEq` of a `trait CtEq<Rhs =
+            // Self>` for an impl noted as of `CtEq<CtOption<T>>`, ctutils)
+            let given: Option<Vec<Ty>> = if bound.contains('<') {
+                crate::ast_summary::bound_args(bound).and_then(|(_, syntax)| syntax.iter().map(|s| resolve(s, "")).collect())
             } else {
-                trait_patterns.is_empty()
+                Some(vec![])
             };
+            let same_args = given.and_then(|given| p.with_default_trait_args(wanted_trait, owner, &given, trait_patterns.len()))
+                .is_some_and(|full| full.iter().zip(trait_patterns).all(|(&a, &pat)| a == p.subst(pat, args)));
             // (whose bindings are the impl's associated types: `Output = u8` of an impl whose Output is `P` makes
             // the result another type, which the impl does not give, so the impl's bounds are still asked)
             same_args && resolve(subject, qual) == Some(owner)

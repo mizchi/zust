@@ -12045,12 +12045,14 @@ fn rename_module_collisions_pass(
                     && constants == b"consts");
             // (and one of a name the program's items have, in a module whose glob may bring one of them: proptest's
             //  `use core::iter::Fuse;` beside `use crate::strategy::*;`, which has its own `struct Fuse`. The import
-            //  shadows the glob, in the namespaces of those items)
+            //  shadows the glob, in the namespaces of those items; a module of std's in the types' alone, `use
+            //  std::char;` beside `use nom::character::complete::char;` (cexpr))
             let glob_shadow = || {
                 if in_block.is_some() || !scopes_of.contains_key(name[0].as_slice()) || !final_globs.iter().any(|g| g.0 == sc) {
                     return 0;
                 }
-                def_ns.iter().filter(|((_, n), _)| *n == name[0]).fold(0, |ns, (_, &d)| ns | d)
+                let of_std = if mpath.len() == 1 { NS_TYPE } else { NS_ANY };
+                of_std & def_ns.iter().filter(|((_, n), _)| *n == name[0]).fold(0, |ns, (_, &d)| ns | d)
             };
             let shadow_ns = if local != name[0] { 0 } else if unix_addr { NS_TYPE } else if math_const { NS_VALUE }
                 else { match std_shadows(&mpath[mpath.len() - 1], &name[0]) { 0 => glob_shadow(), ns => ns } };
