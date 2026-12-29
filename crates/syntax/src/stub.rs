@@ -32,6 +32,30 @@ fn matching(s: &[u8], toks: &[Tok]) -> Vec<usize> {
     close
 }
 
+/// The `{` that opens the body of the fn or impl whose header goes on at token `from`: the first one past the
+/// parentheses, the brackets and the `<..>`, whose braces are const arguments (`-> Bytes<P, { P::LIMBS }> {`). A `;`
+/// ends a header that has no body: that token, and false
+fn header_end(s: &[u8], toks: &[Tok], close: &[usize], from: usize) -> (usize, bool) {
+    let sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c;
+    let mut angles = 0u32;
+    let mut k = from;
+    while k < toks.len() {
+        if sym(k, b'<') {
+            angles += 1;
+        } else if sym(k, b'>') && !(k > 0 && sym(k - 1, b'-')) {
+            angles = angles.saturating_sub(1);
+        } else if sym(k, b'{') && (angles == 0 || close[k] == usize::MAX) {
+            return (k, true);
+        } else if sym(k, b';') {
+            return (k, false);
+        } else if (sym(k, b'(') || sym(k, b'[') || sym(k, b'{')) && close[k] != usize::MAX {
+            k = close[k];
+        }
+        k += 1;
+    }
+    (k, false)
+}
+
 /// The source with bodies made `{ loop {} }`. Unchanged if there is nothing to change
 pub fn interface_text(src: &str) -> String {
     interface_text_with_spans(src, None)
@@ -299,22 +323,10 @@ pub fn interface_text_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> S
                 keep = true;
             }
             // (the return type and where: up to the body's `{` or the declaration's `;`)
-            let mut q = pe + 1;
-            while q < n && !sym(q, b'{') && !sym(q, b';') {
-                if id(q, b"impl") || id(q, b"where") {
-                    keep = true;
-                }
-                if sym(q, b'(') || sym(q, b'[') {
-                    if close[q] == usize::MAX {
-                        break;
-                    }
-                    // An opaque return can be nested in a tuple or array.
-                    keep = keep || (q + 1..close[q]).any(|token| id(token, b"impl"));
-                    q = close[q];
-                }
-                q += 1;
-            }
-            if !sym(q, b'{') || close[q] == usize::MAX {
+            let (q, body) = header_end(s, &toks, &close, pe + 1);
+            // (an opaque return can be nested in a tuple or array)
+            keep = keep || (pe + 1..q).any(|x| id(x, b"impl") || id(x, b"where"));
+            if !body || close[q] == usize::MAX {
                 k = q + 1;
                 continue;
             }
@@ -1507,11 +1519,8 @@ fn body_places(s: &[u8], toks: &[Tok], close: &[usize]) -> Vec<FnAt> {
         }
         if word(k) == b"impl" {
             // (an impl's header: up to its `{`; none at a `;` (`-> impl Trait;`))
-            let mut j = k + 1;
-            while j < n && !matches!(punct(j), b'{' | b';') {
-                j += if matches!(punct(j), b'(' | b'[') && close[j] != usize::MAX { close[j] - j + 1 } else { 1 };
-            }
-            if j < n && punct(j) == b'{' && close[j] != usize::MAX {
+            let (j, body) = header_end(s, toks, close, k + 1);
+            if body && close[j] != usize::MAX {
                 let head: Vec<u8> = s[toks[k].2..toks[j].1].iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
                 let fwd = head.windows(4).any(|w| w == b"for&") || head.windows(7).any(|w| w == b"forBox<");
                 impls.push((close[j], fwd));
@@ -1547,24 +1556,8 @@ fn body_places(s: &[u8], toks: &[Tok], close: &[usize]) -> Vec<FnAt> {
             }
         }
         // (the body: the first `{` past the parameters and the brackets, or none at a `;`)
-        let mut j = k + 1;
-        let mut body = None;
-        while j < n {
-            match punct(j) {
-                b'(' | b'[' if close[j] != usize::MAX => {
-                    j = close[j] + 1;
-                    continue;
-                }
-                b'{' => {
-                    body = Some(j);
-                    break;
-                }
-                b';' => break,
-                _ => {}
-            }
-            j += 1;
-        }
-        match body {
+        let (j, body) = header_end(s, toks, close, k + 1);
+        match body.then_some(j) {
             Some(q) if close[q] != usize::MAX => {
                 // (`-> impl Trait`, also in a tuple or an argument (`Option<(u8, Bomb<impl FnOnce()>)>`): the opaque
                 // type is the body's)
@@ -2070,6 +2063,18 @@ pub fn next() {}
     fn keeps_bodies_for_nested_opaque_returns() {
         let source = "struct Guard; impl Guard { fn next(&self) -> Option<(u8, impl FnOnce() -> u8)> { Some((31, || 32)) } }";
         assert_eq!(interface_text(source), source);
+    }
+
+    /// A const argument in braces, in a return type or an impl's header, is not the body
+    #[test]
+    fn a_const_argument_is_no_body() {
+        let source = "pub fn f(s: S) -> Bytes<P, { P::LIMBS }> { s.0.bytes() }\n\
+            impl<'a> Tr<{ 1 + 1 }> for &'a S { fn m(&self) { (**self).m() } }\n";
+        let out = interface_text(source);
+        assert!(out.starts_with("pub fn f(s: S) -> Bytes<P, { P::LIMBS }> { loop {} }\n"), "{out}");
+        let (out, n) = drop_bodies_with_spans(source, &|_, _| true, None);
+        assert_eq!(n, 1, "{out}");
+        assert!(out.starts_with("pub fn f(s: S) -> Bytes<P, { P::LIMBS }> { 0u8() }\n") && out.contains("(**self).m()"), "{out}");
     }
 
     /// The gated reach's keys (reach_by_name): an impl of a trait for a type of a crate is keyed by the type and gated

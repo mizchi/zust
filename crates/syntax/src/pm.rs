@@ -686,6 +686,21 @@ const BUILTIN_ATTRS: &[&str] = &[
 /// Derives of the language: a proc macro's only when the crate imports one of that name (`use derive_more::Debug;`)
 const BUILTIN_DERIVES: &[&str] = &["Clone", "Copy", "Debug", "Default", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd"];
 
+/// std's prelude macros: a proc macro's only when the crate imports one of that name (`use pm::assert;`) or a glob
+/// gives it
+const BUILTIN_BANGS: &[&str] = &[
+    "assert", "assert_eq", "assert_ne", "cfg", "column", "compile_error", "concat", "dbg", "debug_assert", "debug_assert_eq",
+    "debug_assert_ne", "env", "eprint", "eprintln", "file", "format", "format_args", "include", "include_bytes", "include_str",
+    "line", "matches", "module_path", "option_env", "panic", "print", "println", "stringify", "thread_local", "todo",
+    "unimplemented", "unreachable", "vec", "write", "writeln",
+];
+
+/// The module a path of three names or more goes through, its names but the last (`equator::imp` of
+/// `equator::imp::assert`), `r#` kept off
+fn module_of(segs: &[&str]) -> Option<String> {
+    (segs.len() > 2).then(|| segs[..segs.len() - 1].iter().map(|s| plain(s)).collect::<Vec<_>>().join("::"))
+}
+
 fn plain(s: &str) -> &str {
     s.strip_prefix("r#").unwrap_or(s)
 }
@@ -757,8 +772,10 @@ impl<'a> Scope<'a> {
 
     pub(crate) fn names_crate_at(&self, segs: &[&str], at: usize) -> bool {
         let (Some(f), Some(last)) = (segs.first().map(|s| plain(s)), segs.last().map(|s| plain(s))) else { return false };
-        let f = self.root(f, at);
-        segs.len() > 1 && self.libs.iter().any(|l| (l.named && l.name == f) || l.via.iter().any(|(c, a, _)| c == f && (a == "*" || a == last)))
+        let (module, f) = (module_of(segs), self.root(f, at));
+        segs.len() > 1 && self.libs.iter().any(|l| {
+            (l.named && l.name == f) || l.via.iter().any(|(c, a, _)| (c == f || module.as_deref() == Some(c.as_str())) && (a == "*" || a == last))
+        })
     }
 
     /// The other names macros are brought in under (`use pm::value as alias;`: `alias`)
@@ -812,9 +829,11 @@ impl<'a> Scope<'a> {
             self.origins.iter().rev().filter(|(n, _, block)| n == last && block.contains(&at))
                 .max_by_key(|(_, _, block)| block.start).map(|(_, r, _)| r.clone())
         };
+        // (before it, the module the path goes through, a proc-macro crate a library re-exports whole: `equator::imp`)
+        let module = module_of(segs);
         // (then, for a bare name, the crates its globs start from: `use b::*; make!()`)
         let globs: &[String] = if segs.len() == 1 && first.is_none() { &self.globs } else { &[] };
-        for f in first.iter().chain(globs) {
+        for f in module.iter().chain(first.iter()).chain(globs) {
             let f = self.root(f, at);
             for l in self.libs {
                 // (the names the library gives it, to the macro's own: `pub use pm::make as run;` makes `re::run` pm's
@@ -828,6 +847,12 @@ impl<'a> Scope<'a> {
                     }
                 }
             }
+        }
+        // (and then any library's of the name, but not one of std's prelude macros that the crate does not import: a
+        // bare `assert!(..)` is std's, beside a dependency's proc macro of the name, equator_macro's `assert`, which
+        // equator's own `assert!` calls by its path)
+        if kind == Kind::Bang && segs.len() == 1 && BUILTIN_BANGS.contains(&last) && !self.imported.iter().any(|x| x == last) {
+            return None;
         }
         for l in self.libs {
             if let Some(n) = names.iter().find(|n| l.has(n, kind)) {
@@ -1010,6 +1035,13 @@ pub fn pub_uses(text: &str) -> Vec<(String, String, String)> {
 pub fn note_reexports(libs: &mut [Lib], lib: &str, uses: &[(String, String, String)]) {
     for (root, name, alias) in uses {
         if let Some(l) = libs.iter_mut().find(|l| l.name == *root) {
+            // (or the crate itself, as a module of the library: equator's `pub use equator_macro as imp;`, whose
+            // `$crate::imp::assert!(..)` is the proc macro's `assert`, not equator's own `macro_rules! assert`, which
+            // gives that call: ("equator::imp", "*", "*"))
+            if name == root {
+                l.via.push((format!("{lib}::{alias}"), "*".to_string(), "*".to_string()));
+                continue;
+            }
             if name == "*" || l.macros.iter().any(|(n, _)| n == name) {
                 l.via.push((lib.to_string(), alias.clone(), name.clone()));
             }
@@ -1809,6 +1841,23 @@ second"#] struct S;"##,
         let s7 = Scope::new(&pm, b"", &toks);
         assert_eq!(s7.resolve(&["re", "run"], Kind::Bang).map(|x| x.1).as_deref(), Some("make"));
         assert_eq!(s7.resolve(&["pm", "run"], Kind::Bang).map(|x| x.1).as_deref(), Some("run"));
+        // (a proc-macro crate a library re-exports whole, as a module: equator's `pub use equator_macro as imp;` makes
+        // `equator::imp::assert` the proc macro's, while `equator::assert` is not, equator's `macro_rules! assert`)
+        let mut eq = vec![dylib_lib("equator_macro", Path::new(""), vec![("assert".into(), Kind::Bang)])];
+        note_reexports(&mut eq, "equator", &pub_uses("pub use equator_macro as imp;\n"));
+        assert_eq!(eq[0].via, vec![("equator::imp".to_string(), "*".to_string(), "*".to_string())]);
+        let toks = crate::lexer::tokenize(b"");
+        let s9 = Scope::new(&eq, b"", &toks);
+        assert!(s9.names_crate(&["equator", "imp", "assert"]) && !s9.names_crate(&["equator", "assert"]));
+        assert_eq!(s9.resolve(&["equator", "imp", "assert"], Kind::Bang).map(|x| x.1).as_deref(), Some("assert"));
+        assert!(!s9.names_crate(&["other", "imp", "assert"]));
+        // (a bare `assert!` is std's, unless the crate imports the proc macro's or a glob gives it)
+        assert!(s9.resolve(&["assert"], Kind::Bang).is_none());
+        for src in ["use equator_macro::assert;\n", "use equator_macro::*;\n"] {
+            let toks = crate::lexer::tokenize(src.as_bytes());
+            let s10 = Scope::new(&eq, src.as_bytes(), &toks);
+            assert_eq!(s10.resolve(&["assert"], Kind::Bang).map(|x| x.1).as_deref(), Some("assert"), "{src}");
+        }
         // (`derive` is the language's, unless the crate imports one: macro_rules_attribute's, which wgpu-types uses
         // for its `#[derive(Copy, ConstDefault!)]`)
         let mra = vec![dylib_lib("mra", Path::new(""), vec![("derive".into(), Kind::Attr)])];

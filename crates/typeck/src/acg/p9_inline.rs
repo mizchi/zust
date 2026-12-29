@@ -219,6 +219,7 @@ impl<'p> Cx<'p> {
         let s_gparams = std::mem::replace(&mut self.gen_params, gen_params);
         let s_distinguish = std::mem::replace(&mut self.distinguish_bound_receivers, distinguish_bound_receivers);
         let s_bound_call = std::mem::take(&mut self.bound_call);
+        let s_const_owner = self.const_owner.take();
         let s_glets = std::mem::take(&mut self.gen_lets);
         let s_gpend = self.gen_pending.take();
         let s_notparam = (std::mem::take(&mut self.not_param_lets), self.not_param_pending.take());
@@ -276,6 +277,7 @@ impl<'p> Cx<'p> {
         self.gen_params = s_gparams;
         self.distinguish_bound_receivers = s_distinguish;
         self.bound_call = s_bound_call;
+        self.const_owner = s_const_owner;
         self.gen_lets = s_glets;
         self.gen_pending = s_gpend;
         (self.not_param_lets, self.not_param_pending) = s_notparam;

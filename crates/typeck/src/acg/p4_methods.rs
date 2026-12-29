@@ -27,6 +27,11 @@ impl Cx<'_> {
         matches!((source, target), (Ty::Ref(sm, Ty::Slice(se)), Ty::Ref(tm, Ty::Array(te, _))) if sm == tm && se == te)
     }
 
+    /// std's `TryFrom<&[T]> for [T; N]` (and of a `&mut [T]`), which copies the elements: `T: Copy`
+    pub(crate) fn slice_to_array_copy(&self, source: Ty, target: Ty) -> bool {
+        matches!((source, target), (Ty::Ref(_, Ty::Slice(se)), Ty::Array(te, _)) if **se == *te && super::borrowck::is_copy(self.prog, *te, 0))
+    }
+
     /// Built-in methods of arrays / slices (len / is_empty / get / get_mut / first / last / swap / contains)
     /// The instance of `Result<t, E>` (E is the name of a type in the prelude)
     pub(crate) fn result_of(&self, t: Ty, e: &str) -> Option<Ty> {
@@ -130,6 +135,19 @@ impl Cx<'_> {
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         Ok((Some(out), Ty::Struct(rs)))
+    }
+
+    /// The result type a slice's chunk view (the prelude's `__exr_slice_first_chunk`, `__exr_slice_as_chunks`, ..) is
+    /// given: the expected one, or the type inference's for the call mc, which a later use of the chunks decides, the
+    /// one place its length N comes from where no turbofish writes it
+    fn chunk_view_hint(&self, f: &str, mc: &Expr, expected: Option<Ty>, turbofish: bool) -> Option<Ty> {
+        let inferred = || self.lets.get(&(mc as *const Expr as usize)).copied();
+        match f {
+            "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut"
+            | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk" => expected.or_else(inferred),
+            "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut" if !turbofish => inferred(),
+            _ => None,
+        }
     }
 
     pub(crate) fn builtin_method(&mut self, mc: &Expr, expected: Option<Ty>) -> R<Option<V>> {
@@ -295,6 +313,11 @@ impl Cx<'_> {
                     let fat = self.make_fat_v(base, len);
                     let st = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
                     return self.call_named("__exr_concat_slices", vec![**inner], &[(fat, st)], SP).map(Some);
+                }
+                if name == "concat" && mc_args.is_empty() && let Ty::Array(inner, n) = elem {
+                    let fat = self.make_fat_v(base, len);
+                    let parts = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
+                    return self.call_named("__exr_concat_arrays", vec![*inner, Ty::Array(intern(Ty::Unit), n)], &[(fat, parts)], SP).map(Some);
                 }
                 // concat of a Vec of Vecs: clone the elements into one Vec
                 if let (Ty::Struct(es), "concat") = (elem, name.as_str()) {
@@ -481,7 +504,9 @@ impl Cx<'_> {
             }
             let args: Vec<&Expr> = mc_args.iter().collect();
             let tf = (!mc_tf.is_empty()).then_some(mc_tf.as_slice());
-            return self.call_fn(id, Some((v, t)), &args, tf, None, SP).map(Some);
+            // (a chunk view's length, as below: twox-hash's `self.0.first_chunk().unwrap()` of `struct Secret([u8])`)
+            let result = self.chunk_view_hint(f, mc, expected, tf.is_some());
+            return self.call_fn(id, Some((v, t)), &args, tf, result, SP).map(Some);
         }
         let Some(mut rt) = self.peek(&*mc_recv) else {
             return Ok(None);
@@ -751,14 +776,8 @@ impl Cx<'_> {
                         return err(expr_start(mc), format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(target)));
                     }
                     result
-                } else if matches!(f, "__exr_slice_last_chunk" | "__exr_slice_first_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_chunk" | "__exr_slice_split_last_chunk") {
-                    expected.or_else(|| self.lets.get(&(mc as *const Expr as usize)).copied())
-                } else if tf.is_none()
-                    && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut")
-                {
-                    self.lets.get(&(mc as *const Expr as usize)).copied()
                 } else {
-                    None
+                    self.chunk_view_hint(f, mc, expected, tf.is_some())
                 };
                 return self.call_fn(id, Some((fat, st)), &args, tf, result, SP).map(Some);
             }

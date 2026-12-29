@@ -1,0 +1,11 @@
+[1, 1, 1, 1] 12 6
+3 4 5
+default i32 default
+(3, "default") (4, "i32") (5, "default")
+6 6
+9 3 4
+16 (3, "default") (4, "default")
+-1 7 7
+1 2 4
+1 2 3
+1 3

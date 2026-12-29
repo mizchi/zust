@@ -1,0 +1,1 @@
+6:20: type annotations needed: `u16` has more than one constant `SIZE` of a trait (E0283)

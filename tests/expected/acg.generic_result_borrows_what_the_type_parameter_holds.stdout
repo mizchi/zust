@@ -1,0 +1,25 @@
+[3, 3, 3, 3, 3] [0, 1, 2]
+Ok(Incomplete { header: Header { offset: 2, comp: Some(Slice { s: [5] }), buf: Slice { s: [2, 3, 4] } } })
+Err("eof")
+Line { sec: Slice { s: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] } }
+Ok(Some(Slice { s: [1] }))
+Ok(Function { name: Some(Slice { s: [1] }), fs: [Func { name: Some(Slice { s: [3] }), n: 1 }], addrs: [1] })
+Ok(Incomplete { header: Header { offset: 2, comp: Some(Slice { s: [5] }), buf: Slice { s: [2, 3, 4] } } })
+Err("eof")
+Line { sec: Slice { s: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] } }
+Ok(Some(Slice { s: [1] }))
+Ok(Function { name: Some(Slice { s: [1] }), fs: [Func { name: Some(Slice { s: [3] }), n: 1 }], addrs: [1] })
+Ok(Context { sections: Dwarf { info: Slice { s: [0, 1, 2, 3, 4, 5, 6, 7, 8] }, sup: Some(Dwarf { info: Slice { s: [4, 5, 6, 7, 8] }, sup: None }) }, units: Units { units: [Slice { s: [0, 1] }, Slice { s: [2] }] }, sup_units: Sup { units: [Slice { s: [4] }] } })
+true
+bc bc 6 2
+Some("abc") 4
+Some("abc")
+Rows { p: Inc { h: H { buf: "bc" } }, is: Is { input: "bc" } }
+Rows { p: Inc { h: H { buf: "bc" } }, is: Is { input: "bc" } }
+Rows { p: Inc { h: H { buf: "c" } }, is: Is { input: "c" } }
+Some("bc") 3
+abc abc
+abc abc
+E("abc") E("abc")
+E("abc") E("abc")
+E("abc") E("abc")

@@ -1747,6 +1747,7 @@ impl Cx<'_> {
             temps: t_rest,
             borrow_temps: bk_rest,
             no_value: Some("for"),
+            exp: None,
         });
         let (_, bt) = self.block(fbody, Some(Ty::Unit))?;
         self.loops.pop();
@@ -2673,8 +2674,9 @@ impl Cx<'_> {
                                 let fmt = self.keep_expr(Expr::Lit("\"{}\"".into(), p.pos));
                                 self.fmt_macro_args(vec![fmt, &args[0]], "format")?
                             } else {
-                                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
-                                self.expr(e, None)?
+                                // (the arguments inference read, with their types: the literal of `panic!("{}", 8 *
+                                // size_of::<u8>())` a usize by the call's result)
+                                self.fmt_macro(&path_of("format"), g, "format")?
                             };
                             if let Some(s) = s {
                                 let pre = if head.is_empty() { String::new() } else { format!("{head}: ") };
@@ -2728,6 +2730,8 @@ impl Cx<'_> {
                     let (message, at) = crate::ast_closure::macro_tail_after(g, 1, self.mbase)
                         .unwrap_or_else(|| (format!("({})", texts[1..].join(",")).into(), self.mbase));
                     let sp = crate::parse::Span { start: self.mstart, at };
+                    // (the message's arguments as inference read them (margs_tail), with their types)
+                    self.margs_tail.insert(message.as_ptr() as usize, (g.as_ptr() as usize, 1));
                     let pm = Expr::Macro(path_of("panic"), message, sp);
                     let not = Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(c.clone()))), crate::parse::Span::default());
                     let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(pm, true)], spos: Default::default() };
@@ -2815,6 +2819,7 @@ impl Cx<'_> {
                         let (message, at) = crate::ast_closure::macro_tail_after(g, 2, self.mbase)
                             .unwrap_or_else(|| (format!("({})", macro_arg_texts(g)[2..].join(",")).into(), self.mbase));
                         let sp = crate::parse::Span { start: self.mstart, at };
+                        self.margs_tail.insert(message.as_ptr() as usize, (g.as_ptr() as usize, 2));
                         fail.stmts[0] = let_stmt("__exr_m", Expr::Macro(path_of("format"), message, sp));
                     }
                     // (a number literal only on the left: the right goes first and gives the left its type (`assert_eq!(2, n)`))
@@ -4633,6 +4638,8 @@ impl Cx<'_> {
         if p.segs.len() >= 2 && {
             let q = p.segs[p.segs.len() - 2].name.as_str();
             q == "Self" || q != "MaybeUninit" && (self.prog.struct_index.contains_key(q) || self.prog.aliases.contains_key(q))
+                // (or through a type parameter, `To::null::<'a>()`)
+                || self.env.params.iter().any(|(name, _)| name == q)
         } {
             return Ok(None);
         }
@@ -5057,6 +5064,8 @@ impl Cx<'_> {
             if self.lookup(n).is_some() || self.prog.const_index.contains_key(n) {
                 return None;
             }
+        } else if self.local_with_arguments(p).is_err() {
+            return None;
         }
         if let Some(id) = self.prog.box_fn_value(p, Some(self.root)) {
             return Some(id);
@@ -5093,7 +5102,7 @@ impl Cx<'_> {
             // (of the impls for types of one kind (`impl Mk for (u8, u8)`, `.. for (u16, u8)`), and of those of two traits
             // of one name, the one for this type, of the trait in scope)
             None => {
-                let (t, member) = (self.path_owner_ty(p)?, &p.segs.last()?.name);
+                let (t, member) = (self.path_self_ty_or_impl(p)?, &p.segs.last()?.name);
                 let id = match t {
                     // (or of an impl for any type, `impl<T> Tr for T {}`)
                     Ty::Struct(sid) => self.prog.default_method(sid, member)
@@ -5331,13 +5340,16 @@ impl Cx<'_> {
             let ty = Ty::Struct(sid);
             return Ok((Some(self.temp(ty)), ty));
         }
-        let expected = expected.or_else(|| {
-            if !self.prog.sigs[id as usize].is_generic() {
-                return None;
-            }
+        // (what inference found, also where the bound of the parameter it is passed for leaves its result open: `mk(Vec::new,
+        // &mut lists)` of `fn mk<T, F: FnOnce() -> T>(f: F, to: &mut Vec<T>)`)
+        let open = expected.is_none_or(|ty| matches!(ty, Ty::Fn(_)) && self.prog.has_param(ty));
+        let recorded = if open && self.prog.sigs[id as usize].is_generic() {
             self.lets.get(&(e as *const Expr as usize)).copied()
                 .filter(|&ty| matches!(ty, Ty::Fn(_)) && !self.prog.has_param(ty))
-        });
+        } else {
+            None
+        };
+        let expected = recorded.or(expected);
         self.fn_value_with_owner(e, id, expected, None)
     }
 
@@ -5441,7 +5453,9 @@ impl Cx<'_> {
         // A trait's default function item takes Self from the qualified type.
         if alias_owner.is_none() && sig0.trait_of.is_some() && sol.first() == Some(&None) {
             let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
-            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_owner_ty(p)).filter(|&t| !self.prog.has_param(t)) {
+            // (or the one instance a bare generic type's impls give, `let f: fn(u8) -> Vec<u8> = Vec::twice;`)
+            let path_owner = || self.path_self_ty_or_impl(p);
+            if let Some(t) = owner.or_else(written_owner).or_else(path_owner).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }
@@ -5559,6 +5573,7 @@ impl Cx<'_> {
         }
         let f = if sig.variadic { self.b.import_function(&sym_name('f', target), vec![]) } else { self.fref(target, &sig) };
         let v = self.b.ins().func_addr(PTR, f);
+        self.fn_value_id = Some(target);
         let is_unsafe = if matches!(expected, Some(Ty::Fn(_))) {
             self.prog.pointer_is_unsafe_in(&sig, self.root)
         } else {
@@ -5654,7 +5669,12 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.assoc_bounds_of(&trait_segment.name, &assoc.name)?;
-        let mut declarations = bounds.iter().filter_map(|bound| {
+        // (std's `From<Self::Affine>`: the prelude's declaration has no parameter for the argument, and its `from` takes
+        // a Self)
+        let argument_unread = |bound: &str| crate::ast_summary::bound_args(bound).is_some_and(|(name, args)| {
+            !args.is_empty() && !self.prog.user_traits.contains(&name) && self.prog.trait_ngen.get(&name).is_none_or(|&count| count == 1)
+        });
+        let mut declarations = bounds.iter().filter(|bound| !argument_unread(bound)).filter_map(|bound| {
             self.method_in_bounds(std::slice::from_ref(bound), &method.name)
         });
         let id = declarations.next()?;
@@ -5859,6 +5879,22 @@ impl Cx<'_> {
         None
     }
 
+    /// Whether an argument of a trait's path segment is to be inferred: `Measure<_>`, `Measure<(_, u8)>`
+    fn argument_left_out(seg: &crate::parse::Seg) -> bool {
+        seg.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) if crate::ast_summary::has_infer(t)))
+    }
+
+    /// `id::<u8>` where `id` is a local: E0109, not the fn of the name that the local hides
+    pub(crate) fn local_with_arguments(&self, p: &Path) -> R<()> {
+        if let [seg] = p.segs.as_slice()
+            && !seg.args.is_empty() && self.user_code && !p.global
+            && (self.lookup(&seg.name).is_some() || self.fn_aliases.iter().any(|a| a.0 == seg.name))
+        {
+            return err(p.pos, format!("type arguments are not allowed on local variable `{}` (E0109)", seg.name));
+        }
+        Ok(())
+    }
+
     pub(crate) fn path_value(&mut self, e: &Expr, _expected: Option<Ty>) -> R<V> {
         let _place = if self.prog.body_traits.is_empty() { None } else { self.call_place(super::borrowck::pos(e)) };
         // (`let f = S::mk;` outside the block that declares the trait whose `mk` it is)
@@ -5869,6 +5905,9 @@ impl Cx<'_> {
             return err(path.pos, message);
         }
         let Expr::Path(q, p) = e else { unreachable!() };
+        if q.is_none() {
+            self.local_with_arguments(p)?;
+        }
         if q.is_none() && matches!(p.segs.as_slice(), [.., _, member] if member.name == "from")
             && self.prog.disambiguate_numeric_from
         {
@@ -5903,6 +5942,13 @@ impl Cx<'_> {
                 let ne: &Expr = self.keep_expr(ne);
                 return self.expr(ne, _expected);
             }
+        }
+        // (a constant's, `IntTy::<F>::ZERO`, is found below, among the traits the associated type's bounds name)
+        if (q.is_some() || !p.segs[0].args.is_empty()) && let Some(ne) = self.prog.projection_alias_path(q.as_deref(), p)
+            && self.const_of(e).is_none()
+        {
+            let ne: &Expr = self.keep_expr(ne);
+            return self.expr(ne, _expected);
         }
         // Preserve the bound's conversion when `T::Assoc::from` is passed as a callback.
         if q.is_none() && matches!(p.segs.as_slice(), [_, _, member] if member.name == "from")
@@ -5989,8 +6035,24 @@ impl Cx<'_> {
                         tn = bn;
                     }
                 }
+                // (`<S as Tr<u8>>::C` where the impls of Tr<u8> and Tr<u16> for S have a `C` each, or one leaves it to
+                // the trait's default)
+                let given = p.segs.len().checked_sub(2).map(|k| &p.segs[k]).filter(|s| !Self::argument_left_out(s)).and_then(|s| {
+                    let args = if !s.args.is_empty() {
+                        self.const_qualifier_args(s)?
+                    } else if self.prog.has_trait_type_defaults(&s.name) {
+                        vec![]
+                    } else {
+                        return None;
+                    };
+                    self.prog.const_of_trait_arguments(t, &s.name, &args, &last.name)
+                });
+                if let Some(Some(ci)) = given {
+                    return self.const_value(e, ci, _expected);
+                }
+                let of_impl = given.is_none();
                 // (`<Foo as Tr>::C` where Foo has an inherent `C` too: the trait impl's, by its qualified name)
-                if p.segs.len() >= 2 {
+                if of_impl && p.segs.len() >= 2 {
                     let tr = &p.segs[p.segs.len() - 2].name;
                     if let Some(&ci) = self.prog.const_index.get(&format!("{tn} as {tr}::{}", last.name)) {
                         let ci = self.pick_const_qualified(ci, t, p, _expected);
@@ -5999,12 +6061,12 @@ impl Cx<'_> {
                 }
                 // (`<W<u8>>::C` / `<&S>::C` of a const of more impls: the one of t's)
                 if let Some(&ci) = self.prog.const_index.get(&format!("{tn}::{}", last.name))
-                    .filter(|ci| self.prog.const_group.contains_key(ci) || self.prog.const_generics.contains_key(ci))
+                    .filter(|ci| of_impl && (self.prog.const_group.contains_key(ci) || self.prog.const_generics.contains_key(ci)))
                 {
                     let ci = self.pick_const_qualified(ci, t, p, _expected);
                     return self.const_value(e, ci, _expected);
                 }
-                if self.prog.const_index.contains_key(&format!("{tn}::{}", last.name)) {
+                if of_impl && self.prog.const_index.contains_key(&format!("{tn}::{}", last.name)) {
                     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
                     let np = crate::parse::Path { call_origin: None, global: false, segs: vec![seg(&tn), seg(&last.name)], pos: p.pos };
                     let ne: &Expr = self.keep_expr(Expr::Path(None, np));
@@ -6039,6 +6101,10 @@ impl Cx<'_> {
                         Some(Err(())) => return unsupported_path(Some(q), p),
                         None => {}
                     }
+                }
+                // (an impl's for a tuple, a slice or an array, `<[u8; 2] as Tr>::C`)
+                if p.segs.len() >= 2 && let Some(ci) = self.unnamed_owner_const(t, &last.name, Some(&p.segs[p.segs.len() - 2]), None) {
+                    return self.const_value(e, ci, _expected);
                 }
                 // the trait's default (`<i32 as Foo>::ID` with `const ID: i32 = 1;` in Foo, not in the impl)
                 if p.segs.len() >= 2 {
@@ -7203,7 +7269,7 @@ impl Cx<'_> {
     }
 
     /// The bounds of the associated type that a qualified type alias names.
-    fn alias_projection_bounds(&self, alias: &crate::parse::Seg) -> Option<(&[String], TyEnv)> {
+    pub(crate) fn alias_projection_bounds(&self, alias: &crate::parse::Seg) -> Option<(&[String], TyEnv)> {
         self.prog.aliases.get(&alias.name)?;
         // A concrete alias uses ordinary associated item lookup, including inherent constants.
         // Consult the projection's bounds only when the original signature leaves it abstract.
@@ -7428,7 +7494,7 @@ impl Cx<'_> {
     /// Of consts of one name in more impls (Program::const_groups), the one of the impl the path e names (ci as
     /// const_of found it): pick_const_qualified / pick_const_of_path. ci when it has no group
     pub(crate) fn pick_const_expr(&mut self, e: &Expr, ci: u32, expected: Option<Ty>) -> u32 {
-        if !self.prog.const_group.contains_key(&ci) {
+        if !self.prog.const_group.contains_key(&ci) && !self.prog.const_has_trait_arguments(ci) {
             return ci;
         }
         match e {
@@ -7460,13 +7526,21 @@ impl Cx<'_> {
             let bounds = self.prog.sigs.get(self.root as usize)
                 .and_then(|sig| sig.generics.iter().find(|(name, _)| name == owner))
                 .map(|(_, bounds)| bounds.as_slice()).unwrap_or_default();
-            let group = &self.prog.const_groups[self.prog.const_group[&ci] as usize];
+            let group = self.prog.const_group.get(&ci).map_or(std::slice::from_ref(&ci), |&g| self.prog.const_groups[g as usize].as_slice());
             let of_group = |b: &str| {
                 let b = b.split('<').next().unwrap_or(b).trim();
                 let b = b.rsplit("::").next().unwrap_or(b);
-                group.iter().any(|c| self.prog.const_impls.get(c).is_some_and(|im| im.trait_name.as_deref() == Some(b)))
+                group.iter().any(|&c| self.prog.trait_of_const_impl(c) == Some(b))
             };
-            if let Some(b) = bounds.iter().find(|b| of_group(b)).cloned() {
+            // (`Self::C` in a trait's default method: the constant of the impl for the trait's arguments)
+            let own = self.prog.sigs.get(self.root as usize).and_then(|sig| sig.trait_of.as_deref())
+                .map(|name| name.split('<').next().unwrap_or(name).trim())
+                .filter(|name| owner == "Self" && of_group(name))
+                .and_then(|name| Some((name.to_string(), self.prog.trait_arguments_in(name, &self.env)?)));
+            if let Some((name, types)) = own {
+                tr = Some(name);
+                args = Some(types);
+            } else if let Some(b) = bounds.iter().find(|b| of_group(b)).cloned() {
                 let (trn, a) = self.dyn_trait_args(&b);
                 tr = Some(trn);
                 args = Some(a);
@@ -7478,6 +7552,13 @@ impl Cx<'_> {
                 tr = Some(name);
                 args = Some(types);
             }
+        }
+        // (the impl for the bound's arguments leaves the constant to the trait's default)
+        if let (Some(t), Some(tr), Some(args), Some(member)) = (t, &tr, &args, p.segs.last())
+            && self.prog.const_of_trait_arguments(t, tr, args, &member.name) == Some(None)
+            && let Some(&default) = self.prog.const_index.get(&format!("{tr}::{}", member.name))
+        {
+            return default;
         }
         self.prog.pick_const(ci, t, tr.as_deref(), args.as_deref(), expected)
     }

@@ -1314,6 +1314,10 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "Copied" => (ITER, &["Copied"]),
         "Cloned" => (ITER, &["Cloned"]),
         "Iter" | "__ResultIter" => (NO, &["Iter"]),
+        "__ResultIntoIter" => (&["result::"], &["IntoIter"]),
+        "__LinkedListIntoIter" => (&["linked_list"], &["IntoIter"]),
+        "__BtSetIntoIter" => (&["btree_set"], &["IntoIter"]),
+        "__HeapIntoIter" => (&["binary_heap"], &["IntoIter"]),
         "IterMut" => (NO, &["IterMut"]),
         "Chars" => (NO, &["Chars"]),
         "CharIndices" => (NO, &["CharIndices"]),
@@ -1352,7 +1356,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "Builder" => (NO, &["Builder"]),
         "LazyCell" => (NO, &["LazyCell"]),
         "LazyLock" => (NO, &["LazyLock"]),
-        "Args" => (NO, &["Args", "ArgsOs"]),
+        "Args" => (NO, &["Args"]),
         "HmIter" => (&["hash_map"], &["Iter"]),
         "HmIterMut" => (&["hash_map"], &["IterMut"]),
         "HmKeys" => (&["hash_map"], &["Keys"]),
@@ -1396,7 +1400,7 @@ fn header_words_are(h: usize, words: &[&str]) -> bool {
 const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
-    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "ExitCode", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
+    "PathBuf", "Args", "ArgsOs", "Vars", "VarsOs", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "ExitCode", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "Scope", "ScopedJoinHandle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
@@ -4060,6 +4064,46 @@ fn allocator_static<'a>(src: &'a str, items: &[SrcItem]) -> Option<&'a str> {
     None
 }
 
+/// The prelude of a program that names std's result::IntoIter, or a list's, a BTreeSet's or a BinaryHeap's: the
+/// collection's `into_iter()` gives it, a type of its own (__ResultIntoIter, ...), not the OptIter, DqIntoIter or
+/// Vec IntoIter it holds (proptest implements a trait for each of std's); and of one that names two of char's
+/// escapes, each its own type (__ChEscDbgW, ...), not CharEscape. Out of the cache, as an allocator's prelude is:
+/// its text is not the picked items'
+#[cold]
+fn with_std_into_iters(mut out: String, need: &crate::fxhash::FxSet<&str>) -> String {
+    const EDITS: &[(&str, &str, &str)] = &[
+        ("__ResultIntoIter", "pub fn into_iter(self) -> OptIter<T> {\n        OptIter { v: self.ok() }",
+            "pub fn into_iter(self) -> __ResultIntoIter<T> {\n        __ResultIntoIter { inner: OptIter { v: self.ok() } }"),
+        ("__LinkedListIntoIter", "pub fn into_iter(self) -> DqIntoIter<T> {\n        DqIntoIter { d: self.d }",
+            "pub fn into_iter(self) -> __LinkedListIntoIter<T> {\n        __LinkedListIntoIter { inner: DqIntoIter { d: self.d } }"),
+        ("__BtSetIntoIter", "pub fn into_iter(self) -> IntoIter<T> {\n        let mut s = self;",
+            "pub fn into_iter(self) -> __BtSetIntoIter<T> {\n        __BtSetIntoIter { inner: self.__vec_into_iter() }\n    }\n    \
+             fn __vec_into_iter(self) -> IntoIter<T> {\n        let mut s = self;"),
+        ("__HeapIntoIter", "pub fn into_iter(self) -> IntoIter<T> {\n        self.into_vec().into_iter()",
+            "pub fn into_iter(self) -> __HeapIntoIter<T> {\n        __HeapIntoIter { inner: self.into_vec().into_iter() }"),
+        // (char's escapes: the aliases, and what char's methods give; the prelude's own uses keep CharEscape)
+        ("__ChEscDbgW", "pub type __ChEscDbg_ = CharEscape;", "pub type __ChEscDbg_ = __ChEscDbgW;"),
+        ("__ChEscDbgW", "pub type __ChEscDefalt = CharEscape;", "pub type __ChEscDefalt = __ChEscDefaltW;"),
+        ("__ChEscDbgW", "pub type __ChEscUnicod = CharEscape;", "pub type __ChEscUnicod = __ChEscUnicodW;"),
+        ("__ChEscDbgW", "fn __exr_char_escape_debug<G>(c: char) -> CharEscape {\n    __exr_escape_debug_at::<()>(c, 1)",
+            "fn __exr_char_escape_debug<G>(c: char) -> __ChEscDbgW {\n    __ChEscDbgW { e: __exr_escape_debug_at::<()>(c, 1) }"),
+        ("__ChEscDbgW", "fn __exr_char_escape_unicode<G>(c: char) -> CharEscape {",
+            "fn __exr_char_escape_unicode<G>(c: char) -> __ChEscUnicodW {\n    __ChEscUnicodW { e: __exr_char_esc_unicode::<()>(c) }\n}\n\n\
+             fn __exr_char_esc_unicode<G>(c: char) -> CharEscape {"),
+        ("__ChEscDbgW", "let mut escape = __exr_char_escape_unicode::<()>(c);", "let mut escape = __exr_char_esc_unicode::<()>(c);"),
+        ("__ChEscDbgW", "fn __exr_char_escape_default<G>(c: char) -> CharEscape {",
+            "fn __exr_char_escape_default<G>(c: char) -> __ChEscDefaltW {\n    __ChEscDefaltW { e: __exr_char_esc_default::<()>(c) }\n}\n\n\
+             fn __exr_char_esc_default<G>(c: char) -> CharEscape {"),
+        ("__ChEscDbgW", "self.escaped = __exr_char_escape_default::<()>(c);", "self.escaped = __exr_char_esc_default::<()>(c);"),
+    ];
+    for &(ty, from, to) in EDITS {
+        if need.contains(ty) {
+            out = out.replacen(from, to, 1);
+        }
+    }
+    out
+}
+
 #[cold]
 fn with_global_allocator(mut out: String, name: &str) -> String {
     if !out.contains("pub struct Vec<T>") { return out; }
@@ -4948,6 +4992,23 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Iter") && sc.has("result::Iter") {
         need.extend(["__ResultIter", "Iterator", "next"]);
     }
+    // (`result::IntoIter<T>` as a type: the prelude's __ResultIntoIter, what Result's `into_iter()` then gives
+    // (with_result_into_iter))
+    if sc.has("result::IntoIter") {
+        need.extend(["__ResultIntoIter", "OptIter", "Result", "Iterator", "next", "into_iter", "__optiter_ext"]);
+    }
+    // (and a list's, a BTreeSet's and a BinaryHeap's, however the path is written: proptest's `$module::IntoIter<A>`)
+    if sc.has("IntoIter") {
+        for (m, ty, coll) in [
+            ("linked_list", "__LinkedListIntoIter", "LinkedList"),
+            ("btree_set", "__BtSetIntoIter", "BTreeSet"),
+            ("binary_heap", "__HeapIntoIter", "BinaryHeap"),
+        ] {
+            if sc.has(m) {
+                need.extend([ty, coll, "Iterator", "next", "into_iter"]);
+            }
+        }
+    }
     if sc.has("Box") && sc.has("new_uninit") {
         need.extend(["__exr_box_new_uninit", "MaybeUninit", "uninit"]);
     }
@@ -5753,7 +5814,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.insert("__exr_join_cowstr");
         }
         if need.contains("concat") {
-            need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_clone", "extend_from_slice"]);
+            need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_concat_arrays", "__exr_clone", "extend_from_slice"]);
             // (a concat of `Cow<str>`s, the join with no separator)
             if need.contains("Cow") || need.contains("__CowStr") {
                 need.insert("__exr_join_cowstr");
@@ -6106,6 +6167,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("__vrsos") || env_path && sc.has("vars_os") {
         need.insert("__vrsos");
     }
+    if env_path && sc.has("args_os") {
+        need.extend(["__exr_env_args_os", "ArgsOs"]);
+    }
     // A declarative macro can write the path as `std :: env :: set_var`.
     let env_mutation = (env_path || sc.has("env"))
         && (sc.has("set_var") || sc.has("remove_var"))
@@ -6143,6 +6207,17 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // where an item names one: each pattern a source lacks is a search of all of it, and this runs for every program)
     if written.contains("__AsciiEscDef") || written.contains("EscapeDefault") && sc.has("ascii::EscapeDefault") {
         need.extend(["AsciiEscape", "Iterator", "next"]);
+    }
+    // (char's, `char::EscapeUnicode` written as a type: the prelude's CharEscape, by its STD_RENAMES alias, or the
+    // path as written (ast_types), whose text is looked for only where the program has one of the names)
+    let escapes = [("__ChEscDbg_", "EscapeDebug"), ("__ChEscDefalt", "EscapeDefault"), ("__ChEscUnicod", "EscapeUnicode")];
+    let named = escapes.iter().filter(|(a, n)| written.contains(a) || written.contains(n) && sc.has("char::Escape")).count();
+    if named > 0 {
+        need.extend(["CharEscape", "Iterator", "next", "__ChEscDbg_", "__ChEscDefalt", "__ChEscUnicod"]);
+    }
+    // (two of them, which may each have an impl of one trait (proptest's): each its own type (with_std_into_iters))
+    if named > 1 {
+        need.extend(["__ChEscDbgW", "__ChEscDefaltW", "__ChEscUnicodW"]);
     }
     // (the len of a Take of iter::repeat, std's ExactSizeIterator: for a program that takes from one and asks a len)
     if written.contains("repeat") && written.contains("take") && written.contains("len") {
@@ -6267,6 +6342,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("BufReader") || need.contains("Cursor")) && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
+    // (and the readers' and writers' Seek, `w: impl Write + Seek` of a `Cursor<Vec<u8>>` that only writes)
+    if need.contains("Seek") {
+        need.insert("seek");
+    }
     // (std's FromIterator / Extend of a tuple of collections and of `()`, `let (a, b): (Vec<_>, Vec<_>) = it.collect()`:
     // only for a program that writes a tuple of two or more collections (tuple_of_collections_at) as a let's or a fn's
     // type or a turbofish's, `: (Vec<_>, Vec<_>)`, `-> (String, String)`, `::<(Vec<i32>, Vec<i32>)>`, or a tuple of new
@@ -6281,7 +6360,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 .iter()
                 .any(|t| sc.any_at_by_part("prelude: a tuple of collections", t, &tuple_of_collections_at)))
     {
-        need.extend(["__tuple_collect", "Extend"]);
+        need.extend(["__tuple_collect", "__unit_collect", "Extend"]);
+    }
+    // (and the unit's alone, for an iterator run for its first failure: `it.collect::<Result<(), _>>()`)
+    else if (need.contains("collect") || need.contains("FromIterator")) && (sc.has("Result<()") || sc.has("Option<()>")) {
+        need.insert("__unit_collect");
     }
     // (std's `bool: TryFrom<integer>`, `bool::try_from(1u8)`: a program that converts to a bool by name, or bounds by
     // a TryFrom of an integer (`X: TryFrom<u8>`), or whose own text names bool and converts by try_into)
@@ -6542,6 +6625,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // `x.extend(arg)`: codegen makes arg into_iter / iter, and calls __extend_ref when the elements are references
     if need.contains("extend") {
         need.extend(["__extend_ref", "into_iter", "iter", "Iterator"]);
+        // (and a `&mut` collection's iter_mut: `stack.extend(sequence)` of a `sequence: &mut Vec<Value>`, serde_yaml's)
+        if sc.has("&mut") {
+            need.insert("iter_mut");
+        }
         if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "LinkedList"].iter().any(|n| need.contains(n)) {
             need.insert("copied");
         }
@@ -6768,6 +6855,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if need.contains("BTreeMap") || need.contains("BTreeSet") {
             need.insert("as_path");
         }
+        // (and DerefMut, which a program that writes `&mut Path` coerces one by, camino's `Utf8Path::..(&mut self.0)`)
+        if sc.has("mut Path") && sc.any("mut Path", &|src| names_word(src, "mut Path")) {
+            op_impls.push("DerefMut");
+            need.extend(["DerefMut", "deref_mut", "as_mut_str", "__pathbuf_deref_mut"]);
+        }
     }
     // (std::net's addresses impl From: `Ipv4Addr::from([a, b, c, d])`, `IpAddr::from(v4)`)
     if ["Ipv4Addr", "Ipv6Addr", "IpAddr"].iter().any(|n| need.contains(*n)) {
@@ -6901,6 +6993,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         op_impls.push("From");
         need.insert("__rc_from");
+        // (of a PathBuf too, `Arc::<Path>::from(buf)`)
+        if need.contains("PathBuf") {
+            need.insert("__rc_from_path");
+        }
     }
     // (and their Default, `let e: Rc<str> = Default::default()`, a derive(Default) of a struct with an `Arc<[T]>`)
     if (need.contains("Rc") || need.contains("Arc")) && rc_unsized_of(&mut sc) {
@@ -7749,7 +7845,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     && !(name.as_deref() == Some("eq") && need.contains("PathBuf"))
                     // (NonNull's own PartialOrd / Ord, for its `cmp` / `partial_cmp` called by name)
                     && !(matches!(name.as_deref(), Some("cmp" | "partial_cmp")) && need.contains("NonNull"))
-                    && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
+                    && !(name.as_deref() == Some("clone") && (need.contains("ManuallyDrop") || need.contains("DecodeUtf16")))
                     // (BuildHasherDefault's Default / Clone / PartialEq impls, std's: a bound of them holds of it)
                     && !(matches!(name.as_deref(), Some("clone" | "default" | "eq")) && need.contains("BuildHasherDefault"))
                     && !(name.as_deref() == Some("default") && (default_exc || need.contains("__range_default")))
@@ -7820,7 +7916,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 let hdr = &items()[h as usize].0;
                 let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
                 // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
-                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) {
+                // (and for a DecodeUtf16 of one cloned, std's derived `impl<I: Clone> Clone`)
+                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for")
+                    && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) && !need.contains("DecodeUtf16")
+                {
                     continue;
                 }
             }
@@ -8190,8 +8289,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if va_list {
         out.push_str(include_str!("va_list.rs.in"));
     }
+    let into_iters =
+        ["__ResultIntoIter", "__LinkedListIntoIter", "__BtSetIntoIter", "__HeapIntoIter", "__ChEscDbgW"].iter().any(|t| need.contains(t));
     if custom_allocator && let Some(name) = allocator_static(user_src, user_items) {
-        return with_global_allocator(out, name);
+        let out = with_global_allocator(out, name);
+        return if into_iters { with_std_into_iters(out, &need) } else { out };
+    }
+    if into_iters {
+        return with_std_into_iters(out, &need);
     }
     if whole && !va_list && !out.is_empty() {
         cache.items = Some(picked);

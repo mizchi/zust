@@ -2,8 +2,10 @@
 usage: python3 tests/selfhost/build_minclif.py > out/selfhost/minclif_main.rs
 main builds the same fns as tests/minclif.rs (loops, recursion, variables, stack slots, 8 arguments, floating point, i128, overflow,
 bit operations, indirect calls, data), writes ELF .o files to the 2 paths in its arguments, and prints the expected output of the 2nd."""
+from bundle import body
+
 src = open("crates/minclif/src/lib.rs").read().replace("zust_ir::", "crate::ir::")
-ir = open("crates/ir/src/lib.rs").read()
+ir = body("crates/ir/src/lib.rs")
 test = open("tests/minclif.rs").read()
 a = test.index("/// sum(n)")
 b = test.index("/// main: prints the results with printf")

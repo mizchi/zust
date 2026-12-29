@@ -1,0 +1,9 @@
+Ok("name/dir/dir/name/own/own/own/own")
+Err("no attribute")
+own
+4 Ok("trtr")
+4 Ok("trtr")
+Ok("tr")
+Ok("trtrtr")
+Ok("tr") Ok("tr") Ok("tr") Ok(["tr"])
+Ok("tr") Ok("tr") Ok("tr") Ok(["tr"])

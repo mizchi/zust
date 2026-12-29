@@ -3808,6 +3808,12 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
         let targets = it.idents.iter().map(String::as_str).filter(|w| *w != name && defined_any.contains(w));
         alias_targets.entry(name.as_str()).or_default().extend(targets.map(|t| (t, can_call[owner])));
     }
+    // (and what a use renames, rgb's `pub use formats::rgb::Rgb as RGB;` with `impl<T: Add> Add for RGB<T>`)
+    for (owner, it) in (0..n).flat_map(|p| items(p).iter().map(move |it| (p, it))).filter(|(_, it)| it.is_use) {
+        for renamed in it.names.windows(3).filter(|w| w[1] == "as" && w[0] != w[2] && defined_any.contains(w[0].as_str())) {
+            alias_targets.entry(renamed[2].as_str()).or_default().push((renamed[0].as_str(), can_call[owner]));
+        }
+    }
     // (an item by its keys: scoped ones are reached by a word of a crate that can name the item's, the others by
     //  any; gated ones are impls that wait for their trait)
     #[derive(Clone, Copy)]
@@ -3851,8 +3857,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 // A type alias with no named dependency target (unit,
                 // Box<()>, primitives) need never appear at the call site.
                 // Reach its impl through the trait just as for the target.
-                Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())
-                    && !alias_targets.get(w.as_str()).is_some_and(Vec::is_empty)) => {
+                Some(gate) if keys.iter().any(|w| alias_targets.get(w.as_str())
+                    .map_or(defined_any.contains(w.as_str()), |targets| !targets.is_empty())) => {
                     if markers.contains(&(p, gate.as_str())) {
                         by_name.entry(gate.as_str()).or_default().push((p, k, Via::Scoped));
                     }
@@ -3877,6 +3883,10 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 None => {
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, via));
+                        for &(t, scope) in alias_targets.get(w.as_str()).filter(|_| it.is_impl).map_or(&[][..], Vec::as_slice) {
+                            if scope & (1 << p) == 0 { continue; }
+                            by_name.entry(t).or_default().push((p, k, via));
+                        }
                     }
                 }
             }

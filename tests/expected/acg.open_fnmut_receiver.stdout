@@ -1,0 +1,8 @@
+Ok(("12", '-')) Err(Error(Error("12")))
+Ok(("12", '-')) Err(Error(Error("")))
+Ok(("12", '-')) Err(Error(Error("")))
+Ok(("12", '-')) Err(Error(Error("")))
+Ok(("12", '-')) Err(Error(Error("")))
+Ok(("12", '-')) Err(Error(Error("")))
+Ok(("12", '-')) Err(Error(Error("")))
+Ok(("12", '-')) Err(Error(Error("")))

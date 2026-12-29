@@ -114,6 +114,60 @@ pub fn meta(path: &str) -> String {
 }
 
 #[test]
+fn a_dependencys_width_constant_is_its_modules() {
+    let project = Scratch::new("width-constant");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n"),
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nprinter = { path = \"../lib\" }\n"),
+        ("lib/Cargo.toml", "[package]\nname = \"printer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("lib/src/lib.rs", r#"
+#![no_std]
+#[macro_use]
+extern crate std;
+pub mod print {
+    use core::ffi::c_void;
+    use core::fmt;
+    const HEX_WIDTH: usize = 2 + 2 * core::mem::size_of::<usize>();
+    pub struct Frame<'a, 'b> {
+        pub fmt: &'a mut fmt::Formatter<'b>,
+        pub symbol: usize,
+    }
+    impl Frame<'_, '_> {
+        pub fn line(&mut self, ip: *mut c_void) -> fmt::Result {
+            if self.symbol == 0 {
+                write!(self.fmt, "{ip:HEX_WIDTH$?} - ")?;
+            } else {
+                write!(self.fmt, "{:1$}", "", HEX_WIDTH + 3)?;
+            }
+            self.symbol += 1;
+            Ok(())
+        }
+    }
+}
+"#),
+        ("app/src/main.rs", r#"
+use printer::print::Frame;
+struct Trace;
+impl std::fmt::Debug for Trace {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut frame = Frame { fmt, symbol: 0 };
+        frame.line(std::ptr::null_mut())?;
+        frame.line(std::ptr::null_mut())
+    }
+}
+fn main() { println!("{Trace:?}|"); }
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let args = ["run", "-p", "app"];
+    let (ok, expected, err) = cargo(&args, &manifest, &project.0.join("cargo"));
+    assert!(ok, "{err}");
+    let (ok, actual, err) = zago(&args, &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn tokio_pinned_read_infers_callback_output_with_futures_io_present() {
     let project = Scratch::new("tokio-pinned-read");
     project.write(&[
@@ -233,6 +287,67 @@ fn main() {
     assert!(ok, "cargo generate-lockfile: {err}");
     let (ok, _, err) = zago(&["run", "--offline", "--locked"], &manifest, &project.0);
     assert!(ok, "zago run: {err}");
+}
+
+// A library's glob import of one of its own modules, `use crate::other::*`, brings the traits that module has, not a
+// dependency's that no module it reaches names: `r.end().saturating_add(1)` of a `&usize` is usize's own method, not
+// the dependency's `SaturatingAdd::saturating_add(&self, &Self)`, which `ext` imports (proptest's collection.rs, whose
+// library the program writes as `pub mod proptest { .. }`, the `crate::` of its globs)
+#[test]
+fn library_glob_of_its_own_module_brings_only_that_modules_traits() {
+    let project = Scratch::new("library-glob-own-module");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "glob-lib"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+sat-trait = { path = "sat" }
+[workspace]
+"#),
+        ("sat/Cargo.toml", r#"[package]
+name = "sat-trait"
+version = "0.1.0"
+edition = "2021"
+"#),
+        ("sat/src/lib.rs", r#"
+pub trait SaturatingAdd: Sized {
+    fn saturating_add(&self, v: &Self) -> Self;
+}
+impl SaturatingAdd for usize {
+    fn saturating_add(&self, v: &Self) -> Self {
+        usize::saturating_add(*self, *v)
+    }
+}
+"#),
+        ("src/lib.rs", r#"
+pub mod other;
+pub mod user;
+pub mod ext {
+    pub use sat_trait::SaturatingAdd;
+    pub fn bump(r: &usize) -> usize {
+        r.saturating_add(&2)
+    }
+}
+"#),
+        ("src/other.rs", r#"
+pub fn helper() -> usize {
+    1
+}
+"#),
+        ("src/user.rs", r#"
+use crate::other::*;
+pub fn end(r: core::ops::RangeInclusive<usize>) -> usize {
+    r.end().saturating_add(helper())
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &project.0);
+    assert!(ok, "cargo generate-lockfile: {err}");
+    let (ok, _, err) = zago(&["check", "--offline", "--locked"], &manifest, &target);
+    assert!(ok, "zago check: {err}");
 }
 
 #[test]

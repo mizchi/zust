@@ -263,6 +263,7 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         "set" if scalar => Some((vec![S(lt)], Ty::Vec(x.bits))),
         "move" if scalar => vs(2),
         "sqrt" if x.suffix == "sd" => vs(2),
+        "floor" | "ceil" if scalar => vs(2),
         // (shifts by the low 64 bits of a 128-bit count; by each lane's own count)
         "sll" | "srl" | "sra" if lane_suffix => Some((vec![V(x.bits), V(128)], Ty::Vec(x.bits))),
         "sllv" | "srlv" | "srav" | "mulhi" | "mulhrs" | "sad" | "maddubs" | "dp" => vs(2),
@@ -280,6 +281,8 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         "add" | "sub" | "mul" | "div" | "min" | "max" | "and" | "or" | "xor" | "andnot" | "adds" | "subs" | "mullo" | "avg" | "cmpeq" | "cmpgt"
         | "cmplt" | "cmpneq" | "cmple" | "cmpge" | "madd" | "packs" | "packus" | "cmp" => vs(2),
         "sqrt" | "abs" | "slli" | "srli" | "srai" => vs(1),
+        "floor" | "ceil" if matches!(x.suffix, "ps" | "pd") => vs(1),
+        "rcp" if x.suffix == "ps" && x.bits <= 256 => vs(1),
         // (the halves of a 256-bit vector)
         "insertf128" | "inserti128" if x.bits == 256 => vs(2),
         "extractf128" | "extracti128" if x.bits == 256 => vs(1),

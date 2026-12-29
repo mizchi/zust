@@ -4,7 +4,7 @@
 //! It depends on no external crate, so zustc itself can compile it.
 
 use crate::macro_spans::MacroSpans;
-use crate::parse::{Block, Expr, MacroArguments, Pat, Path, Pos, Stmt, TokKind, Ty, parse_expr_at_with_macro_spans, pos_at, tokenize};
+use crate::parse::{Block, Bound, Expr, GArg, MacroArguments, Pat, Path, Pos, Stmt, TokKind, Ty, parse_expr_at_with_macro_spans, pos_at, tokenize};
 
 /// Reads a macro's arguments (the text `( a , b )`) as `,`-separated expressions. None if they do not parse
 pub fn macro_args(g: &str) -> Option<Vec<Expr>> {
@@ -1807,6 +1807,12 @@ pub fn call_arg_uses_only(c: &Expr, n: &str) -> Option<Vec<(String, usize, usize
     (ok && !calls.is_empty()).then_some(calls)
 }
 
+/// Whether closure c's parameters or its body bind n (a variable or an item)
+pub fn closure_binds(c: &Expr, n: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return true };
+    ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name_or_item(body, n, 0, true)
+}
+
 fn call_arg_walk(e: &Expr, n: &str, ok: &mut bool, calls: &mut Vec<(String, usize, usize)>, d: u32) {
     if !*ok {
         return;
@@ -2066,6 +2072,9 @@ pub enum CaptureBorrow {
     Comparison,
     EagerCallback,
     Callee,
+    /// A nested closure (the expression asked about), whose uses count as the outer closure's own: one the outer
+    /// closure's result cannot hold
+    Nested,
 }
 
 /// A capture is read by value or borrowed by a call that cannot retain the borrow.
@@ -2244,6 +2253,13 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
                     *ok = false;
                 }
             }
+        }
+        // (`|id| id.name().and_then(|name| object.section(name)).unwrap_or(&[])`: the nested closure ends with the
+        // call)
+        Expr::Closure(false, params, _, body, _) if !params.iter().any(|(pat, _)| pat_binds_name(pat, n))
+            && !binds_name(body, n, 0) && !let_ref_of(body, n, fs, 0) && short_borrow(e, CaptureBorrow::Nested) =>
+        {
+            value_walk(body, n, fs, by_value, short_borrow, ok, seen, d + 1);
         }
         Expr::Closure(_, params, _, body, _) if by_value
             && !params.iter().any(|(pat, _)| pat_binds_name(pat, n))
@@ -3935,6 +3951,25 @@ pub fn asm_gpr(g: &str) -> Option<String> {
     }
     out.push_str("let _ = (__zxz, __zxs, __zxc, __zxo); }");
     Some(out)
+}
+
+/// The object and the type arguments of `Box::<dyn Any + Send>::downcast::<T>` (or `<Box<dyn Any>>::downcast::<T>`),
+/// std's associated function on the Box of an `Any` object. The prelude has it as the object's method
+pub fn boxed_any_downcast(callee: &Expr) -> Option<(&Ty, &[GArg])> {
+    let (owner, method) = match callee {
+        Expr::Path(None, path) => {
+            let [.., owner, method] = path.segs.as_slice() else { return None };
+            (owner, method)
+        }
+        Expr::Path(Some(owner), path) => {
+            let (Ty::Path(None, owner), [method]) = (&**owner, path.segs.as_slice()) else { return None };
+            (owner.segs.last()?, method)
+        }
+        _ => return None,
+    };
+    let [GArg::Ty(object @ Ty::Dyn(bounds))] = owner.args.as_slice() else { return None };
+    let any = |bound: &Bound| matches!(bound, Bound::Trait(_, path) if path.segs.last().is_some_and(|s| s.name == "Any"));
+    (method.name == "downcast" && owner.name == "Box" && bounds.iter().any(any)).then_some((object, &method.args))
 }
 
 /// The Rust block an inline assembly stands for, where zustc lowers it so (asm_div, asm_sse2, asm_gpr)

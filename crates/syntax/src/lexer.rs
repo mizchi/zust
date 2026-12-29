@@ -2188,6 +2188,18 @@ mod dep {
         assert!(out.contains("let e = d__a__E { x: 1 };"), "{out}");
     }
 
+    /// A type with type arguments at a path's head in a value's place, `let v = V::<u8>::new();`: a struct with fields
+    /// is no value, and the block's import of it is found among types (rav1e's `ArrayVec::<_, N>::from_iter(..)`)
+    #[test]
+    fn a_path_head_with_type_arguments_takes_a_block_import_of_the_type() {
+        let src = "mod d {\n    pub mod a { pub struct V<T> { pub x: Option<T> } impl<T> V<T> { pub fn new() -> Self { V { x: None } } } }\n    \
+                   pub struct H<T> { v: T }\n    \
+                   pub fn run() { use crate::a::V; let e = V::<u8>::new(); let h = H { v: V::<u8>::new() }; let _ = (e.x, h.v); }\n}\nfn main() {}\n";
+        let out = rename_module_collisions_in(src, &["d".to_string()]).unwrap();
+        assert!(out.contains("let e = d__a__V::<u8>::new();"), "{out}");
+        assert!(out.contains("v: d__a__V::<u8>::new()"), "{out}");
+    }
+
     /// A source that starts with `(` (`(u8)` beside a renamed `fn u8`): the walk back of a call's argument stops at the
     /// first token (#254 review)
     #[test]
@@ -9433,7 +9445,7 @@ fn import_positions_use_char_columns_and_keep_open_modules() {
 /// errs towards in scope (rustc's import resolution is not followed), so a trait whose bit is clear surely is not:
 /// `x.wrapping_sub(1)` of `x: &u64` in a module that never names a dependency's `WrappingSub` is u64's own method
 pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
-    trait_name_scopes_with::<false>(src, tokens, names, false)
+    trait_name_scopes_with::<false>(src, tokens, names, false, None)
         .into_iter().map(|(lo, hi, bits)| (lo.0, hi.0, bits)).collect()
 }
 
@@ -9441,7 +9453,15 @@ pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names
 pub type TraitNameScope = ((u32, u32), (u32, u32), u64);
 
 pub fn trait_name_position_scopes(src: &str, names: &[&str]) -> Vec<TraitNameScope> {
-    trait_name_scopes_with::<true>(src, None, names, false)
+    trait_name_scopes_with::<true>(src, None, names, false, None)
+}
+
+/// trait_name_position_scopes of traits of the program (its own and its dependencies'), not std's: a glob of std's
+/// brings none of them, and one of a module of src what that module has (its names, its globs', to a fixed point).
+/// `use crate::strategy::*` brings no dependency's `SaturatingAdd` that no module it reaches names (proptest).
+/// root: the module of src that is the crate's root, `pub mod proptest { .. }` of a library's, whose `crate::` it is
+pub fn program_trait_name_position_scopes(src: &str, names: &[&str], root: Option<&str>) -> Vec<TraitNameScope> {
+    trait_name_scopes_with::<true>(src, None, names, false, root.or(Some("")))
 }
 
 /// trait_name_scopes, with the names written inside an item's braces at a module's top level (a fn body's `use`)
@@ -9449,7 +9469,7 @@ pub fn trait_name_position_scopes(src: &str, names: &[&str]) -> Vec<TraitNameSco
 /// with the module's bits too. `fn other() { use m::Ext; }` brings Ext into no sibling fn. An item that starts on
 /// the line another ends, and a macro's braces (`m! { .. }`, `macro_rules! m { .. }`), keep the module's
 pub fn trait_name_block_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
-    trait_name_scopes_with::<false>(src, tokens, names, true)
+    trait_name_scopes_with::<false>(src, tokens, names, true, None)
         .into_iter().map(|(lo, hi, bits)| (lo.0, hi.0, bits)).collect()
 }
 
@@ -9534,8 +9554,11 @@ pub fn io_trait_import_scopes(src: &str) -> Vec<UseScope> {
 }
 
 fn trait_name_scopes_with<const COLUMNS: bool>(
-    src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], blocks: bool,
+    src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], blocks: bool, root: Option<&str>,
 ) -> Vec<TraitNameScope> {
+    // (program's traits: a glob of a module of src brings what that module has; root, of the crate's root module
+    // (`""` for src's top level))
+    let program = root.is_some();
     let s = src.as_bytes();
     let own;
     let toks = match tokens {
@@ -9594,6 +9617,10 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
     let mut item_line: Option<u32> = None;
     let mut nest = 0i32;
     let mut depth = 0i32;
+    // (program: each scope's module name and parent module, None for the root and an item's braces; the globs, by
+    // their scope, module and path)
+    let mut modules: Vec<Option<(&[u8], usize)>> = vec![None];
+    let mut globs: Vec<(usize, usize, Vec<Vec<u8>>)> = vec![];
     let mut k = 0;
     while k < toks.len() {
         let module = stack.last().map_or(0, |&(sc, _)| sc);
@@ -9607,6 +9634,9 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
             let t = text(k);
             if block.is_none() && t == b"mod" && toks.get(k + 1).is_some_and(|x| x.0 == 0) && is_sym(k + 2, b'{') {
                 out.push((position_of(k + 2), end_of_source, 0));
+                if program {
+                    modules.push(Some((text(k + 1), module)));
+                }
                 depth += 1;
                 stack.push((out.len() - 1, depth));
                 boundary = line_of(k + 2);
@@ -9619,13 +9649,21 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
                 for g in k + 1..end {
                     if toks[g].0 == 0 {
                         out[scope].2 |= name_bit(text(g));
-                    } else if is_sym(g, b'*') {
+                    } else if is_sym(g, b'*') && !program {
                         // (the path segment before the glob's `::`)
                         let seg = (k + 1..g).rev().find(|&p| toks[p].0 == 0).map(text);
                         if !seg.is_some_and(|w| w.first().is_some_and(u8::is_ascii_uppercase)) {
                             out[scope].2 |= 1 << 63;
                         }
                     }
+                }
+                if program && (k + 1..end).any(|g| is_sym(g, b'*')) {
+                    let mut imports = vec![];
+                    use_walk(toks, s, k + 1, end, vec![], &mut imports);
+                    // (not one of a capitalized name: an enum's variants)
+                    globs.extend(imports.into_iter().filter(|(path, binding)| {
+                        binding == b"*" && !path.last().is_some_and(|w| w.first().is_some_and(u8::is_ascii_uppercase))
+                    }).map(|(path, _)| (scope, module, path)));
                 }
                 // Braces in a grouped import belong to this scope.
                 if top && nest == 0 && end < toks.len() {
@@ -9647,6 +9685,9 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
             let macro_body = k > 0 && (is_sym(k - 1, b'!') || (k > 1 && is_sym(k - 2, b'!')));
             if top && nest == 0 && !macro_body && item_line.is_some_and(|line| line > boundary) {
                 out.push(((boundary + 1, 0), end_of_source, 0));
+                if program {
+                    modules.push(None);
+                }
                 parents.push((out.len() - 1, module));
                 block = Some((out.len() - 1, depth));
             }
@@ -9680,6 +9721,38 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
             }
         }
         k += 1;
+    }
+    if !globs.is_empty() {
+        // (the module a path names from module at, None where it leaves the modules of src)
+        let step = |at: usize, segment: &[u8]| match segment {
+            b"self" => Some(at),
+            b"super" => modules[at].map(|(_, parent)| parent),
+            name => (0..modules.len()).find(|&m| modules[m].is_some_and(|(n, parent)| n == name && parent == at)),
+        };
+        // (the crate's root: a library's `pub mod NAME {` wrapping the crate, at src's top level)
+        let crate_root = root.filter(|name| !name.is_empty()).map_or(Some(0), |name| {
+            (1..modules.len()).find(|&m| modules[m].is_some_and(|(n, parent)| n == name.as_bytes() && parent == 0))
+        });
+        // (each glob's scope and module, bit 63 where it is not of src's; none of std's)
+        let targets: Vec<(usize, Option<usize>)> = globs.iter().filter_map(|(scope, module, path)| {
+            let (first, rest) = path.split_first()?;
+            let start = if first.as_slice() == b"crate" { crate_root } else { step(*module, first.as_slice()) };
+            if start.is_none() && matches!(first.as_slice(), b"std" | b"core" | b"alloc") {
+                return None;
+            }
+            Some((*scope, start.and_then(|at| rest.iter().try_fold(at, |at, segment| step(at, segment.as_slice())))))
+        }).collect();
+        loop {
+            let mut changed = false;
+            for &(scope, target) in &targets {
+                let bits = target.map_or(1 << 63, |m| out[m].2);
+                changed |= out[scope].2 | bits != out[scope].2;
+                out[scope].2 |= bits;
+            }
+            if !changed {
+                break;
+            }
+        }
     }
     // (an item's scope has its module's traits too)
     for (sc, parent) in parents {
@@ -9968,6 +10041,11 @@ fn renames_std(src: &str) -> bool {
             {
                 return true;
             }
+            if stmt.contains("IntoIter") && words().any(|w| matches!(w, "result" | "linked_list" | "btree_set" | "binary_heap"))
+                && words().any(|w| w == "IntoIter")
+            {
+                return true;
+            }
             if stmt.contains("array") && (stmt.contains("IntoIter") || src.contains("array::IntoIter"))
                 && words().any(|w| w == "array")
             {
@@ -9979,6 +10057,10 @@ fn renames_std(src: &str) -> bool {
                 return true;
             }
             if stmt.contains("ParseError") && words().any(|w| w == "string") && words().any(|w| w == "ParseError") {
+                return true;
+            }
+            // (and the module, `use std::string;` beside a `string::ParseError`)
+            if stmt.contains("string") && words().any(|w| w == "string") && src.contains("string::ParseError") {
                 return true;
             }
             if stmt.contains("hash_map") && words().any(|w| w == "hash_map")
@@ -10015,7 +10097,15 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
-            if words().any(|w| matches!(w, "Take" | "copy" | "repeat")) && words().any(|w| w == "io") {
+            if words().any(|w| matches!(w, "Take" | "Lines" | "Chain" | "Empty" | "Repeat" | "Bytes" | "copy" | "repeat" | "empty"))
+                && words().any(|w| w == "io")
+            {
+                return true;
+            }
+            // (and a glob of io, beside a name of std_glob_names)
+            if stmt.trim_end().ends_with('*') && words().any(|w| w == "io")
+                && std_glob_names(b"io").iter().any(|n| memchr::memmem::find(b, n.as_bytes()).is_some())
+            {
                 return true;
             }
             if words().any(|w| w == "ptr") && src.contains("replace") {
@@ -10158,6 +10248,10 @@ pub(crate) const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("btree_map", "RangeMut", "__BtRMut"),
     // (ascii's escape, not str's)
     ("ascii", "EscapeDefault", "__AsciiEscDef"),
+    // (char's escapes, not str's: the prelude's CharEscape, `use core::char::*; impl Tr for EscapeUnicode` (proptest))
+    ("char", "EscapeDebug", "__ChEscDbg_"),
+    ("char", "EscapeDefault", "__ChEscDefalt"),
+    ("char", "EscapeUnicode", "__ChEscUnicod"),
 ];
 
 /// The original name of a standard type whose path was lowered to a prelude name.
@@ -10176,6 +10270,24 @@ fn numeric_module_consts(module: &[u8]) -> &'static [&'static str] {
     }
 }
 
+/// The items a glob of std's module brings that zustc reads otherwise by their bare names, imported as an explicit
+/// `use` of each is (std_shadows), where the scope neither defines nor imports the name: io's `Error` (not
+/// std::error's trait), `Lines` (not str's) and its adapters and readers that Iterator's names, `Take` / `Chain` /
+/// `Empty` / `Repeat` / `Bytes`, and its fns `empty` / `repeat` / `copy`, `use std::io::*;` beside `impl Arbitrary for
+/// Lines<A>` (proptest)
+/// std::env's functions, which a glob of the module brings (session's Program::std_fn_globs)
+pub const STD_ENV_FNS: &[&str] = &[
+    "args", "args_os", "vars", "vars_os", "var", "var_os", "set_var", "remove_var", "current_dir", "set_current_dir",
+    "current_exe", "temp_dir", "home_dir", "join_paths", "split_paths",
+];
+
+fn std_glob_names(module: &[u8]) -> &'static [&'static str] {
+    match module {
+        b"io" => &["Error", "Lines", "Take", "Chain", "Empty", "Repeat", "Bytes", "empty", "repeat", "copy"],
+        _ => &[],
+    }
+}
+
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
     if numeric_module_consts(module).iter().any(|c| c.as_bytes() == name) {
         return if name == b"consts" { NS_TYPE } else { NS_VALUE };
@@ -10185,15 +10297,18 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std" | b"core", b"fmt") => NS_TYPE,
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
-        // (`use std::io::Take;`: Read's `take` adapter, the prelude's __IoTake by the path (its own `Take` is Iterator's))
-        (b"io", b"Take") => NS_TYPE,
+        // (`use std::io::Take;`: Read's `take` adapter, the prelude's __IoTake by the path (its own `Take` is
+        // Iterator's); and `use std::io::Lines;`, BufRead's lines, IoLines (its own `Lines` is str's); `Chain` /
+        // `Empty` / `Repeat` / `Bytes`, io's, not Iterator's)
+        (b"io", b"Take" | b"Lines" | b"Chain" | b"Empty" | b"Repeat" | b"Bytes") => NS_TYPE,
         // (`use std::io::{copy, repeat};`: io's functions, not ptr's `copy` nor Iterator's `repeat`)
-        (b"io", b"copy" | b"repeat") => NS_VALUE,
+        (b"io", b"copy" | b"repeat" | b"empty") => NS_VALUE,
         (b"std", b"process") | (b"process", b"ExitCode" | b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
         (b"linked_list" | b"result" | b"path", b"Iter") => NS_TYPE,
+        (b"result" | b"linked_list" | b"btree_set" | b"binary_heap", b"IntoIter") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"hint", b"assert_unchecked" | b"unreachable_unchecked") => NS_VALUE,
@@ -10572,6 +10687,11 @@ fn rename_module_collisions_pass(
                         std_names.push(tok(e).to_vec());
                     }
                     e += 1;
+                }
+                // (and the functions `use std::env::*;` brings, which a module's own of the name shadows there, not in
+                //  the module of the glob: proptest's `args` / `vars`)
+                if e == j + 8 && is_id(j + 1, b"std") && is_id(j + 4, b"env") && is_sym(j + 7, b'*') {
+                    std_names.extend(STD_ENV_FNS.iter().map(|f| f.as_bytes().to_vec()));
                 }
                 j = e;
             }
@@ -11686,7 +11806,7 @@ fn rename_module_collisions_pass(
             if local != b"*" || path.len() != 2 || !matches!(path[0].as_slice(), b"std" | b"core") { continue; }
             let module = path[1].clone();
             let root = path[0].clone();
-            for &name in numeric_module_consts(&module) {
+            for &name in numeric_module_consts(&module).iter().chain(if root == b"std" { std_glob_names(&module) } else { &[] }) {
                 let child = name.as_bytes().to_vec();
                 if !use_names_of.contains(&(sc, child.clone())) && !def_set.contains(&(sc, child.as_slice())) {
                     items.push((vec![root.clone(), module.clone(), child.clone()], child));
@@ -11784,9 +11904,14 @@ fn rename_module_collisions_pass(
                 continue;
             }
             // (a path from std's prelude enum under its bare name, `use Option::{self as State, None as Ended};`
-            //  (itertools'): `std::option::Option::..`, where the program defines no item of the name)
+            //  (itertools'): `std::option::Option::..`, where neither the module nor its crate's root (2015's paths) has a
+            //  name of its own for it. Another module's says nothing: prost-types' `struct Option`)
+            let named_in = |m: usize, n: &[u8]| {
+                def_set.contains(&(m, n)) || use_names_of.contains(&(m, n.to_vec()))
+                    || matches!(use_names.via_globs(m, m, n, NS_ANY), GlobHit::Own(_) | GlobHit::Item(..))
+            };
             let path = match path.first().map(|p| p.as_slice()) {
-                Some(r @ (b"Option" | b"Result")) if !def_set.iter().any(|(_, n)| *n == r) => {
+                Some(r @ (b"Option" | b"Result")) if !named_in(sc, r) && !named_in(crate_root(sc), r) => {
                     let m: &[u8] = if r == b"Option" { b"option" } else { b"result" };
                     [vec![b"std".to_vec(), m.to_vec()], path].concat()
                 }
@@ -11918,8 +12043,19 @@ fn rename_module_collisions_pass(
             let math_const = matches!(mpath, [root, module, constants]
                 if matches!(root.as_slice(), b"std" | b"core") && matches!(module.as_slice(), b"f32" | b"f64")
                     && constants == b"consts");
+            // (and one of a name the program's items have, in a module whose glob may bring one of them: proptest's
+            //  `use core::iter::Fuse;` beside `use crate::strategy::*;`, which has its own `struct Fuse`. The import
+            //  shadows the glob, in the namespaces of those items; a module of std's in the types' alone, `use
+            //  std::char;` beside `use nom::character::complete::char;` (cexpr))
+            let glob_shadow = || {
+                if in_block.is_some() || !scopes_of.contains_key(name[0].as_slice()) || !final_globs.iter().any(|g| g.0 == sc) {
+                    return 0;
+                }
+                let of_std = if mpath.len() == 1 { NS_TYPE } else { NS_ANY };
+                of_std & def_ns.iter().filter(|((_, n), _)| *n == name[0]).fold(0, |ns, (_, &d)| ns | d)
+            };
             let shadow_ns = if local != name[0] { 0 } else if unix_addr { NS_TYPE } else if math_const { NS_VALUE }
-                else { std_shadows(&mpath[mpath.len() - 1], &name[0]) };
+                else { match std_shadows(&mpath[mpath.len() - 1], &name[0]) { 0 => glob_shadow(), ns => ns } };
             let clash = def_ns.get(&(sc, local.clone())).is_some_and(|&d| d & shadow_ns != 0);
             let shadows = shadow_ns != 0 && (!clash || in_block.is_some());
             if std_item && (renames || shadows) && local.as_slice() != b"_" {
@@ -12430,50 +12566,46 @@ fn rename_module_collisions_pass(
             }
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
-            let (mut i, mut changed) = (0, false);
-            let (mut field, mut spec) = (false, false);
+            // (inside: between an argument's braces, where a name before a `$` is its width or precision,
+            // `{frame_ip:HEX_WIDTH$?}`)
+            let (mut i, mut changed, mut inside) = (0, false, false);
             while i < lit.len() {
-                if lit[i] == b'{' && lit.get(i + 1) == Some(&b'{') {
+                if !inside && lit[i..].starts_with(b"{{") {
                     out.extend_from_slice(b"{{");
                     i += 2;
                     continue;
                 }
-                // A width or precision like {x:>WIDTH$.PREC$} is also
-                // a capture. Outside a format specifier, leave WIDTH$ alone.
-                match lit[i] {
-                    b'{' => field = true,
-                    b':' if field => spec = true,
-                    b'}' => (field, spec) = (false, false),
-                    _ => {}
-                }
-                let argument = lit[i] == b'{';
-                let st = i + usize::from(argument);
-                if (argument || spec && !is_ident_cont(lit[i - 1])) && lit.get(st).is_some_and(|c| c.is_ascii_uppercase()) {
-                    let mut e = st;
+                if inside && (lit[i].is_ascii_alphabetic() || lit[i] == b'_') {
+                    let mut e = i;
                     while e < lit.len() && is_ident_cont(lit[e]) {
                         e += 1;
                     }
-                    let capture = if argument { matches!(lit.get(e), Some(b'}') | Some(b':')) } else { lit.get(e) == Some(&b'$') };
-                    if capture && interest.contains(&name_hash(&lit[st..e]))
-                        && !labels.contains(&&lit[st..e])
-                    {
+                    let name = &lit[i..e];
+                    let capture = match lit.get(e) {
+                        Some(b'}' | b':') => lit[i - 1] == b'{',
+                        end => end == Some(&b'$'),
+                    };
+                    let mut item = None;
+                    if capture && name[0].is_ascii_uppercase() && interest.contains(&name_hash(name)) && !labels.contains(&name) {
                         // (a block's import of the name first, the nearest, as for a name written as a path)
-                        let (sc, name) = (scope_of(k), &lit[st..e]);
+                        let sc = scope_of(k);
                         let local = local_value_block(name, k, sc);
                         let blk = block_imports_of(name).filter(|b| {
                             b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0
                                 && local.is_none_or(|start| start < b.0)
                         }).max_by_key(|b| b.0).map(|b| b.3.clone());
-                        let nn = blk.or_else(|| if local.is_none() { names.lookup(sc, name, NS_VALUE) } else { None })
+                        item = blk.or_else(|| if local.is_none() { names.lookup(sc, name, NS_VALUE) } else { None })
                             .filter(|nn| !nn.contains(&b':'));
-                        if let Some(nn) = nn {
-                            if argument { out.push(b'{'); }
-                            out.extend_from_slice(&nn);
-                            changed = true;
-                            i = e;
-                            continue;
-                        }
                     }
+                    changed |= item.is_some();
+                    out.extend_from_slice(item.as_deref().unwrap_or(name));
+                    i = e;
+                    continue;
+                }
+                match lit[i] {
+                    b'{' => inside = true,
+                    b'}' => inside = false,
+                    _ => {}
                 }
                 out.push(lit[i]);
                 i += 1;
@@ -12637,7 +12769,12 @@ fn rename_module_collisions_pass(
             && !variant_tok[block_of[start - 2] - 1]
             && record_expression_open(&toks, s, block_of[start - 2], true)
             && is_shorthand_field(&toks, s, start - 2, j, true);
-        let want = if call || field_value {
+        // (what type arguments and one more `::` follow, `ArrayVec::<_, N>::new()`, is a type wherever it stands)
+        let typed_head = j + 3 < toks.len() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && is_sym(j + 3, b'<')
+            && turbofish_end(&toks, s, j + 3).is_some_and(|end| end + 2 < toks.len() && is_sym(end + 1, b':') && is_sym(end + 2, b':'));
+        let want = if typed_head {
+            NS_TYPE
+        } else if call || field_value {
             NS_VALUE
         } else if type_place_before(&toks, s, start)
             || (start > 0 && is_sym(start - 1, b'<') && after < toks.len() && is_id(after, b"as")
@@ -12659,6 +12796,26 @@ fn rename_module_collisions_pass(
             && (sc == crate_root(sc) || !explicit_module_imports.contains(&(sc, segs[0].clone())))
         {
             repl.push((k, k, root.clone()));
+            k = j + 1;
+            continue;
+        }
+        // `string::ParseError` through an import of std's `string` (`use std::string;`, or proptest's facade
+        // re-export of it, `crate::std_facade::string::ParseError` once the import of the facade's `string` is
+        // expanded), where no module of the program's is `string` there: std's path, which ast_types maps. (an import
+        // of a `string` that is no module of the program's, by the module whose `string` the path names, beside the
+        // crate's own `mod string` (proptest's), which a bare `string` would otherwise fall back to)
+        let sn = segs.len();
+        if !leading && sn >= 2 && segs[sn - 2] == b"string" && segs[sn - 1] == b"ParseError"
+            && !matches!(segs[0].as_slice(), b"std" | b"core" | b"alloc")
+            && let Some(m) = if sn == 2 { Some(sc) } else { resolve_path(sc, &segs[..sn - 2], k, &names, false) }
+            && (sn > 2 || !block_imports_of(&segs[0]).any(|b| b.0 < k && k < b.1 && b.2 == segs[0] && b.4 == sc))
+            && if explicit_module_imports.contains(&(m, segs[sn - 2].clone())) {
+                !names.mod_alias.contains_key(&(m, segs[sn - 2].clone()))
+            } else {
+                sn == 2 && resolve_path(sc, &segs[..1], k, &names, false).is_none() && names.child(sc, sc, b"string").is_none()
+            }
+        {
+            repl.push((k, j, b"std::string::ParseError".to_vec()));
             k = j + 1;
             continue;
         }
@@ -12936,10 +13093,22 @@ fn rename_module_collisions_pass(
             //  (two distinct is ambiguous): libc's unix sees `time_t` of linux_like/linux/gnu/b64; a definition is its own)
             // (`::f` / `::E::V` whose first segment names no module: an item of the crate root, as in 2015; in a crate
             //  module (a dependency's), that crate's root, where its items are renamed `dep__E`)
+            // (the head of a path that goes on, which lookup's fallback from the type namespace to any takes, is no
+            //  value-only item: proptest's `hash_map::IntoIter<A, B>`, its `use crate::std_facade::hash_map;` std's
+            //  module beside the `fn hash_map` of a glob, `use crate::collection::*;`)
+            let head_lookup = |m: usize| match names.item_at(m, m, n, NS_TYPE) {
+                GlobHit::Item(nn, _) => Some(nn),
+                GlobHit::None => match names.item_at(m, m, n, NS_ANY) {
+                    GlobHit::Item(nn, ns) if ns != NS_VALUE => Some(nn),
+                    _ => None,
+                },
+                _ => None,
+            };
             let nn = if leading {
                 names.lookup(crate_root(sc), n, w).filter(|_| !(macro_ns[j] && external_std_macro()))
             } else {
-                in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) } else { names.lookup(sc, n, w) })
+                in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) }
+                    else if j > k && w == NS_TYPE { head_lookup(sc) } else { names.lookup(sc, n, w) })
             };
             // (a value's place, a call's argument or an operand, names no type-only item: tokio's `load(Acquire)` with
             //  `use std::sync::atomic::Ordering::*;` beside its `struct Acquire<'a> { .. }` is the glob's variant, which
@@ -13482,6 +13651,15 @@ fn expand_module_aliases_with_spans(src: &str, crates: &[String], spans: Option<
                 }
                 by_name
             }).get(alias.as_slice()).map_or(&[][..], |v| v.as_slice());
+            // (a primitive's name beside a module of it: `use crate::char;` and `char::MAX`, which the module does not
+            //  define, is the primitive's constant (proptest's string.rs), as rustc falls back to it)
+            let of_primitive = |n: &[u8]| !facade && is_primitive_name(alias) && !matches!(path[0].as_slice(), b"std" | b"core" | b"alloc")
+                && !ranges.iter().filter(|r| r.0 >= 1 && tk(r.0 - 1) == last.as_slice()).any(|&(o, c)| (o + 1..c).any(|q| {
+                    is_id(q) && (tk(q) == n && !is_sym(q - 1, b':') && !is_sym(q - 1, b'.')
+                        || is_import(q) && uses.iter().find(|u| u.0 == q).is_some_and(|(_, _, _, binds)| binds.iter().any(|(_, name)| {
+                            name == n || name == b"*" && (is_sym(q - 1, b')') || is_id(q - 1) && tk(q - 1) == b"pub")
+                        })))
+                }));
             let first = at.partition_point(|&t| t < lo);
             for &t in &at[first..] {
                 if t >= hi {
@@ -13509,6 +13687,9 @@ fn expand_module_aliases_with_spans(src: &str, crates: &[String], spans: Option<
                     if !in_use[t] {
                         continue;
                     }
+                }
+                if t + 3 < toks.len() && of_primitive(tk(t + 3)) {
+                    continue;
                 }
                 // Atomic hint paths need type-namespace resolution. The
                 // last segment of the import alone cannot identify a module.

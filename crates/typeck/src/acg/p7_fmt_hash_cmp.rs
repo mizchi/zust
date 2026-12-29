@@ -282,7 +282,8 @@ impl Cx<'_> {
     fn dyn_has_fmt(&self, s: &str, debug: bool) -> bool {
         let want = if debug { "Debug" } else { "Display" };
         let obj = crate::types::dyn_autos(s).0.split('<').next().unwrap_or(s).trim();
-        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &[], want, 0).is_some() || self.dyn_impl_fmt(s, debug).is_some()
+        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &super::p1_expr::dyn_written_args(s), want, 0).is_some()
+            || self.dyn_impl_fmt(s, debug).is_some()
     }
 
     /// Calls the program's impl of Display / Debug for a trait object with dv, the address of a `&dyn ..` pair (its
@@ -1242,7 +1243,7 @@ impl Cx<'_> {
                 return self.call_fn_vals(id, &values, span);
             }
             let str_ref = Ty::Ref(false, intern(Ty::Str));
-            let (sv, _) = self.call_named("String::as_str", vec![], &[(s, Ty::Ref(false, intern(sty)))], span)?;
+            let (sv, _) = self.call_prelude_inherent("String::as_str", vec![], &[(s, Ty::Ref(false, intern(sty)))], span)?;
             let r = self.call_fn_vals(id, &[recv, (sv.unwrap(), str_ref)], span)?;
             self.own_temp_at(s, sty);
             return Ok(r);

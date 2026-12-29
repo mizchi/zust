@@ -114,6 +114,9 @@ pub struct Clause {
     pub n: usize,
     /// the self type (None: not resolved, any type)
     pub self_ty: Option<Ty>,
+    /// self_ty is None for a Cow whose representation its parameter decides (`impl Tr for Cow<'_, B>`): the impl is for
+    /// a Cow, so for no other type
+    pub cow_self: bool,
     /// The concrete outer shape is known, but substitution may change
     /// its representation (for example Cow<T> becoming Cow<str>).
     pub specialized_self: bool,
@@ -528,14 +531,15 @@ pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], par
             if trait_name(bound) != wanted_trait || !lifetimes_of_references_only(bound) {
                 return false;
             }
-            let same_args = if bound.contains('<') {
-                crate::ast_summary::bound_args(bound).is_some_and(|(_, syntax)| {
-                    syntax.len() == trait_patterns.len()
-                        && syntax.iter().zip(trait_patterns).all(|(s, &pat)| resolve(s, "") == Some(p.subst(pat, args)))
-                })
+            // (one that leaves the trait's last arguments out is of their defaults, `Self: CtEq` of a `trait CtEq<Rhs =
+            // Self>` for an impl noted as of `CtEq<CtOption<T>>`, ctutils)
+            let given: Option<Vec<Ty>> = if bound.contains('<') {
+                crate::ast_summary::bound_args(bound).and_then(|(_, syntax)| syntax.iter().map(|s| resolve(s, "")).collect())
             } else {
-                trait_patterns.is_empty()
+                Some(vec![])
             };
+            let same_args = given.and_then(|given| p.with_default_trait_args(wanted_trait, owner, &given, trait_patterns.len()))
+                .is_some_and(|full| full.iter().zip(trait_patterns).all(|(&a, &pat)| a == p.subst(pat, args)));
             // (whose bindings are the impl's associated types: `Output = u8` of an impl whose Output is `P` makes
             // the result another type, which the impl does not give, so the impl's bounds are still asked)
             same_args && resolve(subject, qual) == Some(owner)
@@ -1192,8 +1196,10 @@ impl TraitDb {
             // is substituted. Do not reject a match using the unresolved head.
             let mut self_ty = self_ty;
             let mut args = args;
+            let mut cow_self = false;
             let specialized_self = self_ty.is_some_and(|t| specializes_representation(p, t, 0));
             if specialized_self {
+                cow_self = self_ty.is_some_and(|t| p.is_cow_type(t));
                 self_ty = None;
                 exact = false;
             }
@@ -1227,7 +1233,7 @@ impl TraitDb {
                 }
                 _ => false,
             };
-            let mut clause = Clause { n: gn.len(), self_ty, specialized_self, args, body, item: ii, exact, loose,
+            let mut clause = Clause { n: gn.len(), self_ty, specialized_self, cow_self, args, body, item: ii, exact, loose,
                 where_ok: !future_binding && s.where_types.is_empty(), assocs, alias, head, direct_self_regions, maybe_unsized };
             if let Some(static_parameters) = future_static {
                 // These clauses are used only to normalize the shape of Future::Output.
@@ -1676,7 +1682,7 @@ impl TraitDb {
             return;
         }
         self.projected_subject_traits.insert(tr.to_string());
-        let clause = Clause { n, self_ty: Some(self_ty), specialized_self: false, args: Some(vec![]), body, item, exact: true, loose: false,
+        let clause = Clause { n, self_ty: Some(self_ty), specialized_self: false, cow_self: false, args: Some(vec![]), body, item, exact: true, loose: false,
             where_ok: true, assocs: vec![], alias: None, head: None, direct_self_regions: false, maybe_unsized: 0 };
         self.std_impl_wheres.entry(tr.to_string()).or_default().push(clause);
     }
@@ -2807,7 +2813,9 @@ impl TraitDb {
                 }
             }
         }
-        sol.iter().all(Option::is_some) && cx.body(FUEL, clause, &sol) == Ans::Yes
+        // (a parameter left to the trait's arguments alone, `impl<L, R> CmpError<Le, L, R> for Le`: any type of an impl
+        // without where clauses)
+        if sol.iter().any(Option::is_none) { clause.body.is_empty() } else { cx.body(FUEL, clause, &sol) == Ans::Yes }
     }
 
     /// Check the impl used by an early layout query after the trait database is available.
@@ -2984,6 +2992,20 @@ impl TraitDb {
             return None;
         }
         Some((*self.callable_signatures.get(&clause.item)?, args))
+    }
+
+    /// What the blanket impl for callables of the trait tr gives its member, `type Error = E;` of `impl<I, O, E, F:
+    /// FnMut(I) -> IResult<I, O, E>> Parser<I> for F`, with the impl's Fn bound and trait arguments
+    pub(crate) fn callable_member(&self, tr: &str, arity: usize, member: &str) -> Option<(&'static crate::types::FnTy, &[Ty], Ty)> {
+        let clause = self.callable_blanket(tr, arity)?;
+        let signature = *self.callable_signatures.get(&clause.item)?;
+        let &(_, value) = clause.assocs.iter().find(|(name, _)| name == member)?;
+        (Some(value) != clause.self_ty).then_some((signature, clause.args.as_deref()?, value))
+    }
+
+    /// The Fn bound of a blanket impl for callables, `impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I> for F`
+    pub(crate) fn callable_signature(&self, clause: &Clause) -> Option<&'static crate::types::FnTy> {
+        self.callable_signatures.get(&clause.item).copied()
     }
 
     fn callable_blanket(&self, tr: &str, arity: usize) -> Option<&Clause> {
@@ -3169,6 +3191,13 @@ impl TraitDb {
     }
 
     pub(crate) fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
+        self.bound_closure_signature(p, tr, args, &[], None).map(|(signature, _)| signature)
+    }
+
+    /// The same under a bound's bindings (nom 8's `F: Parser<I, Error = E>` of `impl<I, O, E, F: FnMut(I) -> IResult<I,
+    /// O, E>> Parser<I> for F { type Output = O; type Error = E; .. }`). With `open`, the impl's parameters that nothing
+    /// fixes are the type parameters from that number on, up to the one returned
+    pub(crate) fn bound_closure_signature(&self, p: &Program, tr: &str, args: &[Ty], bindings: &[(String, Ty)], open: Option<usize>) -> Option<(&'static crate::types::FnTy, usize)> {
         if self.callable_signatures.is_empty() {
             return None;
         }
@@ -3186,6 +3215,10 @@ impl TraitDb {
             if !head.iter().zip(args).all(|(&formal, &actual)| p.match_ty_exact(formal, actual, &mut types)) {
                 continue;
             }
+            let bound = |name: &str| clause.assocs.iter().find(|(n, _)| n == name).map(|(_, formal)| *formal);
+            if !bindings.iter().all(|(name, actual)| bound(name).is_none_or(|formal| p.match_ty_exact(formal, *actual, &mut types))) {
+                continue;
+            }
             // Matching a blanket identity impl can bind Self to an existing
             // trait object. The closure itself has a distinct anonymous type.
             if let Some(Ty::Param(index)) = clause.self_ty
@@ -3197,8 +3230,15 @@ impl TraitDb {
                 return None;
             }
             let hint = *self.callable_signatures.get(&clause.item)?;
+            let mut end = open.unwrap_or(0);
+            if open.is_some() {
+                for slot in types.iter_mut().filter(|slot| slot.is_none()) {
+                    *slot = Some(Ty::Param(u8::try_from(end).ok()?));
+                    end += 1;
+                }
+            }
             let Ty::Fn(ty) = p.partial_subst(Ty::Fn(hint), &types) else { return None };
-            signature = Some(ty);
+            signature = Some((ty, end));
         }
         signature
     }
@@ -5322,7 +5362,10 @@ impl Cx<'_> {
             if let Ty::Ref(_, inner) = t {
                 r = r.or(self.solve(fuel - 1, *inner, tr, raw, args));
             }
-            if r != Ans::Yes {
+            // (std has no AsRef impl for a struct of the program's: its own impls are all there are)
+            let ours = matches!(t, Ty::Struct(sid)
+                if self.p.struct_item.get(self.p.base_of(sid) as usize).is_some_and(|&item| item < self.p.prelude_from));
+            if r != Ans::Yes && !ours {
                 r = r.or(self.std_goal(t, tr, raw));
             }
         }
@@ -6067,7 +6110,14 @@ impl Cx<'_> {
         for c in candidates {
             let Some(&(_, v)) = c.assocs.iter().find(|a| a.0 == name).map(|a| a) else { continue };
             let mut sol: Vec<Option<Ty>> = vec![None; c.n];
-            let Some(st) = c.self_ty else { return None };
+            let Some(st) = c.self_ty else {
+                // (an impl for a Cow is not for another type: proptest's `impl Arbitrary for Cow<'static, B>` says
+                // nothing about `<usize as Arbitrary>::Parameters`)
+                if c.cow_self && !self.p.is_cow_type(t) {
+                    continue;
+                }
+                return None;
+            };
             if !mtch(self.p, st, t, &mut sol, false, 0) {
                 continue;
             }

@@ -5325,6 +5325,70 @@ fn main() {
     assert_eq!(actual, "11\n");
 }
 
+// (rgb's `pub use formats::rgb::Rgb as RGB;` with `impl<T: Add> Add for RGB<T>`: a dependent that names neither still
+// takes the impls written for the new name)
+#[test]
+fn impls_for_a_renamed_reexport_reach_dependents() {
+    let (actual, expected) = zustc_and_rustc(
+        "renamed_reexport_impls",
+        &[
+            ("ws.txt", "lib color color.rs edition=2021\nbin app app.rs color edition=2021\n"),
+            ("color.rs", r#"
+mod formats {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Rgb<T> { pub r: T, pub g: T }
+}
+pub use formats::Rgb as RGB;
+mod ops {
+    use super::RGB;
+    use std::ops::Add;
+    impl<T: Add> Add for RGB<T> {
+        type Output = RGB<<T as Add>::Output>;
+        fn add(self, other: RGB<T>) -> Self::Output {
+            RGB { r: self.r + other.r, g: self.g + other.g }
+        }
+    }
+    impl<T> From<(T, T)> for RGB<T> {
+        fn from((r, g): (T, T)) -> Self { RGB { r, g } }
+    }
+}
+pub fn gray(v: u8) -> formats::Rgb<u8> { formats::Rgb { r: v, g: v } }
+"#),
+            ("app.rs", r#"
+fn main() {
+    let sum = color::gray(3) + color::gray(4);
+    println!("{:?} {:?}", sum, color::RGB::from((1u16, 2)));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "Rgb { r: 7, g: 7 } Rgb { r: 1, g: 2 }\n");
+}
+
+// (`mod tests { #![cfg(test)] .. }` in the middle of a crate: the module goes, what follows it stays)
+#[test]
+fn a_false_inner_cfg_of_a_module_keeps_the_rest_of_the_crate() {
+    let (actual, expected) = zustc_and_rustc(
+        "inner_cfg_module",
+        &[
+            ("ws.txt", "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n"),
+            ("dep.rs", r#"
+mod before { pub fn one() -> u8 { 1 } }
+mod tests {
+    #![cfg(test)]
+    use super::*;
+    fn unused() -> Missing { missing() }
+}
+pub fn two() -> u8 { before::one() + 1 }
+"#),
+            ("app.rs", "fn main() { println!(\"{}\", dep::two()); }\n"),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "2\n");
+}
+
 #[test]
 fn explicit_2015_extern_uses_prior_workspace_library() {
     use zustc::session::{Options, Session};
@@ -5718,4 +5782,534 @@ fn discarded_integer_checks_require_success_and_matching_dependencies() {
     std::fs::write(dir.join("dep.rs"), "pub fn use_it(x: bool) -> bool { x }").unwrap();
     bad("16u8", "");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two crates' traits with a method of one name for one type (ctutils' CtEq and subtle's ConstantTimeEq, elliptic-curve):
+/// a path's trait gives the method, in a dependency's impl, and a method call takes the one in scope
+#[test]
+fn a_methods_trait_across_crates() {
+    let (got, want) = zustc_and_rustc(
+        "method_trait",
+        &[
+            ("ws.txt", "lib ctu ctu.rs edition=2021\nlib subtle subtle.rs ctu edition=2021\nlib form form.rs ctu subtle edition=2021\nlib elem elem.rs ctu subtle form edition=2021\nbin app app.rs ctu subtle form elem edition=2021\n"),
+            ("ctu.rs", r#"#[derive(Clone, Copy, Debug)]
+pub struct Choice(pub u8);
+pub trait CtEq<Rhs = Self> where Rhs: ?Sized { fn ct_eq(&self, o: &Rhs) -> Choice; }
+impl CtEq for u32 { fn ct_eq(&self, o: &Self) -> Choice { Choice((*self == *o) as u8) } }
+"#),
+            ("subtle.rs", r#"#[derive(Clone, Copy, Debug)]
+pub struct Choice(pub u8);
+impl From<Choice> for ctu::Choice { fn from(c: Choice) -> Self { ctu::Choice(c.0 + 40) } }
+impl From<ctu::Choice> for Choice { fn from(c: ctu::Choice) -> Self { Choice(c.0 + 20) } }
+pub trait ConstantTimeEq { fn ct_eq(&self, o: &Self) -> Choice; }
+impl ConstantTimeEq for u32 { fn ct_eq(&self, o: &Self) -> Choice { Choice((*self == *o) as u8 + 10) } }
+"#),
+            ("form.rs", r#"use ctu::{Choice, CtEq};
+use std::marker::PhantomData;
+pub trait Params<const L: usize> {}
+pub struct Form<M: Params<L>, const L: usize> { pub f: u32, pub p: PhantomData<M> }
+impl<M, const L: usize> CtEq for Form<M, L> where M: Params<L> {
+    fn ct_eq(&self, o: &Self) -> Choice { CtEq::ct_eq(&self.f, &o.f) }
+}
+impl<M, const L: usize> subtle::ConstantTimeEq for Form<M, L> where M: Params<L> {
+    fn ct_eq(&self, o: &Self) -> subtle::Choice { CtEq::ct_eq(&self.f, &o.f).into() }
+}
+"#),
+            ("elem.rs", r#"use form::{Form as MontyForm, Params};
+use subtle::{Choice, ConstantTimeEq};
+pub trait FieldParams<const L: usize>: Params<L> {}
+pub struct Elem<M: FieldParams<L>, const L: usize> { pub inner: MontyForm<M, L> }
+impl<M, const L: usize> ConstantTimeEq for Elem<M, L> where M: FieldParams<L> {
+    fn ct_eq(&self, other: &Self) -> Choice { self.inner.ct_eq(&other.inner) }
+}
+impl<M, const L: usize> ctu::CtEq for Elem<M, L> where M: FieldParams<L> {
+    fn ct_eq(&self, other: &Self) -> ctu::Choice { ConstantTimeEq::ct_eq(self, other).into() }
+}
+pub struct Pair<T>(pub T, pub T);
+impl<T: ctu::CtEq> Pair<T> {
+    pub fn same(&self) -> ctu::Choice { self.0.ct_eq(&self.1) }
+}
+pub fn bounded<T: ctu::CtEq>(a: &T, b: &T) -> u8 { a.ct_eq(b).0 }
+pub fn bounded_where<T>(a: T, b: T) -> u8 where T: ctu::CtEq { a.ct_eq(&b).0 }
+"#),
+            ("app.rs", r#"struct P;
+impl form::Params<4> for P {}
+impl elem::FieldParams<4> for P {}
+fn main() {
+    use subtle::ConstantTimeEq;
+    let m = |f| elem::Elem::<P, 4> { inner: form::Form { f, p: std::marker::PhantomData } };
+    println!("{:?} {:?}", m(3).ct_eq(&m(3)), m(3).ct_eq(&m(4)));
+    println!("{:?}", ctu::CtEq::ct_eq(&m(3), &m(3)));
+    println!("{:?} {} {}", elem::Pair(m(3), m(3)).same(), elem::bounded(&m(1), &m(1)), elem::bounded_where(m(1), m(2)));
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "Choice(21) Choice(20)\nChoice(61)\nChoice(61) 61 60\n");
+    assert_eq!(got, want);
+}
+
+/// The method a path's trait gives, `CtLt::ct_lt(uint, &P::M)`, beside a provided one of another crate's trait, and the
+/// conversion of its result to the parameter's type (primefield)
+#[test]
+fn a_paths_trait_beside_a_provided_method() {
+    let (got, want) = zustc_and_rustc(
+        "path_trait",
+        &[
+            ("ws.txt", "lib ctu ctu.rs edition=2021\nlib subtle subtle.rs ctu edition=2021\nlib big big.rs ctu subtle edition=2021\nlib elem elem.rs ctu subtle big edition=2021\nbin app app.rs ctu subtle big elem edition=2021\n"),
+            ("ctu.rs", r#"#[derive(Clone, Copy, Debug)]
+pub struct Choice(pub u8);
+pub trait CtLt { fn ct_lt(&self, o: &Self) -> Choice; }
+impl CtLt for u32 { fn ct_lt(&self, o: &Self) -> Choice { Choice((*self < *o) as u8) } }
+"#),
+            ("subtle.rs", r#"#[derive(Clone, Copy, Debug)]
+pub struct Choice(pub u8);
+#[derive(Clone, Copy, Debug)]
+pub struct CtOption<T>(pub T, pub Choice);
+impl<T> CtOption<T> { pub fn new(t: T, c: Choice) -> Self { CtOption(t, c) } }
+impl From<Choice> for ctu::Choice { fn from(c: Choice) -> Self { ctu::Choice(c.0 + 40) } }
+impl From<ctu::Choice> for Choice { fn from(c: ctu::Choice) -> Self { Choice(c.0 + 20) } }
+pub trait ConstantTimeGreater { fn ct_gt(&self, o: &Self) -> Choice; }
+pub trait ConstantTimeLess: ConstantTimeGreater { fn ct_lt(&self, o: &Self) -> Choice { Choice(self.ct_gt(o).0 ^ 1) } }
+"#),
+            ("big.rs", r#"use ctu::{Choice, CtLt};
+#[derive(Clone, Copy, Debug)]
+pub struct Uint<const L: usize>(pub [u32; L]);
+impl<const L: usize> CtLt for Uint<L> { fn ct_lt(&self, o: &Self) -> Choice { self.0[0].ct_lt(&o.0[0]) } }
+impl<const L: usize> subtle::ConstantTimeGreater for Uint<L> { fn ct_gt(&self, o: &Self) -> subtle::Choice { subtle::Choice((self.0[0] > o.0[0]) as u8) } }
+impl<const L: usize> subtle::ConstantTimeLess for Uint<L> { fn ct_lt(&self, o: &Self) -> subtle::Choice { CtLt::ct_lt(self, o).into() } }
+"#),
+            ("elem.rs", r#"use big::Uint;
+use std::marker::PhantomData;
+use subtle::{Choice, ConstantTimeLess, CtOption};
+pub trait Params<const L: usize> { const M: Uint<L>; fn modulus() -> &'static Uint<L>; }
+#[derive(Debug)]
+pub struct Elem<P: Params<L>, const L: usize>(pub Uint<L>, PhantomData<P>);
+impl<P: Params<L>, const L: usize> Elem<P, L> {
+    pub fn from_uint(uint: &Uint<L>) -> CtOption<Self> {
+        let is_some = ctu::CtLt::ct_lt(uint, &P::M);
+        CtOption::new(Elem(*uint, PhantomData), is_some.into())
+    }
+    pub fn less(&self, uint: &Uint<L>) -> Choice { self.0.ct_lt(uint) }
+}
+"#),
+            ("app.rs", r#"struct Q;
+impl elem::Params<4> for Q { const M: big::Uint<4> = big::Uint([7; 4]); fn modulus() -> &'static big::Uint<4> { static M: big::Uint<4> = big::Uint([7; 4]); &M } }
+fn main() {
+    let e = elem::Elem::<Q, 4>::from_uint(&big::Uint([3; 4]));
+    println!("{:?} {:?} {:?}", e.0.0, e.1, e.0.less(&big::Uint([4; 4])));
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "Uint([3, 3, 3, 3]) Choice(21) Choice(21)\n");
+    assert_eq!(got, want);
+}
+
+/// A const argument in braces in a dependency's signature, `-> Words<{ <P as Params>::LIMBS }> {`, is not the fn's body,
+/// which is left out of what its users read (p256's `to_bytes`)
+#[test]
+fn a_const_argument_in_a_dependencys_return_type() {
+    let (got, want) = zustc_and_rustc(
+        "brace_argument",
+        &[
+            ("ws.txt", "lib a a.rs edition=2021\nbin app app.rs a edition=2021\n"),
+            ("a.rs", r#"pub trait Params {
+    const LIMBS: usize;
+}
+#[derive(Clone, Copy)]
+pub struct P;
+impl Params for P {
+    const LIMBS: usize = 3;
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Words<const N: usize>(pub [u8; N]);
+#[derive(Clone, Copy)]
+pub struct Elem(pub u8);
+impl Elem {
+    pub fn words(self) -> Words<{ <P as Params>::LIMBS }> {
+        Words([self.0; 3])
+    }
+}
+pub fn two(x: u8) -> Words<{ 1 + 1 }> {
+    Words([x, x + 1])
+}
+"#),
+            ("app.rs", r#"fn main() {
+    println!("{:?} {:?}", a::Elem(7).words(), a::two(4));
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "Words([7, 7, 7]) Words([4, 5])\n");
+    assert_eq!(got, want);
+}
+
+/// Lengths that only running a library's `const fn`s gives (a number read from hexadecimal digits, a match on an
+/// Option), in the library and in the program that uses it (primefield's `MODULUS.bits()`, p256)
+#[test]
+fn a_length_from_a_librarys_const_fns() {
+    let (got, want) = zustc_and_rustc(
+        "run_constants",
+        &[
+            ("ws.txt", "lib a a.rs edition=2021\nbin app app.rs a edition=2021\n"),
+            ("a.rs", r#"#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Uint<const N: usize> {
+    pub limbs: [u64; N],
+}
+
+impl<const N: usize> Uint<N> {
+    pub const ZERO: Self = Uint { limbs: [0; N] };
+
+    /// The number that hexadecimal digits write, the most significant first
+    pub const fn from_hex(text: &str) -> Self {
+        let digits = text.as_bytes();
+        let mut out = Self::ZERO;
+        let mut k = 0;
+        while k < digits.len() {
+            let digit = match digits[digits.len() - 1 - k] {
+                d @ b'0'..=b'9' => d - b'0',
+                d @ b'a'..=b'f' => d - b'a' + 10,
+                _ => panic!("not a digit"),
+            };
+            out.limbs[k / 16] |= (digit as u64) << (4 * (k % 16));
+            k += 1;
+        }
+        out
+    }
+
+    pub const fn bits(&self) -> u32 {
+        let mut k = N;
+        while k > 0 {
+            k -= 1;
+            if self.limbs[k] != 0 {
+                return 64 * k as u32 + 64 - self.limbs[k].leading_zeros();
+            }
+        }
+        0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Odd<T>(pub T);
+
+impl<const N: usize> Odd<Uint<N>> {
+    pub const fn new(value: Uint<N>) -> Option<Self> {
+        if value.limbs[0] & 1 == 1 { Some(Odd(value)) } else { None }
+    }
+}
+
+impl<T> Odd<T> {
+    pub const fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+pub struct Params<const N: usize> {
+    modulus: Odd<Uint<N>>,
+    pub shift: u32,
+}
+
+impl<const N: usize> Params<N> {
+    pub const fn new(modulus: Odd<Uint<N>>) -> Self {
+        let shift = 64 * N as u32 - modulus.as_ref().bits();
+        Params { modulus, shift }
+    }
+
+    pub const fn modulus(&self) -> &Odd<Uint<N>> {
+        &self.modulus
+    }
+}
+
+pub const PARAMS: Params<4> = match Odd::new(Uint::from_hex("1ffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")) {
+    Some(modulus) => Params::new(modulus),
+    None => panic!("an even modulus"),
+};
+pub const LENGTH: usize = PARAMS.modulus().as_ref().bits().div_ceil(8) as usize;
+
+pub struct Bytes<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> Bytes<N> {
+    pub const SIZE: usize = N;
+}
+
+pub type Repr = Bytes<{ PARAMS.modulus().as_ref().bits().div_ceil(8) as usize }>;
+
+pub struct Element {
+    pub bytes: [u8; LENGTH],
+    pub extra: [u16; (PARAMS.shift as usize) + 1],
+}
+
+pub fn repr(x: &Uint<4>) -> Repr {
+    let mut out = Bytes([0; Repr::SIZE]);
+    for (k, byte) in out.0.iter_mut().enumerate() {
+        *byte = (x.limbs[k / 8] >> (8 * (k % 8))) as u8;
+    }
+    out
+}
+"#),
+            ("app.rs", r#"use a::{Element, LENGTH, PARAMS, Repr};
+
+fn first(bytes: &[u8; LENGTH]) -> u8 {
+    bytes[0]
+}
+
+fn main() {
+    let r: Repr = a::repr(PARAMS.modulus().as_ref());
+    println!("{} {} {:02x?}", Repr::SIZE, std::mem::size_of::<Repr>(), r.0);
+    let e = Element { bytes: r.0, extra: [7; PARAMS.shift as usize + 1] };
+    println!("{} {:?} {} {}", e.bytes.len(), e.extra, std::mem::size_of::<Element>(), first(&e.bytes));
+}
+"#),
+        ],
+    );
+    assert_eq!(want.lines().last(), Some("32 [7, 7, 7, 7] 40 65"));
+    assert_eq!(got, want);
+}
+
+/// Two crates' traits with a method of one name for one type (tracing-core's Subscriber and tracing-subscriber's Layer),
+/// in the impl of the one that the module does not import: it is in scope there, so a call may be of either
+#[test]
+fn a_method_of_the_trait_being_implemented() {
+    let (got, want) = zustc_and_rustc(
+        "own_trait_method",
+        &[
+            ("ws.txt", "lib ev ev.rs edition=2021\nlib sub sub.rs ev edition=2021\nbin app app.rs ev sub edition=2021\n"),
+            ("ev.rs", r#"pub trait Subscriber {
+    fn enabled(&self, level: u32) -> bool;
+    fn hint(&self) -> Option<u32> {
+        None
+    }
+}
+"#),
+            ("sub.rs", r#"pub mod layer {
+    use ev::Subscriber;
+
+    pub struct Context(pub u32);
+
+    pub trait Layer<S: Subscriber> {
+        fn enabled(&self, level: u32, context: Context) -> bool {
+            level > context.0
+        }
+        fn hint(&self) -> Option<u32> {
+            Some(100)
+        }
+    }
+
+    pub struct Layered<L, I> {
+        pub layer: L,
+        pub inner: I,
+    }
+
+    impl<L: Layer<S>, S: Subscriber> Subscriber for Layered<L, S> {
+        fn enabled(&self, level: u32) -> bool {
+            self.layer.enabled(level, Context(2)) && self.inner.enabled(level)
+        }
+        fn hint(&self) -> Option<u32> {
+            self.inner.hint().map(|hint| hint + 1)
+        }
+    }
+
+    impl<S: Subscriber, A: Layer<S>, B: Layer<S>> Layer<S> for Layered<A, B> {
+        fn enabled(&self, level: u32, context: Context) -> bool {
+            self.layer.enabled(level, Context(context.0)) || self.inner.enabled(level, context)
+        }
+        fn hint(&self) -> Option<u32> {
+            self.layer.hint()
+        }
+    }
+}
+
+pub mod fmt {
+    use crate::layer::{Layer as _, Layered};
+
+    pub struct Formatter;
+
+    impl ev::Subscriber for Formatter {
+        fn enabled(&self, level: u32) -> bool {
+            level < 9
+        }
+        fn hint(&self) -> Option<u32> {
+            Some(9)
+        }
+    }
+
+    pub struct Filter;
+
+    impl<S: ev::Subscriber> crate::layer::Layer<S> for Filter {}
+
+    pub struct Subscriber<F = Filter> {
+        inner: Layered<F, Formatter>,
+    }
+
+    pub fn subscriber() -> Subscriber {
+        Subscriber { inner: Layered { layer: Filter, inner: Formatter } }
+    }
+
+    impl<F> ev::Subscriber for Subscriber<F>
+    where
+        Layered<F, Formatter>: ev::Subscriber,
+    {
+        fn enabled(&self, level: u32) -> bool {
+            self.inner.enabled(level)
+        }
+        fn hint(&self) -> Option<u32> {
+            self.inner.hint()
+        }
+    }
+}
+"#),
+            ("app.rs", r#"fn main() {
+    use ev::Subscriber;
+    let subscriber = sub::fmt::subscriber();
+    println!("{} {} {}", subscriber.enabled(1), subscriber.enabled(5), subscriber.enabled(10));
+    println!("{:?}", subscriber.hint());
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "false true false\nSome(10)\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn std_module_import_beside_a_glob_and_a_fn_of_its_name() {
+    // cexpr's `use std::char;`, `use nom::character::complete::{char, ..};` and `use nom::*;`: the module, the fn and
+    // the primitive type are three things of one name
+    let (got, want) = zustc_and_rustc(
+        "std_module_beside_glob",
+        &[
+            ("ws.txt", "lib nomx nomx.rs edition=2018\nlib cex cex.rs nomx edition=2018\nbin app app.rs cex edition=2021\n"),
+            ("nomx.rs", r#"
+pub mod character {
+    pub mod complete {
+        pub fn char(c: char) -> impl Fn(&str) -> Option<char> {
+            move |text| text.chars().next().filter(|&d| d == c)
+        }
+        pub fn one_of(set: &'static str) -> impl Fn(&str) -> Option<char> {
+            move |text| text.chars().next().filter(|&d| set.contains(d))
+        }
+    }
+}
+pub mod internal {
+    pub enum Needed {
+        Size(usize),
+    }
+}
+pub use self::internal::*;
+"#),
+            ("cex.rs", r#"
+pub mod literal {
+    use nomx::character::complete::{char, one_of};
+    use nomx::*;
+    use std::char;
+    use std::str::{self, FromStr};
+    #[derive(Debug)]
+    pub enum CChar {
+        Char(char),
+        Raw(u64),
+    }
+    pub fn escaped(text: &str) -> Option<CChar> {
+        let found = char('\\')(text)?;
+        char::from_u32(found as u32 + 1).map(CChar::Char)
+    }
+    pub fn show() {
+        let _ = Needed::Size(1);
+        println!("{:?} {:?} {:?}", escaped("\\x"), escaped("y"), one_of("ab")("b"));
+        println!("{:?} {:?} {:?}", str::from_utf8(b"a"), u8::from_str("3"), CChar::Raw(1));
+    }
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    cex::literal::show();
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "Some(Char(']')) None Some('b')\nOk(\"a\") Ok(3) Raw(1)\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn where_clause_with_the_traits_default_argument_meets_a_dependency_impl() {
+    // elliptic-curve and p256: `where Self: CtEq` with `trait CtEq<Rhs = Self>`, for a fn of a trait another crate
+    // declares under the same name (the generic body, which only a check looks at)
+    let dir = std::env::temp_dir().join(format!("zustc_ws_where_default_argument_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, text) in [
+        ("ws.txt", "lib a a.rs edition=2018\nlib b b.rs a edition=2021\nbin app app.rs b a edition=2021\n"),
+        ("a.rs", r#"
+pub trait ConstantTimeEq {
+    fn ct_eq(&self, other: &Self) -> bool;
+}
+"#),
+        ("b.rs", r#"
+pub trait CtEq<Rhs = Self>
+where
+    Rhs: ?Sized,
+{
+    fn ct_eq(&self, other: &Rhs) -> u8;
+}
+pub trait CtEqSlice: CtEq + Sized {}
+impl CtEq for u8 {
+    fn ct_eq(&self, other: &u8) -> u8 {
+        (self == other) as u8
+    }
+}
+impl CtEqSlice for u8 {}
+impl<T: CtEqSlice> CtEq for [T] {
+    fn ct_eq(&self, other: &[T]) -> u8 {
+        self.iter().zip(other).all(|(a, b)| a.ct_eq(b) != 0) as u8
+    }
+}
+impl<T, const N: usize> CtEq for [T; N]
+where
+    T: CtEqSlice,
+{
+    fn ct_eq(&self, other: &[T; N]) -> u8 {
+        self.as_slice().ct_eq(other.as_slice())
+    }
+}
+pub struct CtOption<T> {
+    value: T,
+    some: u8,
+}
+impl<T> CtOption<T> {
+    pub fn new(value: T) -> Self {
+        CtOption { value, some: 1 }
+    }
+}
+impl<T: CtEq> CtEq for CtOption<T> {
+    fn ct_eq(&self, other: &CtOption<T>) -> u8 {
+        (self.some & other.some & self.value.ct_eq(&other.value)) | ((1 - self.some) & (1 - other.some))
+    }
+}
+impl<T: CtEq> CtEqSlice for CtOption<T> {}
+impl<T> a::ConstantTimeEq for CtOption<T>
+where
+    Self: CtEq,
+{
+    fn ct_eq(&self, other: &Self) -> bool {
+        CtEq::ct_eq(self, other) != 0
+    }
+}
+"#),
+        ("app.rs", r#"
+use a::ConstantTimeEq;
+fn main() {
+    let some = b::CtOption::new([1u8, 2]);
+    println!("{} {}", some.ct_eq(&b::CtOption::new([1u8, 2])), some.ct_eq(&b::CtOption::new([1u8, 3])));
+}
+"#),
+    ] {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    rustc_build(&crates, &dir.join("target_rustc"));
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+    let checks = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+    let errors: Vec<_> = checks.into_iter().flat_map(|x| x.errors).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(errors.is_empty(), "{errors:?}");
 }

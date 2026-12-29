@@ -4870,6 +4870,11 @@ pub fn fn_bound_ret_from(s: &str) -> Vec<usize> {
         .collect()
 }
 
+/// The result a callable bound writes, with its lifetimes (parse_fn_bound leaves them out)
+pub fn fn_bound_written_result(s: &str) -> Option<PTy> {
+    callable_bound_parts(s)?.1.map(|ty| *ty)
+}
+
 fn callable_bound_parts(s: &str) -> Option<(Vec<PTy>, Option<Box<PTy>>)> {
     if !["FnOnce", "FnMut", "Fn"].into_iter().any(|k| s.starts_with(k) && s[k.len()..].trim_start().starts_with('(')) {
         return None;
@@ -6463,12 +6468,19 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     // `Opts<'static, ()>`, not of an elided region (zip's `type SimpleFileOptions = FileOptions<'static, 'static, ()>`
     // returned by `fn options(&self)`))
     let static_adt = g.params.is_empty() && matches!(t, PTy::Path(..)) && !named.is_empty() && named.iter().all(|l| l == "'static");
-    if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0))
-        || owned_object || reference_alias || static_adt
-    {
+    let recorded = (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0))
+        || owned_object || reference_alias || static_adt;
+    if recorded || lt_only {
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];
         s.slots(t, false, &mut codes);
+        // (and of one that names a lifetime twice, or in another order: a use's lifetimes are not the regions of the
+        // type then (addr2line's `type LoaderReader<'a> = RelocateReader<EndianSlice<'a, _>, &'a
+        // LoaderRelocationMap>`))
+        let as_written = || codes.iter().filter(|&&c| c != crate::types::R_ELIDED_ADT).copied().eq(0..own.len().min(255) as u8);
+        if !recorded && as_written() {
+            return Ok(());
+        }
         let eligible = if owned_object && codes.contains(&crate::types::R_DYN_DEFAULT) {
             // The alias provides a default, but the concrete owner still decides it.
             codes.iter().all(|&c| matches!(c, crate::types::R_DYN_DEFAULT | crate::types::R_ELIDED_ADT))
@@ -8325,6 +8337,9 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>, s
             PTy::Array(_, len) if matches!(&**len, Expr::Path(None, p) if p.segs.len() == 1
                 && g.params.iter().any(|param| matches!(param, GParam::Const(n, ..) if n == &p.segs[0].name))) => String::new(),
             PTy::Ref(..) => String::new(),
+            // (a slice of a parameter or of its projection, image's `[P::Subpixel]: EncodableLayout`: the bound that
+            // gives a member's `self.inner_pixels().as_bytes()` its method (method_from_where_bound))
+            PTy::Slice(inner) if parameter_projection(inner, &param) => String::new(),
             _ => continue,
         };
         let Ok(names) = bound_names(bs) else { continue };

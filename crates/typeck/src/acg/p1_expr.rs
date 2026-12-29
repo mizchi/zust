@@ -1344,8 +1344,20 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether e is a field reached through a reference a call returned, `p.header().buf` with `header(&self) ->
+    /// &Header<R>`: a copy or a clone of it holds what the field holds, not the borrow the call took of p
+    pub(crate) fn call_ref_field(&self, e: &Expr) -> bool {
+        let Expr::Field(b, ..) = strip_paren(e) else { return false };
+        let mut b = strip_paren(b);
+        while let Expr::Field(x, ..) = b {
+            b = strip_paren(x);
+        }
+        matches!(b, Expr::Call(..) | Expr::MethodCall(..)) && matches!(self.peek(b), Some(Ty::Ref(..)))
+    }
+
     /// A field reached through an overloaded dereference. For a borrowed
-    /// receiver, only a shared reference field can be copied out this way.
+    /// receiver, only a shared reference field, or a Copy one holding
+    /// them (`name: Option<&'a str>`), can be copied out this way.
     pub(crate) fn deref_field_root(&self, e: &Expr) -> Option<u32> {
         let Expr::Field(base, field, _) = strip_paren(e) else { return None };
         // (the deref written out: `(*f).m` with `f: Pin<&mut F>`)
@@ -1359,7 +1371,13 @@ impl Cx<'_> {
         }
         let mut ty = self.peek(base)?;
         if matches!(ty, Ty::Ref(..)) {
-            if !matches!(self.peek(e), Some(Ty::Ref(false, _))) { return None; }
+            let copied = self.peek(e).is_some_and(|t| match t {
+                Ty::Ref(m, _) => !m,
+                t => borrowck::is_copy(self.prog, t, 0) && !super::p6_match_drop::holds_mut_ref(self.prog, t, 0),
+            });
+            if !copied {
+                return None;
+            }
             ty = self.strip_refs(ty);
         }
         while let Ty::Box(inner) = ty {
@@ -1820,6 +1838,14 @@ impl Cx<'_> {
                         }
                     }
                 }
+            } else if self.bk.frames.len() == n && self.bk_on() && self.bk.level >= 2 && self.bk_ty(*t) == (true, true)
+                && self.call_ref_field(e)
+            {
+                if let Some(srcs) = self.bk.frames.last_mut().filter(|f| f.len() > k).map(|f| f.split_off(k)) {
+                    let c = self.bk_copy_out_srcs(srcs, *t);
+                    self.bk.autoderef.insert(e as *const Expr as usize, c);
+                    self.bk.src(borrowck::Src::Local(c));
+                }
             } else if self.bk.frames.len() == n && self.bk_on() {
                 // (a copy out of an overloaded deref of a local (`let c = *sc;` with `sc: StepCursor<'c>`, `Target =
                 // Cursor<'c>`): what the target holds is what the local holds, not the borrow `deref(&sc)` takes of it
@@ -1827,12 +1853,10 @@ impl Cx<'_> {
                 // (and a field copied out through an overloaded deref the field access makes (`unerased._object.error.inner`
                 // with `error: ManuallyDrop<Error>`, anyhow's context_chain_drop_rest): what the place's local holds)
                 if let Some(local) = self.deref_field_root(e) && self.bk_ty(*t).0 {
-                    let refs = self.bk.locals[local as usize].refs;
+                    let held = self.bk_deref_copied(local, *t);
                     if let Some(f) = self.bk.frames.last_mut() {
                         f.truncate(k);
-                        if refs {
-                            f.push(borrowck::Src::Local(local));
-                        }
+                        f.extend(held);
                     }
                 }
                 if let Expr::Unary(op, x, _) = strip_paren(e) {
@@ -2194,9 +2218,10 @@ impl Cx<'_> {
                 // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
                 // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
                 || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
-                // PathBuf and Cow<Path> can dereference to a shared Path when that type is already expected.
-                || (!m2 && !self.trait_pick && *wi == Ty::Str
-                    && matches!(self.prog.structs[base as usize].name.as_str(), "PathBuf" | "__CowPath")
+                // PathBuf and Cow<Path> can dereference to a shared Path when that type is already expected (and a
+                // PathBuf to a mutable one).
+                || (!self.trait_pick && *wi == Ty::Str
+                    && matches!((self.prog.structs[base as usize].name.as_str(), m2), ("PathBuf", _) | ("__CowPath", false))
                     && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.std_method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
@@ -2553,6 +2578,7 @@ impl Cx<'_> {
                 r
             }
             Expr::Match(..) => self.match_(e, expected),
+            Expr::Path(None, p) if self.local_with_arguments(p).is_err() => self.path_value(e, expected),
             // A const embeds the expression itself
             Expr::Path(..) if self.const_of(e).is_some() => {
                 let ci = self.const_of(e).unwrap();
@@ -3120,7 +3146,7 @@ impl Cx<'_> {
                 // `break` or a `continue` there is not))
                 let label = self.pending_label.take();
                 if label.is_some() {
-                    self.loops.push(Loop { cont: header, brk: exit, breaks: 0, label: label.clone(), val: None, is_block: true, depth: self.scopes.len(), temps: t0, borrow_temps: bk0, no_value: Some("while") });
+                    self.loops.push(Loop { cont: header, brk: exit, breaks: 0, label: label.clone(), val: None, is_block: true, depth: self.scopes.len(), temps: t0, borrow_temps: bk0, no_value: Some("while"), exp: None });
                 }
                 let (c, ct) = self.expr(cond, Some(Ty::Bool))?;
                 if label.is_some() {
@@ -3152,6 +3178,7 @@ impl Cx<'_> {
                     temps: t0,
                     borrow_temps: bk0,
                     no_value: Some("while"),
+                    exp: None,
                 });
                 let bk_t0 = self.bk.stmt_temps.len();
                 let (_, bt) = self.block(wbody, Some(Ty::Unit))?;
@@ -3171,10 +3198,10 @@ impl Cx<'_> {
                 Ok((None, Ty::Unit))
             }
             Expr::Loop(label, lbody) => {
-                let hint = self.bk_take_hint();
+                let taken = self.bk_take_hint();
                 let hint = match expected {
                     Some(t @ Ty::Ref(_, Ty::Slice(_))) if !self.prog.has_param(t) => Some(Some(t)),
-                    _ => hint,
+                    _ => taken,
                 };
                 self.pending_label = label.as_deref().map(label_name);
                 let body = self.b.create_block();
@@ -3193,6 +3220,10 @@ impl Cx<'_> {
                     temps: self.temps.len(),
                     borrow_temps: self.bk.stmt_temps.len(),
                     no_value: None,
+                    // (not an unannotated `let`'s initializer, whose expected type is only what inference found (the
+                    // hint taken): its breaks decide it, `let t = loop { .. break [String::from("Hello")]; .. }` that
+                    // `assert_eq!(t, [""])` compares (for-loop-while/loop-break-value.rs))
+                    exp: expected.filter(|&t| taken.is_none() && !matches!(t, Ty::Unit | Ty::Never) && !self.prog.has_param(t)),
                 });
                 if let Some(a) = hint {
                     self.loop_hints.push((exit, a));
@@ -3272,7 +3303,7 @@ impl Cx<'_> {
                     if let conditional @ Expr::If(..) = strip_paren(e) {
                         self.break_if = (conditional as *const Expr as usize, li);
                     }
-                    let r = self.expr(e, want.or(slice));
+                    let r = self.expr(e, want.or(slice).or(self.loops[li].exp));
                     self.break_if = saved;
                     self.bk.direct.truncate(dr0);
                     let (v, t) = r?;
@@ -3796,7 +3827,12 @@ impl Cx<'_> {
                 // pointer, else the source's)
                 let to = match to {
                     Ty::Struct(_) if has_hole(self.prog, to) => super::fill_let_holes(self.prog, to, from),
-                    Ty::Param(h) if h == crate::program::HOLE => expected.filter(|&e| !has_hole(self.prog, e)).unwrap_or(from),
+                    // (or what its uses say, `let (n, s) = match .. { Ok(..) => ((n + 1) as _, s), .. }; T(n)`
+                    // (cpp_demangle))
+                    Ty::Param(h) if h == crate::program::HOLE => expected
+                        .or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+                        .filter(|&e| !has_hole(self.prog, e))
+                        .unwrap_or(from),
                     Ty::Ptr(m, i) if has_hole(self.prog, *i) => match (expected, from) {
                         // (`buf.as_mut_ptr() as *mut _` for a `*mut c_char` parameter: rustc unifies the cast's type
                         // with the expected one, so `_` is `c_char`, not the source's `u8`; a `*mut _` where a
@@ -4845,7 +4881,13 @@ impl Cx<'_> {
             // (`&*Box::new(1)`: a borrow of what a temporary owns, which goes away with it (E0716))
             // (not `&*p.as_ptr()` / `&*f()` of a raw pointer or a reference: what it points to is not the
             // temporary's (hashlink's `&*(*self.values.as_ptr()).links.value.prev.as_ptr()`))
-            let through_ptr = matches!(strip_paren(rexpr), Expr::Unary(op, x, _) if op == "*" && matches!(self.peek(x), Some(Ty::Ptr(..) | Ty::Ref(..))));
+            // (nor `&**f()` through an overloaded deref of the referent, addr2line's `&**arena_mmap.alloc(mmap)`)
+            let mut through_ptr = false;
+            let mut base = strip_paren(rexpr);
+            while let (false, Expr::Unary(_, x, _) | Expr::Field(x, ..) | Expr::Index(x, ..)) = (through_ptr, base) {
+                through_ptr = matches!(self.peek(x), Some(Ty::Ptr(..) | Ty::Ref(..)));
+                base = strip_paren(x);
+            }
             if matches!(strip_paren(rexpr), Expr::Unary(op, _, _) if op == "*") && self.bk_place(rexpr).is_none() && !through_ptr {
                 self.bk_temp_borrow(rexpr, m, pl.ty());
             } else if let Some(t) = self.temp_root(rexpr).and_then(|r| self.peek(r)).filter(|_| self.bk_on() && self.bk_place(rexpr).is_none()) {
@@ -5042,7 +5084,14 @@ impl Cx<'_> {
         if let (Expr::Index(b, ix, _), Some(Ty::Ref(_, Ty::Slice(_)))) = (strip_paren(rexpr), expected) {
             if matches!(strip_paren(b), Expr::Array(xs) if xs.is_empty()) && matches!(&**ix, Expr::Range(None, None, false)) {
                 let ne: &Expr = self.keep_expr(Expr::Ref(m, b.clone()));
-                return self.expr(ne, expected);
+                // (a slice, as the index gives, not the array's reference that the expected slice coerces: of a shared
+                // `&[][..]` where a `&mut [T]` is expected too, rav1e's `if .. { luma_ac(..) } else { [].as_slice() }`
+                // with the `&mut [i16]` arm first, which the arms' join makes a `&[i16]`)
+                let (v, t) = self.expr(ne, expected)?;
+                if let (Some(v), Ty::Ref(r, Ty::Array(el, n))) = (v, t) {
+                    return Ok((Some(self.make_fat(v, *n as i64)), Ty::Ref(r, intern(Ty::Slice(*el)))));
+                }
+                return Ok((v, t));
             }
         }
         // `&a[lo..hi]` → slice (fat pointer)
@@ -5296,6 +5345,13 @@ impl Cx<'_> {
         {
             borrowck::direct_temps(self.prog, rexpr, &mut self.bk.direct);
         }
+        // (`&X::format` and `&<X as Tr>::format`, the fn item of a type's, not a constant: static data too)
+        let member = !m && mark.is_none() && matches!(strip_paren(rexpr), Expr::Path(q, p) if (q.is_some() || p.segs.len() > 1)
+            && p.segs.last().is_some_and(|member| !member.name.starts_with(|c: char| c.is_ascii_uppercase())));
+        let member = member.then(|| {
+            self.fn_value_id = None;
+            self.lower_mark()
+        });
         let result = self.expr(rexpr, inner_exp);
         self.bk.direct.truncate(direct);
         let (v, t) = result?;
@@ -5362,6 +5418,15 @@ impl Cx<'_> {
                 self.rg_promoted_ref(e, ty);
                 return Ok((Some(a), ty));
             }
+        }
+        if let Some(mark) = member && matches!(t, Ty::Fn(_)) && let Some(id) = self.fn_value_id.take() {
+            self.lower_rollback(mark);
+            let bytes = vec![0; PTR.bytes() as usize];
+            let align = PTR.bytes();
+            let a = self.data_addr_val(crate::ast_consteval::DataVal { bytes, align, relocs: vec![(0, crate::ast_consteval::DRef::Func(id))] })?;
+            let ty = Ty::Ref(false, intern(t));
+            self.rg_promoted_ref(e, ty);
+            return Ok((Some(a), ty));
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {
             self.rg_temp(rexpr, t, m);
@@ -5435,7 +5500,16 @@ impl Cx<'_> {
             self.check_record_name(path)?;
             self.rg_written_on(path);
         }
+        let mark = (self.user_code && self.bk_on()).then(|| self.bk.frames.last().map_or(0, Vec::len));
         let r = self.struct_lit_inner(e, expected);
+        // (`Error { cause }` with `cause: Option<Global<Obj<'static>>>`)
+        if let (Some(mark), &Ok((_, t))) = (mark, &r)
+            && self.bk.frames.last().is_some_and(|frame| frame.len() > mark)
+            && borrowck::literal_holds_no_loan(self.prog, t)
+            && let Some(frame) = self.bk.frames.last_mut()
+        {
+            frame.truncate(mark);
+        }
         // (E0277: an argument of a parameter bounded by Copy that is not (`union U<T: Copy>` as `U<Rc<u32>>`))
         if let (Ok((_, Ty::Struct(sid))), true) = (&r, self.user_code && !self.prog.copy_params.is_empty()) {
             let (sid, prog) = (*sid, self.prog);
@@ -6571,8 +6645,48 @@ impl Cx<'_> {
                     };
                     // (a result that may hold a reference: not one to a capture of a type that holds none, which the
                     // body only reads as a value (`o.map(|i| &s[i..end])` with `end: usize`))
-                    for ln in ls {
+                    // (places that hold no reference, read by value only, `lang: frames.unit.lang` of a `frames: &mut
+                    // FrameIterFrames<'ctx, R>` (addr2line): nor of what the local they are reached through holds, when
+                    // the closure captures nothing else of it)
+                    let held = self.bk.cap_held.get(&(c as *const Expr as usize)).cloned().unwrap_or_default();
+                    // (before edition 2021, of a local captured whole: every place of it that the closure uses)
+                    let read_only = |this: &Self, ln: u32| {
+                        let lo = &this.bk.loans[ln as usize];
+                        let l = &this.bk.locals[lo.place.local as usize];
+                        let read = |place: &borrowck::BPlace| {
+                            let fields: Option<Vec<String>> = place.proj.iter().filter(|x| !matches!(x, borrowck::Proj::Deref(_) | borrowck::Proj::Shr)).map(|x| match x {
+                                borrowck::Proj::Field(f) => Some(f.clone()),
+                                _ => None,
+                            }).collect();
+                            place.local == lo.place.local && fields.is_some_and(|fs| !fs.is_empty()
+                                && this.place_ty(l.ty, &place.proj).is_some_and(|t| !borrowck::has_refs(this.prog, t, 0))
+                                && crate::ast_closure::value_uses_only(c, &l.name, &fs))
+                        };
+                        if !lo.capture || lo.mutable {
+                            return false;
+                        }
+                        if !lo.place.proj.is_empty() || this.edition() >= 2021 {
+                            return read(&lo.place);
+                        }
+                        let Expr::Closure(_, _, _, body, _) = c else { return false };
+                        let mut places = vec![];
+                        this.bk_cap_paths(body, &l.name, &mut places);
+                        !places.is_empty() && places.iter().all(|(place, ..)| read(place))
+                    };
+                    let reads: Vec<bool> = ls.iter().map(|&ln| read_only(self, ln)).collect();
+                    for (at, &ln) in ls.iter().enumerate() {
                         let Some(lo) = self.bk.loans.get(ln as usize) else { continue };
+                        let local = lo.place.local;
+                        if reads[at] && !held.contains(&local) && ls.iter().zip(&reads).all(|(&other, read)| *read || self.bk.loans[other as usize].place.local != local) {
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
+                        // (a reborrow through a parameter `env: &mut Env<'a>`, whose own lifetime is elided, of a closure
+                        // that writes the regions of its result, `|| -> Result<Obj<'a>> { .. }` (jni's jni_try!))
+                        if self.written_result_apart(c, rt, &self.bk.loans[ln as usize].place) {
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
                         // (one used only as the receiver of calls whose value goes nowhere, with arguments that cannot be
                         // given a borrow: the closure's value is made of none of it, also through a reference (`this.used`
                         // of `this: &mut G`, captured as `(*this).used`))
@@ -6594,6 +6708,15 @@ impl Cx<'_> {
                                     _ => None,
                                 }).collect();
                                 let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                // (a `&mut` reference passed only where the fn's callable parameter takes an elided
+                                // one, `|| f(env)` with `F: FnOnce(&mut Env) -> Result<T, E>` (jni): edition 2021
+                                // captures `*env`, and the call's result holds nothing of it, whatever T is)
+                                if matches!((l.ty, lo.place.proj.as_slice()), (Ty::Ref(true, _), [borrowck::Proj::Deref(_)]))
+                                    && self.passed_to_callable_params_only(c, &name)
+                                {
+                                    self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                                    continue;
+                                }
                                 // Nested closures reborrow a captured Vec through
                                 // the outer closure environment. Reading its length
                                 // or filling it through a short call cannot pass
@@ -6706,11 +6829,7 @@ impl Cx<'_> {
                         // (a reference passed only where the fn's callable parameter takes an elided reference,
                         // `|| f(core, context)` with `F: FnOnce(Box<Core>, &Context) -> (Box<Core>, R)`: the call's
                         // result holds nothing of it)
-                        if fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable
-                            && crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
-                                self.callable_param_independent_inputs_of(callee, *n).contains(i)
-                            }))
-                        {
+                        if fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable && self.passed_to_callable_params_only(c, &name) {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
                         }
@@ -6722,7 +6841,11 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
-                        if !mutable && fs.is_empty() && !refs && self.bk_slice_of_other_capture(c, &name) {
+                        // (or one that the body only reads plain values of, a `base: *mut u8` in `base.offset(i)` or a
+                        // `v: Vec<u8>` in `v.len()`: the result holds no borrow of it)
+                        if !mutable && !refs && (fs.is_empty() && self.bk_slice_of_other_capture(c, &name)
+                            || matches!(c, Expr::Closure(_, _, _, body, _) if self.bk_used_by_value(body, &name)))
+                        {
                             self.bk.confined.insert(ln, sid);
                             continue;
                         }
@@ -6809,8 +6932,15 @@ impl Cx<'_> {
                             let mut paths = Vec::new();
                             self.bk_cap_paths(body, &name, &mut paths);
                             let mut copies_ref = false;
+                            let mut through_ref = false;
                             if !paths.is_empty() && paths.iter().all(|(place, ty, mode, _)| {
                                 let [borrowck::Proj::Shr | borrowck::Proj::Deref(false), fields @ ..] = place.proj.as_slice() else { return false };
+                                // (`self.data.get(range)`, `&self.data[i]` of a `data: &'a [u8]` through a `&mut self`
+                                // (ttf-parser's DefaultTableProvider): what the field points to, not the borrow of self)
+                                if place.local == local && *mode == borrowck::CapMode::Use && self.bk_field_referent_only(c, &name, fields, *ty) {
+                                    through_ref = true;
+                                    return true;
+                                }
                                 if place.local != local || fields.is_empty() || *mode != borrowck::CapMode::Use
                                     || ty.is_none_or(|ty| !matches!(ty, Ty::Ref(false, _)) && self.bk_ty(ty) != (true, false))
                                 {
@@ -6823,6 +6953,10 @@ impl Cx<'_> {
                                 }).collect();
                                 fields.is_some_and(|fields| crate::ast_closure::value_uses_only(c, &name, &fields))
                             }) {
+                                if through_ref && let Ty::Ref(_, inner) = lt {
+                                    self.bk_confine_referent(c as *const Expr as usize, Some(ln), local, *inner, sid);
+                                    continue;
+                                }
                                 self.bk.confined.insert(ln, sid);
                                 if copies_ref {
                                     self.bk.confined_as.insert(ln, local);
@@ -6838,6 +6972,11 @@ impl Cx<'_> {
                             })
                         {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
+                        // (a reference passed on for the call only: what its referent holds)
+                        if fs.is_empty() && !mutable && let Ty::Ref(false, inner) = lt && self.bk_passed_short(c, &name) {
+                            self.bk_confine_referent(c as *const Expr as usize, Some(ln), local, *inner, sid);
                             continue;
                         }
                         // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
@@ -6858,8 +6997,13 @@ impl Cx<'_> {
                             })),
                             _ => false,
                         };
-                        if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, mode| {
-                            match mode {
+                        // (a struct captured whole, before edition 2021: by each of the fields the closure uses)
+                        let parts = Some(()).filter(|_| self.edition() < 2021 && fs.is_empty() && !mutable && matches!(lt, Ty::Struct(_)))
+                            .and_then(|_| self.bk_captured_fields(c, &name, local))
+                            .unwrap_or_else(|| vec![(fs.clone(), lt)]);
+                        if deref_only || parts.iter().all(|(fs, lt)| {
+                            let (lt, (copy, refs)) = (*lt, self.bk_ty(*lt));
+                            crate::ast_closure::capture_uses_only(c, &name, fs, !refs || copy, &|call, mode| match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, true),
                                 crate::ast_closure::CaptureBorrow::EagerCallback => {
                                     let Expr::MethodCall(recv, method, _, _, _) = call else { return false };
@@ -6902,9 +7046,11 @@ impl Cx<'_> {
                                         && let [(Pat::Ident(false, _, param, None), _)] = inputs.as_slice()
                                         && !crate::ast_closure::binds_name(body, param, 0)
                                         && self.bk_input_update(call, param, args[*slot]) => true,
-                                crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i, false),
+                                crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i, false)
+                                    || self.bk_kept_by_no_result(call, i) || self.bk_short_shared_method_arg(call, i),
+                                crate::ast_closure::CaptureBorrow::Nested => !regionck::may_hold_closure(self.prog, rt, 0),
                                 crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee | crate::ast_closure::CaptureBorrow::Comparison => false,
-                            }
+                            })
                         }) {
                             self.bk.confined.insert(ln, sid);
                             if refs {
@@ -6929,15 +7075,15 @@ impl Cx<'_> {
                         }
                         if let Some(future) = self.pinned_future(lt, true).filter(|_| crate::ast_closure::pin_poll_uses_only(c, &name)) {
                             self.bk_confine_pin(c as *const Expr as usize, None, local, future, sid);
-                        } else if matches!(lt, Ty::Ref(false, _))
-                            && (crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
-                                self.callable_param_independent_inputs_of(callee, *n).contains(i)
-                            })) || crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                        } else if matches!(lt, Ty::Ref(..)) && self.passed_to_callable_params_only(c, &name)
+                            || matches!(lt, Ty::Ref(false, _)) && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
                                 matches!(mode, crate::ast_closure::CaptureBorrow::ValueArgument(i) if self.bk_lookup_argument(call, i, lt))
                                     || matches!(mode, crate::ast_closure::CaptureBorrow::Comparison) && self.bk_key_comparison(call, lt)
-                            }))
+                            })
                         {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
+                        } else if let Ty::Ref(false, inner) = lt && self.bk_passed_short(c, &name) {
+                            self.bk_confine_referent(c as *const Expr as usize, None, local, *inner, sid);
                         }
                     }
                 }
@@ -8654,8 +8800,12 @@ impl Cx<'_> {
     /// `&mut self` method through a shared reference (E0596), the receiver's borrow for the borrow check, its tree for
     /// the region check. late: the callee requires 'static, so the region check starts here; need_static: the impl
     /// is for `dyn Tr + 'static`, which the receiver's object must outlive
+    /// recv_mark: where the sources of the evaluated receiver start (the bk frames and the last one's length)
     #[allow(clippy::too_many_arguments)]
-    fn dyn_impl_call(&mut self, id: u32, m: bool, st: Ty, mc: &Expr, recv_ty: Option<Ty>, fat: Value, late: bool, need_static: bool, expected: Option<Ty>) -> R<V> {
+    fn dyn_impl_call(
+        &mut self, id: u32, m: bool, st: Ty, mc: &Expr, recv_ty: Option<Ty>, fat: Value, late: bool, need_static: bool, expected: Option<Ty>,
+        recv_mark: Option<(usize, usize)>,
+    ) -> R<V> {
         let Expr::MethodCall(recv, _, tf, margs, _) = mc else { return err(SP, "internal: expected a method call") };
         self.check_unsafe_call(id, super::borrowck::pos(mc))?;
         if let (Some(rt), true, true) = (recv_ty, self.user_code, m) {
@@ -8673,6 +8823,9 @@ impl Cx<'_> {
             let flows = self.bk_ret_from(id, 0);
             let ev = self.bk_recv_ev(recv, Ty::Ref(m, intern(Ty::Unit)), flows);
             self.bk_push(ev);
+            if let Some(mark) = recv_mark {
+                self.bk_receiver_through_shared(mark);
+            }
         }
         let args: Vec<&Expr> = margs.iter().collect();
         let tf = (!tf.is_empty()).then_some(tf.as_slice());
@@ -8804,7 +8957,7 @@ impl Cx<'_> {
                     // `dyn ObjectTrait<u8>` for `impl<T> MyTrait<T> for dyn ObjectTrait<T>`)
                     let st = Ty::Ref(m, intern(Ty::Dyn(crate::types::intern_str(tr_full))));
                     let late = s.regions.as_deref().is_some_and(Self::callee_needs_static);
-                    return self.dyn_impl_call(id, m, st, mc, recv_ty, fat, late, false, expected);
+                    return self.dyn_impl_call(id, m, st, mc, recv_ty, fat, late, false, expected, recv_mark);
                 }
             }
             // (a default method of a trait the object implements, `impl MyTrait for dyn Tr {}`: with Self the object.
@@ -8833,7 +8986,7 @@ impl Cx<'_> {
             if let Some((t2, d)) = dflts.pop() {
                 let Some(&Ty::Ref(m, _)) = self.prog.sigs[d as usize].params.first() else { return err(SP, "internal: a default method's receiver") };
                 let need_static = !self.prog.dyn_impl_writes_lt(&t2, tr_full);
-                return self.dyn_impl_call(d, m, Ty::Ref(m, intern(obj)), mc, recv_ty, fat, need_static, need_static, expected);
+                return self.dyn_impl_call(d, m, Ty::Ref(m, intern(obj)), mc, recv_ty, fat, need_static, need_static, expected, recv_mark);
             }
             return err(SP, format!("no method named `{name}` found for `dyn {tr}`"));
         };
@@ -9147,6 +9300,9 @@ impl Cx<'_> {
                         _ => None,
                     };
                     self.bk_push(ev);
+                    if let Some(mark) = recv_mark {
+                        self.bk_receiver_through_shared(mark);
+                    }
                     if let Some(l) = held {
                         hold = Some(self.bk.call_temps.len());
                         self.bk_call_temp(&[borrowck::Src::Loan(l)], true);
@@ -9615,7 +9771,8 @@ impl Cx<'_> {
                 }
                 for b in bounds {
                     for (name, want) in assoc_constraints(b) {
-                        let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
+                        // (`I: Iterator<Item = &'a Self>` of an impl's fn: its self type, `Base::multi(iter)`)
+                        let Ok(want) = self.prog.resolve_bound_g(&want, &names, sig.self_ty) else { continue };
                         let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
                         // Callable blanket impls can supply parameters from the call signature.
                         if self.prog.tdb.user.contains(tr) && !self.prog.holds_placeholder(gt, 0) && !matches!(gt, Ty::Dyn(_))
@@ -9637,18 +9794,13 @@ impl Cx<'_> {
                             }).collect::<Option<Vec<_>>>() else { continue };
                             let actual = self.prog.tdb.infer_binding(self.prog, gt, tr, &name, &args);
                             let actual = actual.or_else(|| {
-                                if matches!(target, Ty::Param(_)) && args.is_empty() {
-                                    let value = self.prog.unique_assoc_of_targs(gt, tr, &args, &name)?;
-                                    return (self.prog.evaluate(gt, tr) == crate::program::Certainty::Yes).then_some(value);
-                                }
-                                // Match a concrete iterator item with a still-open Result shape.
-                                if name != "Item" || !args.is_empty()
-                                    || !matches!(target, Ty::Struct(id) if self.std_struct_name(id) == "Result")
-                                {
+                                // (a projection of an impl parameter, `type Item = F::Output;` with F a closure,
+                                // against a bare parameter or an open shape, `Self: ParallelIterator<Item = (A, B)>`)
+                                if !args.is_empty() {
                                     return None;
                                 }
-                                let item = self.prog.unique_assoc_of_targs(gt, tr, &args, &name)?;
-                                (self.prog.evaluate(gt, tr) == crate::program::Certainty::Yes).then_some(item)
+                                let value = self.prog.unique_assoc_of_targs(gt, tr, &args, &name)?;
+                                (self.prog.evaluate(gt, tr) == crate::program::Certainty::Yes).then_some(value)
                             });
                             if let Some(actual) = actual {
                                 let mut candidate = sol.to_vec();
@@ -10166,14 +10318,71 @@ impl Cx<'_> {
         b
     }
 
+    /// Whether the result of closure c, of type ret, holds no borrow of place: c writes its type with every region
+    /// named (`|| -> Result<Obj<'a>, E>`), and place is behind a parameter of the fn that is a reference of an elided
+    /// lifetime (`env: &mut Env<'a>`), which no lifetime of the fn is known to be outlived by
+    fn written_result_apart(&self, c: &Expr, ret: Ty, place: &borrowck::BPlace) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
+        let Expr::Closure(_, _, Some(written), ..) = c else { return false };
+        if !matches!(place.proj.first(), Some(borrowck::Proj::Deref(_) | borrowck::Proj::Shr)) {
+            return false;
+        }
+        let Some(slot) = self.bk.params.iter().position(|&l| l == place.local) else { return false };
+        // (the parameter itself, not a closure's capture of it)
+        let name = &self.bk.locals[place.local as usize].name;
+        if self.scopes.iter().rposition(|scope| scope.iter().any(|binding| binding.0 == *name)) != Some(0) {
+            return false;
+        }
+        let Some(sig) = self.prog.sigs.get(self.root as usize) else { return false };
+        let Some(regions) = sig.regions.as_deref().filter(|_| sig.params.len() == self.bk.params.len()) else { return false };
+        if regions.slots.get(slot).and_then(|slots| slots.first()) != Some(&R_ELIDED) {
+            return false;
+        }
+        let mut slots = crate::regions::Slots {
+            lts: regions.lts.clone(), tparams: sig.generics.iter().map(|g| g.0.as_str()).collect(), self_slots: &regions.self_slots,
+            self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![],
+        };
+        let mut codes = vec![];
+        slots.slots(written, false, &mut codes);
+        // (a path written with no lifetime is a mark that stands for no region when its type has none)
+        codes.retain(|&code| code != R_ELIDED_ADT);
+        codes.iter().all(|&code| code <= R_STATIC) && super::regionck::count(self.prog, ret, 0) == Some(codes.len())
+    }
+
     fn callable_param_independent_inputs(&self, func: &Expr, nargs: usize) -> (Vec<usize>, Vec<usize>) {
         let Expr::Path(None, path) = strip_paren(func) else { return Default::default() };
         let Some(name) = ident_of(path) else { return Default::default() };
         self.callable_param_input_loans(name, nargs)
     }
 
-    pub(crate) fn callable_param_independent_inputs_of(&self, name: &str, nargs: usize) -> Vec<usize> {
-        self.callable_param_input_loans(name, nargs).0
+    /// Whether closure c uses its capture `name` only as an argument of the enclosing fn's callable parameters whose
+    /// results hold nothing of it (callable_param_input_loans), `|| f(env)`
+    fn passed_to_callable_params_only(&self, c: &Expr, name: &str) -> bool {
+        crate::ast_closure::call_arg_uses_only(c, name).is_some_and(|calls| calls.iter().all(|(callee, index, count)| {
+            self.callable_param_input_loans(callee, *count).0.contains(index)
+        }))
+    }
+
+    /// Whether a type written in sig's bounds has no elided lifetime: made of sig's type parameters, their projections
+    /// with every lifetime named (`T::Kind<'new_local>`), and Option / Result / Box of such
+    fn names_its_regions(&self, sig: &FnSig, ty: &crate::parse::Ty) -> bool {
+        use crate::parse::Ty as PTy;
+        let PTy::Path(None, path) = ty else { return false };
+        let Some((last, owner)) = path.segs.split_last() else { return false };
+        let named = |arg: &GArg| match arg {
+            GArg::Ty(ty) => self.names_its_regions(sig, ty),
+            GArg::Lifetime(name) => name != "'_",
+            _ => false,
+        };
+        let holder = match owner {
+            [parameter] if sig.generics.iter().any(|(name, _)| *name == parameter.name) => parameter.args.is_empty(),
+            [] if sig.generics.iter().any(|(name, _)| *name == last.name) => true,
+            _ => matches!(last.name.as_str(), "Option" | "Result" | "Box")
+                && (owner.is_empty() || matches!(owner[0].name.as_str(), "std" | "core" | "alloc"))
+                && !self.prog.aliases.contains_key(&last.name)
+                && self.prog.struct_index.get(&last.name).is_none_or(|&id| self.prog.is_prelude_struct(id)),
+        };
+        holder && last.fn_args.is_none() && last.args.iter().all(named)
     }
 
     fn callable_param_input_loans(&self, name: &str, nargs: usize) -> (Vec<usize>, Vec<usize>) {
@@ -10219,7 +10428,8 @@ impl Cx<'_> {
                 if parameters.len() != nargs {
                     return None;
                 }
-                let outer_only = directly_passed && independent(self.prog, sig, &result, false);
+                let outer_only = directly_passed && (independent(self.prog, sig, &result, false)
+                    || crate::ast_summary::fn_bound_written_result(bound).is_some_and(|ty| self.names_its_regions(sig, &ty)));
                 (outer_only || independent(self.prog, sig, &result, true)).then_some((bound, parameters, outer_only))
             })?;
             if !parameters.iter().any(|ty| matches!(ty, crate::types::TySyn::Ref(..))) {
@@ -10832,6 +11042,26 @@ impl Cx<'_> {
                     [s, a] if s.name == "Self" && plain(s) && plain(a) => (format!("Self::{}", a.name), m, assoc(&a.name)?),
                     _ => return None,
                 },
+                // (`<<C as Arith>::Point>::from(x)` with `type Point: From<Self::Affine>` in Arith: of `From<C::Affine>`,
+                // as Self is C there)
+                PTy::Path(Some(base), qp) if matches!(m.name.as_str(), "from" | "try_from") => {
+                    let (PTy::Path(None, base), [.., tr, a]) = (&**base, qp.segs.as_slice()) else { return None };
+                    let [base] = base.segs.as_slice() else { return None };
+                    if !plain(base) || !plain(tr) || !plain(a) || param(&base.name).is_none() {
+                        return None;
+                    }
+                    let of = Path { segs: qp.segs[..qp.segs.len() - 1].to_vec(), ..qp.clone() };
+                    let own = format!("<{} as {}>", base.name, crate::parse::path_text(&of));
+                    let bounds = self.prog.assoc_bounds_of(&tr.name, &a.name)?.iter().map(|bound| {
+                        crate::parse::rewrite_tokens(bound, &mut |i, tokens| (tokens[i].text == "Self").then(|| {
+                            let of_trait = tokens.get(i + 2).is_some_and(|name| {
+                                tokens[i + 1].text == "::" && self.prog.assoc_bounds.contains_key(&(tr.name.clone(), name.text.to_string()))
+                            });
+                            if of_trait { own.clone() } else { base.name.clone() }
+                        })).unwrap_or_else(|| bound.clone())
+                    }).collect();
+                    (crate::parse::ty_text(qt), m, bounds)
+                }
                 _ => return None,
             },
             _ => return None,
@@ -10845,6 +11075,8 @@ impl Cx<'_> {
                 "partial_cmp" | "lt" | "le" | "gt" | "ge" => &["PartialOrd"],
                 "cmp" | "max" | "min" | "clamp" => &["Ord"],
                 "from" => &["From"],
+                // (`T::try_from(x)` is read elsewhere)
+                "try_from" if q.as_deref().is_some_and(|q| matches!(q, PTy::Path(Some(_), _))) => &["TryFrom"],
                 "into" => &["Into"],
                 "hash" => &["Hash"],
                 "to_string" => &["ToString"],
@@ -10974,6 +11206,9 @@ impl Cx<'_> {
         {
             self.fallback_never_use(f)?;
         }
+        if let Expr::Call(f, _) = c && let Expr::Path(None, p) = &**f {
+            self.local_with_arguments(p)?;
+        }
         // (`T::A::f(..)` of a placeholder T: as the qualified `<T as Tr>::A::f(..)`, of the trait Tr of T's bounds that
         // declares A, which the placeholder's path reading does not find (crypto-primes' `T::MontyForm::one(&params)`,
         // "cannot find value (unsupported path)", which left the body unchecked))
@@ -11006,6 +11241,34 @@ impl Cx<'_> {
                 && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from))
         {
             return err(path.pos, format!("no associated function or constant named `{}` found for struct `Vec` (E0599)", method.name));
+        }
+        // (`Cow::m(c, ..)` of a `Cow<str>`, `Cow<Path>` or another form the prelude has as a type of its own: that
+        // type's method, as `c.m(..)` takes it, not `Cow<[T]>`'s, which the path names (proptest's
+        // `Cow::into_owned(source_path.clone())` of a `Cow<Path>`)
+        if let Expr::Call(f, args) = c
+            && let Some(first) = args.first()
+            && let Expr::Path(None, path) = strip_paren(f)
+            && let [owner, method] = path.segs.as_slice()
+            && owner.name == "Cow" && method.args.is_empty()
+            && self.prog.struct_index.get("Cow").is_some_and(|&id| self.std_struct_name(id) == "Cow")
+            && let Some(Ty::Struct(form)) = self.peek(first).map(|t| self.strip_refs(t))
+            && matches!(self.std_struct_name(form), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr")
+            && self.prog.self_method(form, &method.name).is_some()
+        {
+            let call = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(first.clone()))), method.name.clone(), vec![],
+                args[1..].to_vec(), crate::parse::Span { start: path.pos, at: path.pos }));
+            return self.expr(call, expected);
+        }
+        // (`Box::<dyn Any>::downcast::<T>(payload)`: the object's method, as `payload.downcast::<T>()`)
+        if let Expr::Call(f, args) = c
+            && let [payload] = args.as_slice()
+            && let Some((_, targets)) = crate::ast_closure::boxed_any_downcast(strip_paren(f))
+            && !self.prog.struct_index.contains_key("Box")
+        {
+            let at = borrowck::pos(c);
+            let call = self.keep_expr(Expr::MethodCall(Box::new(payload.clone()), "downcast".to_string(), targets.to_vec(), vec![],
+                crate::parse::Span { start: at, at }));
+            return self.expr(call, expected);
         }
         // A derived Clone has no written fn signature. Infer the omitted owner
         // arguments of W::clone(&w) from the concrete receiver, as for w.clone().
@@ -11158,6 +11421,18 @@ impl Cx<'_> {
             return None;
         }
         let [prefix @ .., owner, m] = p.segs.as_slice() else { return None };
+        // (`TryFrom::try_from(x)` into an integer too, std's other half of the pair: png's `let len: usize =
+        // TryFrom::try_from(header.len)?`)
+        if owner.name == "TryFrom" && m.name == "try_from" {
+            let std = crate::program::std_convert_prefix(prefix)
+                && (!prefix.is_empty() || self.edition() >= 2021 || self.prog.use_names.contains("TryFrom"));
+            let target = match self.peek(c) {
+                Some(Ty::Struct(result)) if self.std_struct_name(result) == "Result" => self.prog.structs[result as usize].args.first().copied(),
+                _ => None,
+            };
+            return (std && !self.prog.tdb.user.contains("TryFrom") && self.peek(x).is_some_and(|t| t.is_int()) && target.is_none_or(|t| t.is_int()))
+                .then_some(x);
+        }
         if m.name != "try_into" || self.callee(func).is_some_and(|(id, _)| self.prog.is_user_fn(id)) {
             return None;
         }
@@ -11614,6 +11889,11 @@ impl Cx<'_> {
             self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
                 && self.prog.sigs[id as usize].params.first().is_some_and(|&ty| {
                     matches!(ty, Ty::Ref(m, Ty::Param(0)) if reborrow.is_some_and(|(written, _)| m == written))
+                        // (a receiver that is already the object's reference, `S::area(s)` of an `s: &S` or the
+                        // prelude's `R::read(&mut **self, out)` in `impl Read for &mut R`, with S / R a `dyn Tr`: a
+                        // `&mut dyn Read` that a `dyn Read`'s table holds (`fill(&mut r)` of an `r: &mut dyn Read`))
+                        || matches!(ty, Ty::Ref(m, Ty::Param(0)) if reborrow.is_none()
+                            && matches!(self.peek(receiver), Some(Ty::Ref(held, target)) if *target == object && (held || !m)))
                         || matches!(ty, Ty::Box(Ty::Param(0))) && self.peek(receiver) == Some(Ty::Box(intern(object)))
                         || self.prog.pinned_reference(ty).is_some_and(|(_, target)| target == Ty::Param(0))
                 })
@@ -11703,6 +11983,32 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // (`Self::from_f32(x)` in a trait's default method instantiated for a type that another trait gives a fn of the
+        // name too, exr's `trait Data { fn from_f32(f32) -> Self; fn from_f32s(..) { Self::from_f32(*from) } }` beside
+        // num-traits' `FromPrimitive::from_f32` for f32: the default method's own trait's fn,
+        // `<Self as Data>::from_f32(x)`, as rustc resolves the path by the trait's `Self: Data`; only where another
+        // trait's impl for the type has the name, as the path's own lookup picks the instance's impl otherwise)
+        if let Expr::Path(None, path) = strip_paren(func)
+            && let [owner, name] = path.segs.as_slice()
+            && owner.name == "Self" && owner.args.is_empty() && !path.global
+            && let Some(st) = self.env.self_ty
+            && let Some(tr) = self.prog.sigs.get(self.root as usize).and_then(|s| s.trait_of.as_deref())
+            && self.prog.trait_ngen.get(tr) == Some(&1)
+            && self.prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.prog.names[d as usize].path_tail() == Some(name.name.as_str())))
+            && self.prog.fns_named(&name.name).into_iter().flatten().any(|&id| {
+                let sg = &self.prog.sigs[id as usize];
+                sg.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() != tr.rsplit("::").next())
+                    && sg.self_ty.is_some_and(|s| self.prog.match_ty(s, st, &mut vec![None; sg.generics.len()]))
+            })
+            && let Ok(Expr::Path(qualified, mut qpath)) = crate::parse::parse_expr(&format!("<Self as {tr}>::{}", name.name))
+        {
+            if let Some(last) = qpath.segs.last_mut() {
+                last.args = name.args.clone();
+            }
+            qpath.pos = path.pos;
+            let call: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(qualified, qpath)), cargs.clone()));
+            return self.expr(call, expected);
+        }
         // (`core::primitive::i32::from(u)`, as a module's `pub use core::primitive::{i32 as c_int}` is read through
         // (unsafe-libyaml's `libc::c_int::from`): the primitive's, `i32::from(u)`; str's own reading is below)
         if let Expr::Path(None, path) = strip_paren(func)
@@ -11858,8 +12164,7 @@ impl Cx<'_> {
             };
             if let Some(ne) = parameterized.or_else(|| self.bound_path_call(func, cargs)) {
                 let ne: &Expr = self.keep_expr(ne);
-                // Qualifying T::f as <T as Trait>::f clones the arguments.
-                // Keep the inferred types of nested receivers as well.
+                // (with what inference found of its arguments: `M::bind(Vec::new)`, whose Vec's element the result gives)
                 self.copy_lets(c, ne);
                 return if matches!(ne, Expr::Call(..)) { self.call(ne, expected) } else { self.expr(ne, expected) };
             }
@@ -11910,6 +12215,12 @@ impl Cx<'_> {
                 return self.call(ne, expected);
             }
         }
+        // (`Scalar::<C>::from_uint(x)`, Scalar an alias of a projection: `<<C as Arith>::Scalar>::from_uint(x)`)
+        if let Expr::Path(q, p) = &**func && let Some(path) = self.prog.projection_alias_path(q.as_deref(), p) {
+            let ne: &Expr = self.keep_expr(Expr::Call(Box::new(path), cargs.clone()));
+            self.copy_lets(c, ne);
+            return self.call(ne, expected);
+        }
         // (`u32::max_value()` / `i8::min_value()`: the integer type's `MAX` / `MIN`, as `u32::MAX` (#265))
         if let Some((t, k)) = crate::parse::int_bound_call(func, cargs) {
             let v = crate::program::prim_assoc_const(t, k).unwrap_or(0);
@@ -11936,6 +12247,10 @@ impl Cx<'_> {
                 let path = crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), ..p.clone() };
                 let tail = Expr::Path(owner.clone(), path);
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
+                // (`std::convert::TryFrom::try_from(x)?`: the target that the inference gave the call)
+                if p.segs[k].name == "TryFrom" && let Some(&result) = self.lets.get(&(c as *const Expr as usize)) {
+                    self.lets.insert(ne as *const Expr as usize, result);
+                }
                 return self.expr(ne, expected);
             }
         }
@@ -12421,18 +12736,21 @@ impl Cx<'_> {
             // (or the program's impl, `impl TryFrom<Sign> for u8`: its `try_from`, which std's blanket TryInto of a
             // TryFrom calls, `TryInto::<u8>::try_into(sign)` / `<Sign as TryInto<u8>>::try_into(sign)`)
             // (and by its `impl From<Sign> for u8` only, std's blanket TryFrom of it, whose error is Infallible)
-            && let user = (!(target.is_int() && source.is_int()) && !Self::slice_to_array_ref(source, target))
+            // (or a slice into an array of its elements, `TryInto::<[u8; 4]>::try_into(c)` of a `c: &[u8]` (image-webp):
+            // std's copying impl, as `c.try_into()` into a `[u8; 4]`)
+            && let to_array = (Self::slice_to_array_ref(source, target) || self.slice_to_array_copy(source, target))
+            && let user = (!(target.is_int() && source.is_int()) && !to_array)
                 .then(|| self.user_conversion(target, source, "try_from", "TryFrom").map(Ok)
                     .or_else(|| self.user_conversion(target, source, "from", "From").map(Err)))
                 .flatten()
-            && (user.is_some() || target.is_int() && source.is_int() || Self::slice_to_array_ref(source, target))
+            && (user.is_some() || target.is_int() && source.is_int() || to_array)
         {
             match user {
                 Some(Ok(id)) => return self.call_fn(id, None, &[arg], None, expected, path.pos),
                 Some(Err(_)) => if let Some(r) = self.try_into_by_user_from(arg, target) { return r },
                 None => {}
             }
-            if Self::slice_to_array_ref(source, target) {
+            if to_array {
                 if let Some(result) = self.result_of(target, "TryFromSliceError") {
                     let call = self.keep_expr(mcall(arg.clone(), "try_into", vec![]));
                     self.lets.insert(call as *const Expr as usize, result);
@@ -13624,7 +13942,7 @@ impl Cx<'_> {
                 self.seg_self = match q {
                     Some(q) => self.parse_ty(q).ok(),
                     None if by_defaults() => None,
-                    None => self.path_owner_ty(p),
+                    None => self.path_self_ty_or_impl(p),
                 }
                 .filter(|&t| !self.prog.has_param(t));
             }
@@ -13764,6 +14082,12 @@ impl Cx<'_> {
                 // for each source type, where the path took one for another instance (`TryFrom<NonZero<u8>> for
                 // NonZero<i8>`): one of the instance's, among which pick_overload chooses by the arguments)
                 chosen = first;
+                // (whose parameters the instance gives, as for the path that took a generic impl:
+                // `A::arbitrary_with(p)` of `A = Option<usize>`, which took proptest's `impl Arbitrary for
+                // Option<string::ParseError>`, is `impl<A: Arbitrary> Arbitrary for Option<A>`'s with its A a usize)
+                if self.seg_self.is_none() && self.prog.sigs[first as usize].self_ty.is_some_and(|t| self.prog.has_param(t)) {
+                    self.seg_self = Some(st);
+                }
             }
         }
         if let Expr::Path(Some(q), _) = &**func {
@@ -14450,7 +14774,7 @@ fn dyn_binding_texts(object: &str) -> Vec<(String, String)> {
 }
 
 /// The arguments an object's text writes for its trait's parameters, lifetimes and bindings left out
-fn dyn_written_args(object: &str) -> Vec<String> {
+pub(super) fn dyn_written_args(object: &str) -> Vec<String> {
     let object = crate::types::dyn_autos(object).0;
     let Some((_, rest)) = object.split_once('<') else { return vec![] };
     crate::program::written_type_args(rest.trim_end().strip_suffix('>').unwrap_or(rest)).into_iter().map(String::from).collect()

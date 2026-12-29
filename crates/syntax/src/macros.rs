@@ -99,6 +99,9 @@ struct LocalNames {
     lets: Vec<String>,
     arms: Vec<String>,
     kept: Vec<String>,
+    /// The names a let's initializer reads as values where no earlier let binds them, `let sy = sy + y;` of a macro
+    /// beside the fn's `sy`: the outer local, the let's binding not being in scope there (kept_names)
+    inits: Vec<String>,
 }
 
 #[derive(Default)]
@@ -2826,7 +2829,7 @@ fn attributed_block_statement(mut body: String) -> String {
 
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
-fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>, functions: &mut HashMap<usize, LocalNames>, in_match: bool) {
+fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>, inits: &mut Vec<String>, functions: &mut HashMap<usize, LocalNames>, in_match: bool) {
     let arrow_at = |i| matches!((body.get(i), body.get(i + 1)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>');
     let mut i = 0;
     while i < body.len() {
@@ -2837,7 +2840,11 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                     && let Some(start) = span_start(*span)
                 {
                     let mut local = LocalNames::default();
-                    body_lets(inner, &mut local.lets, &mut local.arms, &mut local.kept, functions, false);
+                    body_lets(inner, &mut local.lets, &mut local.arms, &mut local.kept, &mut local.inits, functions, false);
+                    // (a fn's parameters are renamed with its lets of their names, and so are an initializer's reads
+                    // of them: `fn pow(self, expon: $exp)` before `let expon = expon.wrapping_abs() as $unsigned;`
+                    // (num-rational))
+                    local.inits.clear();
                     local.arms.retain(|name| !local.lets.contains(name));
                     functions.insert(start, local);
                     i = end + 1;
@@ -2859,6 +2866,12 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                 let mut bind = |n: String| {
                     if init_calls(&body[i + 1..], &n) && !kept.contains(&n) {
                         kept.push(n.clone());
+                    }
+                    // (and one it reads as a value, `let sy = sy + y;`, when no let before binds the name: the outer
+                    // local's, kept where the binding is renamed (image's `copy_within_impl_!`). After one that does, the
+                    // value is that binding's, renamed with it)
+                    if !out.contains(&n) && !arms.contains(&n) && !inits.contains(&n) && init_reads(&body[i + 1..], &n) {
+                        inits.push(n.clone());
                     }
                     if !out.contains(&n) {
                         out.push(n);
@@ -2946,12 +2959,12 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                     // (and one nested in it, `Err(Err::Error(e)) => { let err = $err.or(e); .. }` (nom's
                     // `alt_trait_inner!`, whose caller passes its own arm's `e` for `$err`))
                     nested_arm_names(inner, arms);
-                    body_lets(inner, out, arms, kept, functions, false);
+                    body_lets(inner, out, arms, kept, inits, functions, false);
                 }
             }
-            Pt::Group(delimiter, inner, _) => body_lets(inner, out, arms, kept, functions, *delimiter == Delimiter::Brace && is_match_body(body, i)),
+            Pt::Group(delimiter, inner, _) => body_lets(inner, out, arms, kept, inits, functions, *delimiter == Delimiter::Brace && is_match_body(body, i)),
             // (a repetition of arms, `$($p => $e,)*`, in the match's body)
-            Pt::Rep(inner, _, _, _) => body_lets(inner, out, arms, kept, functions, in_match),
+            Pt::Rep(inner, _, _, _) => body_lets(inner, out, arms, kept, inits, functions, in_match),
             _ => {}
         }
         i += 1;
@@ -2995,6 +3008,59 @@ fn init_calls(stmt: &[Pt], name: &str) -> bool {
     calls(&stmt[..end], name)
 }
 
+/// Whether a `let` statement (its tokens from after `let` to its `;`) reads `name` as a value after its `=`: not as a
+/// call, a method or a field, `x.name`, a path's segment, a macro's name or a label, nor in a block of the initializer,
+/// whose own lets may bind it
+fn init_reads(stmt: &[Pt], name: &str) -> bool {
+    let end = stmt.iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == ';')).unwrap_or(stmt.len());
+    let Some(eq) = stmt[..end].iter().position(|t| matches!(t, Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '=')) else { return false };
+    let mut found = vec![];
+    value_reads(&stmt[eq + 1..end], name, &mut found);
+    !found.is_empty()
+}
+
+/// Whether the first token of `name` in a template, in the order of its text, is the binding of a plain `let`, `let
+/// name` or `let mut name`: None where the name is not in it
+fn first_is_let(body: &[Pt], name: &str) -> Option<bool> {
+    let word = |k: usize, w: &str| matches!(body.get(k), Some(Pt::Tok(TokenTree::Ident(i))) if *i == w);
+    for (k, t) in body.iter().enumerate() {
+        match t {
+            Pt::Tok(TokenTree::Ident(n)) if *n == name => {
+                return Some(k > 0 && (word(k - 1, "let") || k > 1 && word(k - 1, "mut") && word(k - 2, "let")));
+            }
+            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _, _) => {
+                if let Some(found) = first_is_let(inner, name) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The tokens (by address) that read `name` as a value (init_reads)
+fn value_reads(tokens: &[Pt], name: &str, out: &mut Vec<usize>) {
+    let punct = |k: usize, c: char| matches!(tokens.get(k), Some(Pt::Tok(TokenTree::Punct(q))) if q.as_char() == c);
+    for (k, t) in tokens.iter().enumerate() {
+        match t {
+            Pt::Tok(TokenTree::Ident(n))
+                if *n == name
+                    && !matches!(tokens.get(k + 1), Some(Pt::Group(Delimiter::Parenthesis, _, _)))
+                    // (a range's `..sy` reads it)
+                    && !(k > 0 && (punct(k - 1, '.') && !(k > 1 && punct(k - 2, '.')) || punct(k - 1, '\'')))
+                    && !path_segment(tokens, k)
+                    && !(punct(k + 1, ':') && punct(k + 2, ':'))
+                    && !(punct(k + 1, '!') && matches!(tokens.get(k + 2), Some(Pt::Group(..)))) =>
+            {
+                out.push(t as *const Pt as usize);
+            }
+            Pt::Group(Delimiter::Parenthesis | Delimiter::Bracket | Delimiter::None, inner, _) => value_reads(inner, name, out),
+            _ => {}
+        }
+    }
+}
+
 /// tokens[k] follows a path's `::` (a `:` joint with the next `:`), not a field's or an annotation's `:` (`S { f: g() }`)
 fn path_segment(tokens: &[Pt], k: usize) -> bool {
     k >= 2
@@ -3005,7 +3071,7 @@ fn path_segment(tokens: &[Pt], k: usize) -> bool {
 /// The tokens (by address) of the calls of `kept` names in the initializers of the lets that bind them: they name an
 /// outer item, the let's binding not being in scope there, and keep their names where the binding is renamed. None
 /// where a fn of the name is in the let's scope (its block's or an enclosing block's, not an inner block's): the fn is
-/// renamed with the binding, and so is the call
+/// renamed with the binding, and so is the call. Also the values the initializers read of `inits` names, an outer local's
 fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
     // (a fn of the name among the block's own items: a repetition's are the block's, an inner group's are not)
     fn defines_fn(body: &[Pt], name: &str) -> bool {
@@ -3040,9 +3106,10 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
     }
     // An initializer can reference an item from an enclosing block. Only an
     // item whose own scope renames it needs the suffix at that call.
+    // (`bound`: the `inits` names an earlier let in scope binds, whose binding a later initializer reads, renamed)
     fn walk<'a>(
         body: &'a [Pt], scopes: &mut Vec<(&'a [Pt], &'a LocalNames)>, locals: &'a LocalNames,
-        functions: &'a HashMap<usize, LocalNames>, out: &mut Vec<usize>,
+        functions: &'a HashMap<usize, LocalNames>, out: &mut Vec<usize>, repeated: bool, bound: &mut Vec<&'a str>,
     ) {
         for (i, t) in body.iter().enumerate() {
             match t {
@@ -3057,19 +3124,34 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
                             calls(&stmt[eq + 1..end], n, out);
                         }
                     }
+                    // (the values an initializer reads of its let's name: not in a repetition, whose second
+                    // expansion reads the first's binding, `$(let x = x + $e;)*`)
+                    for n in &locals.inits {
+                        if binds(&stmt[..eq], n) {
+                            if !repeated && !bound.contains(&n.as_str()) {
+                                value_reads(&stmt[eq + 1..end], n, out);
+                            }
+                            bound.push(n.as_str());
+                        }
+                    }
                 }
                 Pt::Group(_, inner, span) if !is_mod_body(body, i) => {
-                    let names = span_start(*span).and_then(|start| functions.get(&start)).unwrap_or(locals);
+                    let function = span_start(*span).and_then(|start| functions.get(&start));
+                    let names = function.unwrap_or(locals);
                     scopes.push((inner, names));
-                    walk(inner, scopes, names, functions, out);
+                    // (a block's lets are out of scope after it, and a fn's body sees none of the template's)
+                    let mark = bound.len();
+                    let mut own = vec![];
+                    walk(inner, scopes, names, functions, out, repeated, if function.is_some() { &mut own } else { &mut *bound });
+                    bound.truncate(mark);
                     scopes.pop();
                 }
-                Pt::Rep(inner, _, _, _) => walk(inner, scopes, locals, functions, out),
+                Pt::Rep(inner, _, _, _) => walk(inner, scopes, locals, functions, out, true, bound),
                 _ => {}
             }
         }
     }
-    walk(body, &mut vec![(body, &template.root)], &template.root, &template.functions, out);
+    walk(body, &mut vec![(body, &template.root)], &template.root, &template.functions, out, false, &mut vec![]);
 }
 
 /// The names a tuple pattern binds, where each of its elements is a plain name (`ref`/`mut` allowed), `_` or such a
@@ -3278,8 +3360,11 @@ struct Hygiene<'a> {
 fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>, input_has_hygiene: bool, rules_macro: &dyn Fn(&str) -> bool) -> Result<(), String> {
     let template = rule.lets.get_or_init(|| {
         let mut template = TemplateLocals::default();
-        let LocalNames { lets, arms, kept } = &mut template.root;
-        body_lets(&rule.body, lets, arms, kept, &mut template.functions, false);
+        let LocalNames { lets, arms, kept, inits } = &mut template.root;
+        body_lets(&rule.body, lets, arms, kept, inits, &mut template.functions, false);
+        // (an outer local only where the let is the name's first appearance in the template: else a closure's
+        // parameter, a pattern's binding or an earlier use of the name may be the template's own, renamed with the let)
+        inits.retain(|name| first_is_let(&rule.body, name) == Some(true));
         // Recursive rules can grow a tuple pattern one binding at a
         // time. Keep new bindings distinct from the forwarded pattern,
         // including their occurrences in the other macro arguments.
@@ -3306,7 +3391,9 @@ fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, ed
     });
     // (the calls that keep their names: found again at each expansion, by the tokens' addresses in this rule's body)
     let mut keep = vec![];
-    if !template.root.kept.is_empty() || template.functions.values().any(|scope| !scope.kept.is_empty()) {
+    if !template.root.kept.is_empty() || !template.root.inits.is_empty()
+        || template.functions.values().any(|scope| !scope.kept.is_empty() || !scope.inits.is_empty())
+    {
         kept_calls(&rule.body, template, &mut keep);
     }
     // (a match arm's binding is renamed only where an argument names it (`read!(buf)` with `Markup(buf) => $buf = buf`):
@@ -3540,7 +3627,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                 if lets.iter().any(|l| *i == l.as_str())
                     // Lifetimes and labels use different bindings from local values of the same name.
                     && !(k > 0 && punct(k - 1, '\''))
-                    // (nor a call an initializer makes of its let's name: kept_calls)
+                    // (nor a call an initializer makes of its let's name, nor a value it reads of it: kept_calls)
                     && !keep.contains(&(p as *const Pt as usize))
                     && !(k > 0
                         && matches!(&body[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '@')

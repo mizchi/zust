@@ -2,6 +2,8 @@
 //! acg (type checking and code generation) only records instructions into a Recorder; turning them into machine code is done by the backend (minclif / Cranelift),
 //! which replays the record. check (LSP) discards the record without a backend. Depends on no external crates (zustc itself can compile it)
 
+pub mod interp;
+
 /// The relocation symbol for a Wasm function imported from a named module.
 pub fn wasm_import_symbol(module: &str, name: &str) -> String {
     format!("\0{}:{module}{name}", module.len())

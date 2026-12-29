@@ -1313,6 +1313,7 @@ impl<'p> Cx<'p> {
             pending_label: None,
             keep: vec![],
             margs: std::sync::Arc::new(margs),
+            margs_tail: Default::default(),
             texts: Default::default(),
             mbase: Default::default(),
             mstart: Default::default(),
@@ -1322,9 +1323,13 @@ impl<'p> Cx<'p> {
             deref_depth: 0,
             inlined: 0,
             promote_fns: vec![],
+            fn_value_id: None,
             promote_consts: vec![],
             try_into_hint: None,
             bound_call: 0,
+            bound_receiver: 0,
+            own_method_receiver: 0,
+            const_owner: None,
             distinguish_bound_receivers: false,
             generic_body: None,
             generic_body_types: Default::default(),
@@ -1943,6 +1948,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         };
         // (the region check, where the T: 'static of the types is required; run again forced as compile's other
         // instances are)
+        if cx.rg.for_copies && ok {
+            *rerun_out = true;
+        }
         if (recheck_static.is_some() || recheck_env) && ok && e.as_ref().is_none_or(|e| !kept(e)) {
             if cx.rg.rerun && !force_rg {
                 *rerun_out = true;
@@ -2077,7 +2085,12 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             declared = true;
             !prog.targ_traits.contains(tr) && prog.tdb.excludes_rigid(prog, receiver, tr)
         });
-        (!blanket && (unbounded || ruled_out && declared || !declared && nowhere())).then(|| format!("{}no method named `{m}` found for {kind} `{n}` in the current scope (E0599)", &e[..i]))
+        // (the program's traits that declare it ruled out, but not where a bound or a supertrait of one may give it
+        // all the same (bounds_surely_lack): exr's `self.remaining_chunks.len()` of `R: ChunksReader` with `trait
+        // ChunksReader: Iterator + ExactSizeIterator`, beside its own `ResizableVec::len` that R does not implement)
+        let lacks = || prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| p2_call::bounds_surely_lack(prog, bs, m));
+        let ruled_out = ruled_out && declared && lacks();
+        (!blanket && (unbounded || ruled_out || !declared && nowhere())).then(|| format!("{}no method named `{m}` found for {kind} `{n}` in the current scope (E0599)", &e[..i]))
     };
     // (and `T::m`, which zustc's reading of paths leaves as "cannot find value (unsupported path)": an item no bound
     // gives, param_lacks_item. `T::try_from()` of a `T: Copy` in edition 2015, methods/missing-method-on-type-parameter)
@@ -2207,7 +2220,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     }
     // (and of those, one of a type with no placeholder in it (`n.nope()` of `n: u8`) is the same in each instance, unless
     // a where clause of the fn's gives it the method)
-    let unfound_ground = |e: &str| opaque_unknown && !where_bound && unfound(e) && !e.contains('#');
+    // (nor a path through one of the parameters that zustc does not read, `<T as Tr>::f` of a trait's `fn f() ->
+    // Result<impl Deref, E>;`, whose type the declaration does not tell (jni's `To::lookup_class(env, loader)`))
+    let param_path = |e: &str| e.ends_with("(unsupported path)") && e.split_once("cannot find value `").is_some_and(|(_, path)| {
+        let owner = path.trim_start_matches('<');
+        cx.env.params.iter().any(|(g, _)| owner.strip_prefix(g.as_str()).is_some_and(|rest| rest.starts_with([' ', ':', '>'])))
+    });
+    let unfound_ground = |e: &str| opaque_unknown && !where_bound && unfound(e) && !e.contains('#') && !param_path(e);
     // (the program's own types named by one letter, `struct H;`, none of the fn's parameters so named)
     let letters: Vec<&str> = if placeholder && r.is_err() {
         prog.struct_index.iter().filter(|&(n, &sid)| n.len() == 1 && prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&i| i < prog.prelude_from) && !sig.generics.iter().any(|(g, _)| g == n)).map(|(n, _)| n.as_str()).collect()
@@ -2888,6 +2907,10 @@ pub struct Loop {
     /// a `while` / `for` loop (and a while's condition): the kind it names in E0571, for a `break` with a value
     /// (None: a `loop` or a labeled block, which `break v` may leave)
     pub no_value: Option<&'static str>,
+    /// the type a `loop` or a labeled block is expected to have, which a `break v` before the first one that gives
+    /// the type is checked against, as a match's arms are: `loop { break Some(Cow::Owned(p)); }` as the
+    /// `Option<Cow<Path>>` a fn returns (proptest)
+    pub exp: Option<Ty>,
 }
 
 /// What a pattern moved out of a place (pat_parts): the parts (offset, type), and the variants (offset, enum,
@@ -3244,6 +3267,9 @@ pub struct Cx<'p> {
     /// (shared, never cloned: the type records point at these expressions by address, and an inlined callee's are
     /// the cache's own (Inline::inferred), so a copy would leave the records pointing at freed memory)
     pub margs: std::sync::Arc<crate::ast_infer::MacroArgs>,
+    /// The arguments a macro rebuilt from another's tail reads from that one's (address of the new text → address of
+    /// the text inference read, the arguments it skips): `assert!(c, "{}", 8 * size_of::<T>())`'s message
+    pub margs_tail: crate::fxhash::FxMap<usize, (usize, usize)>,
     /// 式の形 → 型 (複製した式の型を引く)
     pub texts: crate::ast_infer::TextTypes,
     /// 今コード生成しているマクロの引数 (開き括弧) のソース上の位置 (引数を読み直すときの位置の基準)
@@ -3263,12 +3289,21 @@ pub struct Cx<'p> {
     pub inlined: u32,
     /// The instances of the generic fns the value being promoted names (promoted_fn_instances)
     pub promote_fns: Vec<(usize, u32)>,
+    /// The fn whose address the path lowered last is (fn_value)
+    pub fn_value_id: Option<u32>,
     /// The values of the generic associated constants it names, in this instance (promoted_const_values)
     pub promote_consts: Vec<(usize, i128)>,
     /// `x.try_into().unwrap()` の unwrap の期待型 (型推論が try_into の行き先を記録していないとき)
     pub try_into_hint: Option<Ty>,
     /// Address of the call expression, or 0, for recovering its generic owner or receiver during lowering.
     bound_call: usize,
+    /// Address of the receiver, or 0, in the path call that a method call by a bound is lowered as
+    bound_receiver: usize,
+    /// Address of the receiver, or 0, of the last call known to be of no bound's method (bound_call)
+    own_method_receiver: usize,
+    /// The generic associated constant whose initializer is being evaluated: its impl's bounds, not the fn's that
+    /// uses it, read the projections written there
+    const_owner: Option<u32>,
     /// Whether the current body's generic parameters share a trait with arguments.
     distinguish_bound_receivers: bool,
     /// The current generic body and its lazily inferred types with rigid parameters.
@@ -3622,8 +3657,12 @@ impl Cx<'_> {
         {
             Ok(())
         } else {
+            // (ACG_PANIC_ERR=<text>: only a mismatch whose message has the text, as err's)
             if panic_err() {
-                panic!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
+                let msg = format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
+                if std::env::var("ACG_PANIC_ERR").is_ok_and(|only| only == "1" || msg.contains(only.as_str())) {
+                    panic!("{msg}");
+                }
             }
             let mut message = format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
             if self.projections_rigid && self.prog.any_placeholder() && self.rigid_associated_mismatch(got, want, 0) {
@@ -4367,6 +4406,12 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
+        if let Some(decl) = self.const_owner.and_then(|ci| self.prog.const_generics.get(&ci)) {
+            return match self.prog.resolve_env_bound_type(t, &decl.bounds, &self.env) {
+                Ok(ty) => Ok(ty),
+                Err(_) => self.resolve_body_ty_qualified(t),
+            };
+        }
         if let Some(sig) = self.prog.sigs.get(self.root as usize)
             && let Some(q) = self.prog.qualify_body_projections(t, &sig.generics)
         {
@@ -4502,6 +4547,13 @@ impl Cx<'_> {
             // SAFETY: margs の中身は Cx が生きている間動かない
             return Some(v.iter().map(|e| unsafe { &*(e as *const Expr) }).collect());
         }
+        if let Some(&(from, skip)) = self.margs_tail.get(&(g.as_ptr() as usize))
+            && let Some(v) = self.margs.get(&from)
+            && v.len() > skip
+        {
+            // SAFETY: as above
+            return Some(v[skip..].iter().map(|e| unsafe { &*(e as *const Expr) }).collect());
+        }
         None
     }
 
@@ -4525,7 +4577,7 @@ impl Cx<'_> {
 
     /// Inference's records of `from`'s expressions, on those of `to`, its copy: a rewrite lowers a clone of a
     /// part, `[].as_slice().try_into()` as `(&[][..]).try_into()` (hybrid-array), whose empty array has the type
-    /// inference gave the original (blocks and closures keep theirs)
+    /// inference gave the original (of a closure, its parameters' too; blocks keep theirs)
     pub fn copy_lets(&mut self, from: &Expr, to: &Expr) {
         if let Some(&t) = self.lets.get(&(from as *const Expr as usize)) {
             self.lets.entry(to as *const Expr as usize).or_insert(t);
@@ -4553,6 +4605,21 @@ impl Cx<'_> {
             (Expr::Tuple(xs), Expr::Tuple(ys)) | (Expr::Array(xs), Expr::Array(ys)) => {
                 for (x, y) in xs.iter().zip(ys) {
                     self.copy_lets(x, y);
+                }
+            }
+            (Expr::Struct(_, xs, a), Expr::Struct(_, ys, b)) => {
+                for ((_, x), (_, y)) in xs.iter().zip(ys) {
+                    self.copy_lets(x, y);
+                }
+                if let (Some(a), Some(b)) = (a, b) {
+                    self.copy_lets(a, b);
+                }
+            }
+            (Expr::Closure(_, xs, ..), Expr::Closure(_, ys, ..)) => {
+                for ((x, _), (y, _)) in xs.iter().zip(ys) {
+                    if let Some(&t) = self.lets.get(&(x as *const Pat as usize)) {
+                        self.lets.entry(y as *const Pat as usize).or_insert(t);
+                    }
                 }
             }
             _ => {}
@@ -6271,7 +6338,9 @@ impl Cx<'_> {
         if let (Ty::Ref(false, Ty::Str), Ty::Ref(_, Ty::Struct(sid)), Some(val)) = (want, t, v) {
             let sd = &self.prog.structs[*sid as usize];
             if sd.name == "String" && sd.base.is_none() && self.prog.index.contains_key("String::as_str") {
-                if let Ok((Some(r), rt)) = self.call_named("String::as_str", vec![], &[(val, Ty::Ref(false, intern(Ty::Struct(*sid))))], SP) {
+                // (the prelude's own, not a program's `impl Arg for String { fn as_str(&self) -> Result<&str, _> }` of
+                // the same name (rustix's, out of scope in rusty-fork's `env_var_for_flag(&flag)` with flag: &String))
+                if let Ok((Some(r), rt)) = self.call_prelude_inherent("String::as_str", vec![], &[(val, Ty::Ref(false, intern(Ty::Struct(*sid))))], SP) {
                     return (Some(r), rt);
                 }
             }
@@ -7288,7 +7357,7 @@ impl Cx<'_> {
                         self.gen_pending = Some((name.clone(), self.scopes.len(), t));
                     }
                     // (a value that is no type parameter's, `let s = W(x);`, for by_type: never_param)
-                    self.not_param_pending = (!self.env.params.is_empty() && !self.prog.multi_trait_methods.is_empty() && ann_ty.is_none()
+                    self.not_param_pending = (!self.env.params.is_empty() && !(self.prog.multi_trait_methods.is_empty() && self.prog.bound_inherent_methods.is_empty()) && ann_ty.is_none()
                         && init.as_ref().is_some_and(|i| self.never_param(i, false)))
                         .then(|| (name.clone(), self.scopes.len()));
                     // (the annotation as written, where it has holes: Bk::hint_ann_next)
@@ -8823,24 +8892,7 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     pub(crate) fn ref_blanket_fn(&self, t: Ty, m: &str, tr: Option<&str>) -> Option<u32> {
-        if !matches!(t, Ty::Ref(..)) {
-            return None;
-        }
-        // (also one for the reference to a type the prelude names otherwise, `impl Tr for &Cow<'_, str>` (`Cow::__ref_m`,
-        // whose self type is the prelude's `&__CowStr`): by its self type, an impl for the type itself first)
-        let suffix = format!("::__ref_{m}");
-        let fits = |i: u32, blanket: bool| {
-            let n = self.prog.names[i as usize].as_str();
-            let sig = &self.prog.sigs[i as usize];
-            n.split('#').next().is_some_and(|b| b.ends_with(&suffix))
-                && matches!(sig.self_ty, Some(Ty::Ref(_, Ty::Param(_)))) == blanket
-                && tr.is_none_or(|tr| sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr))
-                && sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
-                && (!blanket || self.prog.impl_bounds_hold(i, t))
-        };
-        // (the fns of that name only, by the program's index of them)
-        let fns: Vec<u32> = self.prog.ref_fn_candidates(m).collect();
-        fns.iter().copied().find(|&i| fits(i, false)).or_else(|| fns.iter().copied().find(|&i| fits(i, true)))
+        self.prog.reference_impl_fn(t, m, tr)
     }
 
     /// A type with a rigid parameter in it, `A<P>`, that a where clause of the fn being checked bounds by a
@@ -9111,10 +9163,15 @@ impl Cx<'_> {
             }
             // <T>::f has the same inherent item precedence as T::f.
             // Only <T as Trait>::f selects the trait explicitly.
-            if p.segs.len() == 1 && self.prog.sigs[i as usize].impl_trait.is_some()
+            // (`<F>::neg(&self)` in p256's `impl Neg for F`, before F's own `const fn neg(&self)`: a type parameter's
+            // path takes its bound's)
+            let own_type = p.segs.len() == 1 && self.names_own_type(q);
+            if own_type && self.prog.sigs[i as usize].impl_trait.is_some()
                 && let Ok(Some(inherent)) = self.prog.alias_inherent_fn(i, t)
             {
                 i = inherent;
+            } else if own_type {
+                i = self.inherent_for_exact_self(i, t);
             }
             // (`<W as ToString>::to_string(&w)` of a W that is ToString by its Display: no fn of W's own of the name)
             if let [.., tr, _] = p.segs.as_slice()
@@ -9214,7 +9271,7 @@ impl Cx<'_> {
             Some(i) => self.prog.fn_of_path_self(i, p, &self.env),
             // (`S::f()` where f is a default fn of a trait S implements)
             None => {
-                let i = self.path_owner_ty(p)
+                let i = self.path_self_ty_or_impl(p)
                     .and_then(|t| Some(self.prog.scoped_type_fn(self.overload_for_exact_self(by_ty(t, &p.segs.last()?.name)?, t), t)))
                     .or_else(|| self.prog.inferred_default_constructor(p).map(|(_, id)| id))?;
                 self.prog.sigs[i as usize].trait_of.as_ref()?;
@@ -9235,6 +9292,30 @@ impl Cx<'_> {
             return id;
         }
         candidates.iter().copied().find(|&candidate| own(candidate)).unwrap_or(id)
+    }
+
+    /// Whether the written type is one by its own name, not a type parameter, the Self of a trait's body or a projection
+    fn names_own_type(&self, written: &crate::parse::Ty) -> bool {
+        let crate::parse::Ty::Path(None, path) = written else { return false };
+        let [.., name] = path.segs.as_slice() else { return false };
+        !self.env.params.iter().any(|(parameter, _)| path.segs[0].name == *parameter)
+            && (name.name != "Self" || self.prog.sigs.get(self.root as usize).is_some_and(|sig| sig.trait_of.is_none()))
+    }
+
+    /// The inherent fn beside the trait impl's fn id for the same self type t, where there is one; id otherwise
+    fn inherent_for_exact_self(&self, id: u32, t: Ty) -> u32 {
+        if self.prog.sigs[id as usize].impl_trait.is_none() {
+            return id;
+        }
+        let group = self.prog.names[id as usize].split('#').next().unwrap_or("");
+        let Some(candidates) = self.prog.overloads.get(group) else { return id };
+        candidates.iter().copied().find(|&candidate| {
+            let sig = &self.prog.sigs[candidate as usize];
+            let mut args = vec![None; sig.generics.len()];
+            sig.impl_trait.is_none() && sig.trait_of.is_none()
+                && sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut args))
+                && self.prog.impl_sized_args_fit(candidate, &args)
+        }).unwrap_or(id)
     }
 
     /// The fn m of `<T as Tr>::A::m` / `T::A::m`: the path without its last segment is a type (an associated one), whose
@@ -9361,6 +9442,18 @@ impl Cx<'_> {
         }
         let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// path_owner_ty, or of a generic type written without its arguments, the one instance of it that impls of the
+    /// traits with a fn of the path's last name are for (Program::sole_impl_owner: bstr's `Vec::from_path_lossy(path)`)
+    pub fn path_self_ty_or_impl(&self, p: &Path) -> Option<Ty> {
+        self.path_owner_ty(p).or_else(|| {
+            let owner = &p.segs.first()?.name;
+            if self.lookup(owner).is_some() {
+                return None;
+            }
+            self.prog.sole_impl_owner(p, &self.env)
+        })
     }
 
     /// The type of a path's segments before its last, `m::D::<u8>` of `m::D::<u8>::pos` (path_self_ty, and a module's
@@ -9510,7 +9603,7 @@ fn needs_bound_receiver(prog: &Program, root: u32) -> bool {
 /// A parameter's type t holds trait objects and no reference, and its objects write no lifetime but 'static
 /// (`Box<dyn Fn() -> u8>`, `Pin<Box<dyn Future<Output = ()>>>`): each object's is 'static by default, so its value is
 /// 'static too when its signature's other regions are (an `impl Trait` that captures none may hold it, E0700)
-fn owned_param(prog: &Program, t: Ty, depth: u32) -> bool {
+pub(crate) fn owned_param(prog: &Program, t: Ty, depth: u32) -> bool {
     fn go(prog: &Program, t: Ty, depth: u32) -> bool {
         match t {
             Ty::Ref(..) | Ty::Param(_) | Ty::Assoc(_) => false,
@@ -9549,10 +9642,14 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
     let fmt_bound = || rs.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
         matches!(bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next(), Some("Display" | "Debug" | "Write" | "__FWr"))
     }));
+    // (or a Deref bound: `i.deref()` of an `i: I` is I's, though the instance's I is a reference (param_deref_target))
+    let deref_bound = || rs.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
+        matches!(bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next(), Some("Deref" | "DerefMut"))
+    });
     let into_bound = || rs.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
         bound.split_once('<').is_some_and(|(name, _)| name.trim().rsplit("::").next() == Some("Into"))
     });
-    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() && !fmt_bound() && !into_bound() {
+    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() && !fmt_bound() && !deref_bound() && !into_bound() {
         return vec![];
     }
     let mut out = vec![];

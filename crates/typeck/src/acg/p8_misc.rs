@@ -80,10 +80,15 @@ impl Cx<'_> {
             Some(Ty::Ref(_, Ty::Array(..))) if matches!(strip_paren(arg), Expr::Ref(..)) => {
                 Some(mcall(path_expr("__exr_arr"), "iter", vec![]))
             }
-            Some(Ty::Ref(_, _)) => match strip_paren(arg) {
-                Expr::Ref(_, inner) => Some(mcall(paren(inner), "iter", vec![])),
-                _ => Some(mcall(paren(arg), "iter", vec![])),
-            },
+            // (a `&mut` one's `iter_mut()`, as IntoIterator of a `&mut Vec<T>` yields `&mut T`: serde_yaml's
+            // `stack.extend(sequence)` of a `Vec<&mut Value>`)
+            Some(Ty::Ref(m, _)) => {
+                let it = if m { "iter_mut" } else { "iter" };
+                match strip_paren(arg) {
+                    Expr::Ref(_, inner) => Some(mcall(paren(inner), it, vec![])),
+                    _ => Some(mcall(paren(arg), it, vec![])),
+                }
+            }
             // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
             // (the array itself evaluated first, below: a copy of it would lose what the type inference gave its
             // elements, `v.extend([OsString::from("-i"), path.join("x").into()])` (cc))
@@ -134,7 +139,11 @@ impl Cx<'_> {
         // lowered, a collection's `into_iter()` (a reference's `iter()`), as for a known one)
         if at.is_none() && iter_e.is_none() && !iterator(self, t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
             self.bind("__exr_ext0".into(), t, v);
-            let m = if matches!(t, Ty::Ref(..)) { "iter" } else { "into_iter" };
+            let m = match t {
+                Ty::Ref(true, _) => "iter_mut",
+                Ty::Ref(..) => "iter",
+                _ => "into_iter",
+            };
             let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
             self.keep_to_std(e, t);
             let (v2, t2) = self.expr(e, None)?;
@@ -211,6 +220,8 @@ impl Cx<'_> {
             temps: self.temps.len(),
             borrow_temps: self.bk.stmt_temps.len(),
             no_value: None,
+            // (not an unannotated `let`'s, as a loop's)
+            exp: expected.filter(|&t| hint.is_none() && !matches!(t, Ty::Unit | Ty::Never) && !self.prog.has_param(t)),
         });
         if let Some(a) = hint {
             self.loop_hints.push((exit, a));
@@ -272,7 +283,18 @@ fn calls_instance_overload(prog: &crate::program::Program, e: &Expr, depth: u32)
                 }
                 _ => false,
             };
-            overloaded || go(f) || args.iter().any(go)
+            // (or an array of integer literals given to a fn: a const generic fn's `probs: [Prob; M]` types image-webp's
+            // `tree_nodes_from(SEGMENT_ID_TREE, [255; 3])` through the inference of the call, not as i32s; or an array
+            // of such arrays, rav1e's `cdf_2d([[19132, 25510, 30392], ..])` of `vars: [[u16; VARS]; N_2D]`)
+            fn literals(a: &Expr, depth: u32) -> bool {
+                let element = |x: &Expr| matches!(x, Expr::Lit(..)) || depth < 4 && literals(x, depth + 1);
+                match a {
+                    Expr::Repeat(x, _) => element(x),
+                    Expr::Array(xs) => !xs.is_empty() && xs.iter().all(element),
+                    _ => false,
+                }
+            }
+            overloaded || args.iter().any(|a| literals(a, 0)) || go(f) || args.iter().any(go)
         }
         Expr::MethodCall(r, _, _, args, _) => go(r) || args.iter().any(go),
         Expr::Struct(_, fields, base) => fields.iter().any(|(_, x)| go(x)) || base.as_deref().is_some_and(go),
@@ -746,7 +768,7 @@ impl Cx<'_> {
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)
         if let Ty::Struct(sid) = t {
-            if !derived_first && let Some(id) = self.called_method(sid, "clone") {
+            if !derived_first && let Some(id) = self.called_method(sid, "clone").map(|id| self.prog.clone_impl_for(sid, id)) {
                 for source in sources {
                     self.bk.src(source);
                 }
@@ -850,7 +872,7 @@ impl Cx<'_> {
             // inherent method of the same name can return another type.
             Ty::Struct(sid) if self.prog.derived.get(&self.prog.base_of(sid))
                 .is_some_and(|traits| traits.iter().any(|name| name == "Clone")) => None,
-            Ty::Struct(sid) => self.prog.std_method(sid, "clone"),
+            Ty::Struct(sid) => self.prog.std_method(sid, "clone").map(|id| self.prog.clone_impl_for(sid, id)),
             Ty::Box(_) => self.prog.boxed_clone_impl(t),
             _ => None,
         };
@@ -1674,11 +1696,16 @@ impl Cx<'_> {
             Ok(())
         })?;
         let mut saved_params = None;
+        // (an impl's constant read by a trait's provided fn, whose parameter `Self` is the type with the trait's bound:
+        // `const ZERO: Self = Self::ZERO;` of `impl Field for Scalar` is the inherent `Scalar::ZERO` there too, not the
+        // trait's own again, as `is_zero(&self) { self.ct_eq(&Self::ZERO) }` reads it (p256's Scalar))
+        let of_impl = uses_self && c.name.rsplit_once("::").is_some_and(|(owner, _)| !prog.trait_decls.contains(owner));
         let st = match inst {
             Some((ut, value_ty, mut bound)) => {
                 t = value_ty.unwrap_or(t);
-                bound.extend(self.env.params.iter().cloned());
-                saved_params = Some(std::mem::replace(&mut self.env.params, bound));
+                bound.extend(self.env.params.iter().filter(|(name, _)| !(of_impl && name == "Self")).cloned());
+                let owner = prog.const_generics.get(&ci).is_some_and(|decl| !decl.bounds.is_empty()).then_some(ci);
+                saved_params = Some((std::mem::replace(&mut self.env.params, bound), std::mem::replace(&mut self.const_owner, owner)));
                 Some(ut)
             }
             None if uses_self => {
@@ -1687,6 +1714,10 @@ impl Cx<'_> {
                     Some(&sid) => Some(Ty::Struct(sid)),
                     None => Ty::prim(b).or_else(|| crate::simd_sig::vector_name(b)),
                 });
+                if of_impl && st.is_some() && self.env.params.iter().any(|(name, _)| name == "Self") {
+                    let params = self.env.params.iter().filter(|(name, _)| name != "Self").cloned().collect();
+                    saved_params = Some((std::mem::replace(&mut self.env.params, params), self.const_owner));
+                }
                 // (a trait's default: the type the use names, `T::IS_ZERO_SIZED` of `size_of::<Self>() == 0`
                 // (hashbrown) / `<u8 as Tr>::N`, not the Self of the fn reading it)
                 st.or(default_self)
@@ -1728,8 +1759,9 @@ impl Cx<'_> {
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
         self.env.self_sid = saved.2;
-        if let Some(ps) = saved_params {
+        if let Some((ps, owner)) = saved_params {
             self.env.params = ps;
+            self.const_owner = owner;
         }
         EVALUATING.with(|stack| {
             stack.borrow_mut().pop();

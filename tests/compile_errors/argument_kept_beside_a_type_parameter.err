@@ -1,0 +1,1 @@
+25:7: cannot assign to `a.0` because it is borrowed (at 24:20) (E0506)

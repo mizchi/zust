@@ -608,11 +608,11 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
                 let e = m.simd(sh, VOp::Extract(0), &[v[1]]);
                 Some(m.simd(sh, VOp::Replace(0), &[v[0], e]))
             }
-            "add" | "sub" | "mul" | "div" | "min" | "max" | "sqrt" | "cmpeq" | "cmpneq" | "cmplt" | "cmple" | "cmpgt" | "cmpge" | "cmp" | "fmadd"
+            "add" | "sub" | "mul" | "div" | "min" | "max" | "sqrt" | "floor" | "ceil" | "cmpeq" | "cmpneq" | "cmplt" | "cmple" | "cmpgt" | "cmpge" | "cmp" | "fmadd"
             | "fmsub" | "fnmadd" | "fnmsub" => {
                 let packed = X86 { suffix: if x.suffix == "ss" { "ps" } else { "pd" }, ..x };
-                // (`_mm_sqrt_sd(a, b)`: the root of b's lane 0)
-                let args = if x.op == "sqrt" && v.len() == 2 { &v[1..] } else { v };
+                // (`_mm_sqrt_sd(a, b)`, `_mm_floor_ss(a, b)`: of b's lane 0)
+                let args = if matches!(x.op, "sqrt" | "floor" | "ceil") && v.len() == 2 { &v[1..] } else { v };
                 let Some(p) = x86_emit(m, packed, imm, args)? else { return Ok(None) };
                 let e = m.simd(sh, VOp::Extract(0), &[p]);
                 Some(m.simd(sh, VOp::Replace(0), &[v[0], e]))
@@ -739,6 +739,14 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
         // (!a & b)
         "andnot" => m.simd(sh, VOp::AndNot, &[v[1], v[0]]),
         "sqrt" if f => m.simd(sh, VOp::Sqrt, v),
+        "floor" if f => m.simd(sh, VOp::Floor, v),
+        "ceil" if f => m.simd(sh, VOp::Ceil, v),
+        // (an approximation, whose bits differ between CPUs: the quotient, within its error of 1.5 * 2^-12)
+        "rcp" if x.suffix == "ps" => {
+            let one = m.f32const(1.0);
+            let ones = m.simd(sh, VOp::Splat, &[one]);
+            m.simd(sh, VOp::Div, &[ones, v[0]])
+        }
         "abs" if !f => m.simd(sh, VOp::Abs, v),
         "cmpeq" if f => m.simd(sh, VOp::Fcmp(FloatCC::Equal), v),
         "cmpneq" if f => m.simd(sh, VOp::Fcmp(FloatCC::NotEqual), v),

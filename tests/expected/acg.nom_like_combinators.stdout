@@ -1,0 +1,8 @@
+Ok(("x", ())) Err(Error(Er { input: "", code: 2 }))
+Ok(("x", "film")) Err(Error(Er { input: "", code: 2 }))
+Ok(("x", "film")) Err(Error(Er { input: "", code: 2 }))
+Ok(("x", "")) Err(Error(Er { input: "film", code: 2 }))
+Ok(("b", 'a')) Err(Error(Er { input: "b", code: 3 }))
+Ok(("a", "-12")) Ok(("", "3")) Err(Error(Er { input: "b", code: 4 }))
+Ok(("", ["12", "4", "5"])) Ok(("", ["3"])) Err(Error(Er { input: "b", code: 4 }))
+None None

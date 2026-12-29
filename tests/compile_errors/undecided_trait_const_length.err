@@ -1,0 +1,1 @@
+5:1: type annotations needed: more impls than one of the trait give `S::SIZE` (E0283)

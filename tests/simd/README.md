@@ -29,7 +29,7 @@ work within each 128-bit half (`_mm256_packs_epi32`). The subset, for `_mm_` (12
 |---|---|
 | memory | `loadu` / `load` / `storeu` / `store` (`ps`, `pd`, `si128`, `si256`), `lddqu_si128` / `lddqu_si256` (unaligned), `loadl_epi64` / `storel_epi64` (the low 64 bits), `broadcast_ss` / `_sd` |
 | constructors | `setzero`, `set1`, `set` / `setr` (every lane type), `set_m128` / `setr_m128` (and `i` / `d`), `cvtsi32_si128` / `cvtsi64_si128` (low lane, zero elsewhere) |
-| float | `add`, `sub`, `mul`, `div`, `sqrt`, `min`, `max`, `and`, `or`, `xor`, `andnot`, `cmpeq` .. `cmpge`, `cmp::<_CMP_*>` (all 32 predicates), `blendv`, `fmadd` / `fmsub` / `fnmadd` / `fnmsub`, `movemask`, `cvtss_f32` / `cvtsd_f64` |
+| float | `add`, `sub`, `mul`, `div`, `sqrt`, `floor`, `ceil`, `rcp_ps` (the quotient, within its error), `min`, `max`, `and`, `or`, `xor`, `andnot`, `cmpeq` .. `cmpge`, `cmp::<_CMP_*>` (all 32 predicates), `blendv`, `fmadd` / `fmsub` / `fnmadd` / `fnmsub`, `movemask`, `cvtss_f32` / `cvtsd_f64` |
 | integer | `add`, `sub`, `mullo`, `adds` / `subs` (`epi` / `epu`), `avg_epu8` / `16`, `min` / `max` (`epi` / `epu`), `abs`, `and` / `or` / `xor` / `andnot`, `cmpeq`, `cmpgt`, `cmplt`, `slli` / `srli` / `srai::<N>`, `blendv_epi8`, `packs` / `packus`, `madd_epi16`, `movemask_epi8`, `testz`, `extract::<N>`, `cvtsi128_si32` / `si64` |
 | conversions | `cvtepi32_ps`, `cvtepi32_pd`, `cvtps_pd`, `cvtpd_ps`, `cvttps_epi32`, `cvtps_epi32`, `cvtepi8_epi16` .. `cvtepu32_epi64` |
 | F16C | `cvtph_ps` and `cvtps_ph::<_MM_FROUND_*>` for four or eight lanes, including MXCSR rounding |
@@ -41,7 +41,7 @@ work within each 128-bit half (`_mm256_packs_epi32`). The subset, for `_mm_` (12
 | shifts by a count | `sll` / `srl` / `sra` (`epi16`, `epi32`, `epi64`): by the low 64 bits of a 128-bit count, the width or more giving 0 (or the sign); `sllv` / `srlv` / `srav` (`epi32`, `epi64`): each lane by its own count, lane by lane |
 | gathers | `i32gather` / `i64gather` (`epi32`, `epi64`, `ps`, `pd`) and their `mask_` forms, `::<SCALE>`: lane by lane; a lane the mask leaves out keeps `src` and reads a scratch slot, not its address |
 | masked memory | `maskload` / `maskstore` (`ps`, `pd`, `epi32`, `epi64`): lane by lane, without a branch; a lane the mask leaves out reads or writes a scratch slot, never memory |
-| scalar | the `_ss` / `_sd` forms of `add`, `sub`, `mul`, `div`, `min`, `max`, `sqrt`, the compares, `cmp`, the FMAs: lane 0 of the packed result into a's lanes; `load_ss` / `_sd` and `store_ss` / `_sd` read and write one element; `set_ss` / `_sd`, `move_ss` / `_sd` |
+| scalar | the `_ss` / `_sd` forms of `add`, `sub`, `mul`, `div`, `min`, `max`, `sqrt`, `floor`, `ceil`, the compares, `cmp`, the FMAs: lane 0 of the packed result into a's lanes; `load_ss` / `_sd` and `store_ss` / `_sd` read and write one element; `set_ss` / `_sd`, `move_ss` / `_sd` |
 | SHA-1 | `sha1msg1_epu32`, `sha1msg2_epu32`, `sha1nexte_epu32`, `sha1rnds4_epu32::<IMM>` on 128-bit vectors, lowered to integer operations |
 | SHA-256 | `sha256msg1_epu32`, `sha256msg2_epu32`, `sha256rnds2_epu32` on 128-bit vectors, lowered to integer operations |
 | AES | `aesenc`, `aesenclast`, `aesdec`, `aesdeclast` (`_mm_` `si128`; VAES's `_mm256_` / `_mm512_` `epi128`, on each 128-bit part), `aesimc_si128`, `aeskeygenassist_si128::<IMM>`, lowered to byte-lane operations: SubBytes as 16 swizzles of the S-box's 16-byte rows, ShiftRows as a byte shuffle, MixColumns with xtime |
@@ -53,7 +53,7 @@ reads (two at a time). Cranelift lowers those masks to the instruction that does
 `palignr`, `pblendw`, `pshuflw` / `pshufhw`; `pshufb` otherwise). A shuffle by a vector is a `Swizzle` with byte
 indices computed from the lane indices (`permutevar8x32` swizzles each half and joins them).
 
-Not in the subset: the rounding-mode forms (`round_ps::<_MM_FROUND_*>`, `floor` / `ceil_ps`), the approximations (`rcp_ps`, `rsqrt_ps`), `sign_epi*`, `minpos_epu16`, `mpsadbw`, SSE4.2's string
+Not in the subset: the rounding-mode forms (`round_ps::<_MM_FROUND_*>`), the other approximations (`rcp_ss`, `rsqrt_ps`), `sign_epi*`, `minpos_epu16`, `mpsadbw`, SSE4.2's string
 and CRC instructions, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
 and evaluates its pointer argument. The backends ignore the cache hint. Selected AVX-512 integer operations work on four 128-bit parts, including
 unaligned load and store, XOR, construction, extraction, and `broadcast_i32x4` (a 128-bit vector to each part). Carry-less multiplication forms an independent
@@ -69,7 +69,7 @@ says it is not in the subset.
 ## Tests
 
 `tests/simd.rs` (needs a CPU with AVX2 and FMA): `x86_simd_like_rustc` checks that `sse.rs`, `avx.rs`,
-`avx_usage.rs`, `shuffle.rs`, `hadd_mul.rs`, `misc.rs`, `scalar.rs` and `shadow.rs` (the names used for the
+`avx_usage.rs`, `shuffle.rs`, `hadd_mul.rs`, `misc.rs`, `rounding.rs`, `scalar.rs` and `shadow.rs` (the names used for the
 program's own items, without SIMD) (every intrinsic above on edge cases: NaN, ±0, saturation, shifts past the width,
 every comparison predicate, all 256 immediates of the 4-lane shuffles, out-of-range shuffle indices; 256-bit values
 through parameters, results, branches, loops, structs, `Vec`, closures; the zustscript kernels at 8 lanes with FMA; a

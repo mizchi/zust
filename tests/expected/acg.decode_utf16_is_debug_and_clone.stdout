@@ -1,0 +1,3 @@
+DecodeUtf16 { iter: IntoIter([72, 55296, 105]), buf: None }
+[Ok('H'), Err(55296), Ok('i')]
+DecodeUtf16 { iter: IntoIter([55296, 105]), buf: None }

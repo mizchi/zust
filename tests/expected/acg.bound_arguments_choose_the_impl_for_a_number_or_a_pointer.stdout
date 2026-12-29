@@ -1,0 +1,7 @@
+Some(W(8)) Some(W(16)) Some(W("s"))
+Some(W(8)) Some(W(16)) Some(W("s"))
+Some(W(8)) Some(W(16)) Some(W("s"))
+Some((8, 1)) Some((16, 1)) Some(("s", 1))
+None Some(W(['c']))
+None Some(W(['c']))
+None Some((['c'], 1))

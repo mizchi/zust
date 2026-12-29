@@ -130,6 +130,17 @@ fn unsuffixed_integer_expression(expression: &Expr, depth: u8) -> bool {
     }
 }
 
+/// The same of a float expression (`1. * 2. / 4.`).
+fn unsuffixed_float_expression(expression: &Expr, depth: u8) -> bool {
+    match strip_paren(expression) {
+        Expr::Binary(op, left, right, _) if depth > 0 && matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") => {
+            unsuffixed_float_expression(left, depth - 1) && unsuffixed_float_expression(right, depth - 1)
+        }
+        Expr::Unary(op, inner, _) if depth > 0 && op == "-" => unsuffixed_float_expression(inner, depth - 1),
+        expression => super::p2_call::is_float_lit(expression),
+    }
+}
+
 pub(super) const NON_CONST_REF_EQ: &str = "cannot call non-const comparison operator in constant functions (E0015)";
 
 impl Cx<'_> {
@@ -728,7 +739,13 @@ impl Cx<'_> {
             && self.texts.path_ops.contains(&(sp.at, crate::ast_infer::expr_hash(e)))
         {
             let callee = Expr::Path(None, crate::acg::path_of("__exr_path_cmp"));
-            let call = Expr::Call(Box::new(callee), vec![left.clone(), right.clone()]);
+            // (a `Path` place, `*dst == *file_dst` of a `&Path` and a PathBuf (tar's unpack_in): its reference, as
+            // the comparison borrows its operands; `__exr_path_cmp` takes a `&Path`)
+            let operand = |x: &Expr| match strip_paren(x) {
+                Expr::Unary(op, ..) if op == "*" => Expr::Ref(false, Box::new(x.clone())),
+                _ => x.clone(),
+            };
+            let call = Expr::Call(Box::new(callee), vec![operand(left), operand(right)]);
             let zero = Expr::Lit("0i32".into(), Default::default());
             let cmp = self.keep_expr(Expr::Binary(op.into(), Box::new(call), Box::new(zero), *sp));
             return self.expr(cmp, expected);
@@ -1320,10 +1337,10 @@ impl Cx<'_> {
             hint
         };
         // An unsuffixed left operand's f64 is only the default. A written f32 on the right, or an f32
-        // result with two unsuffixed literals, determines the type even when the expression was reparsed.
-        let hint = if hint == Some(Ty::F64) && !is_shift && super::p2_call::is_float_lit(left)
+        // result with two unsuffixed operands, determines the type even when the expression was reparsed.
+        let hint = if hint == Some(Ty::F64) && !is_shift && unsuffixed_float_expression(left, 16)
             && (deref_num(self.peek(right)) == Some(Ty::F32)
-                || (!cmp && expected == Some(Ty::F32) && super::p2_call::is_float_lit(right)))
+                || (!cmp && expected == Some(Ty::F32) && unsuffixed_float_expression(right, 16)))
         {
             Some(Ty::F32)
         } else {
@@ -3039,10 +3056,16 @@ impl Cx<'_> {
         // (raw pointers to one type, `*mut T` in one arm and `*const T` in another: both `*const T`, as rustc's
         // coercion to the arms' common type (allocator-api2's `if .. { begin.cast::<u8>().wrapping_add(n).cast() } else
         // { begin.add(n) as *const T }`). The same pointer value either way)
+        // (and references, `&mut T` in one arm and `&T` in another, in either order: both `&T`, the `&mut` ones
+        // reborrowed as shared (rav1e's `if .. { ac_q(..) } else { [].as_slice() }` of a `&mut [i16]` and a `&[i16]`))
         let t = match (*result_ty, t) {
             (Some(Ty::Ptr(rm, ri)), Ty::Ptr(m, i)) if ri == i && rm != m => {
                 *result_ty = Some(Ty::Ptr(false, ri));
                 Ty::Ptr(false, i)
+            }
+            (Some(Ty::Ref(rm, ri)), Ty::Ref(m, i)) if ri == i && rm != m => {
+                *result_ty = Some(Ty::Ref(false, ri));
+                Ty::Ref(false, i)
             }
             (Some(Ty::Fn(previous)), Ty::Fn(current)) if previous.coerces_to(current) => {
                 *result_ty = Some(t);
@@ -3153,6 +3176,25 @@ impl Cx<'_> {
             }
         }
         choice
+    }
+
+    /// The inference's type of a method call for a field of an open type, `let (p, q) = (x.as_(), y.as_());`: impls of
+    /// the method that differ in what they return (num-traits' `AsPrimitive<i32>` and `AsPrimitive<char>` for u8) are
+    /// told apart by a later use
+    fn overloaded_result(&self, e: &Expr) -> Option<Ty> {
+        let e = strip_paren(e);
+        let Expr::MethodCall(recv, method, targs, ..) = e else { return None };
+        if !targs.is_empty() {
+            return None;
+        }
+        let owner = match self.strip_refs(self.peek(recv)?) {
+            Ty::Struct(sid) => self.prog.structs[self.prog.base_of(sid) as usize].name.clone(),
+            t => self.prog.tn(t),
+        };
+        if self.prog.overloads.get(&format!("{owner}::{method}")).is_none_or(|group| group.len() < 2) {
+            return None;
+        }
+        self.lets.get(&(e as *const Expr as usize)).copied().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t))
     }
 
     /// Builds a struct (vi = None) / enum variant (vi = Some) value in a temporary. args is (field index,
@@ -3340,7 +3382,8 @@ impl Cx<'_> {
                 self.bk_frame();
             }
             let temps = self.temps.len();
-            let (v, vt) = self.expr(e, exp)?;
+            let told = if exp.is_none() && param_field { self.overloaded_result(e) } else { exp };
+            let (v, vt) = self.expr(e, told)?;
             if vt == Ty::Never {
                 if field_sources.is_some() {
                     self.bk_frame_end();
@@ -3801,7 +3844,9 @@ impl Cx<'_> {
     /// blanket impl's method of the name) and where the type of x is not known
     /// With it, rustc's lint of the call when it is std's `<&T as Deref>::deref` (deref_lint): noop_method_call (1)
     /// of a `&T` (the call gives what it is given), suspicious_double_ref_op (2) of a `&&T` (a `&T`)
-    pub(crate) fn std_deref_call(&mut self, recv: &Expr, mutable: bool) -> Option<(&'static Expr, u8)> {
+    /// inferred: the type the inference gave the call. `x.deref()` of a type parameter's value that is a `&X` in this
+    /// instance is `<&X as Deref>::deref`, `&*x`, whatever X derefs to (ast_infer's param_deref_target)
+    pub(crate) fn std_deref_call(&mut self, recv: &Expr, mutable: bool, inferred: Option<Ty>) -> Option<(&'static Expr, u8)> {
         let (tr, m) = if mutable { ("DerefMut", "deref_mut") } else { ("Deref", "deref") };
         if self.prog.std_deref_hidden(tr) || self.prog.blanket_method(m).is_some() {
             return None;
@@ -3827,7 +3872,9 @@ impl Cx<'_> {
             _ => !self.prog.has_param(x),
         };
         let mut lint = 0;
+        let as_written = |target: Ty| matches!(inferred, Some(Ty::Ref(m, i)) if m == mutable && *i == target);
         let (steps, target) = match t {
+            Ty::Ref(r, x) if (r || !mutable) && as_written(*x) && (step(*x).is_some() || !plain(*x)) => (1, *x),
             Ty::Ref(r, x) if r || !mutable => match step(*x).filter(|_| !matches!(*x, Ty::Ref(false, _)) || !mutable) {
                 Some(y) => {
                     lint = if matches!(*x, Ty::Ref(..)) && !mutable { 2 } else { 0 };
@@ -3856,6 +3903,7 @@ impl Cx<'_> {
         }
         if let Ty::Struct(sid) = inner
             && !self.builtin_string(inner)
+            && !as_written(target)
             && (self.deref_target(sid).is_some() || self.prog.std_method(sid, "deref").is_some())
         {
             return None;
@@ -4146,10 +4194,16 @@ impl Cx<'_> {
                         let d = self.keep_expr(self.deref_call(e, sid, m));
                         return self.try_indexable_as(d, None);
                     }
-                    // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct)
+                    // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct, an array or a Vec as well:
+                    // `buf[1..]` of aligned's `Aligned<A64, [u8; 65]>`)
                     if self.prog.has_param(ret) {
                         let d = self.keep_expr(self.deref_call(e, sid, m));
-                        if self.peek(d).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Slice(_))) {
+                        let sequence = self.peek(d).is_some_and(|ty| match self.strip_refs(ty) {
+                            Ty::Slice(_) | Ty::Array(..) => true,
+                            Ty::Struct(target) => self.vec_fields(target).is_some(),
+                            _ => false,
+                        });
+                        if sequence {
                             return self.try_indexable_as(d, None);
                         }
                     }
@@ -4580,6 +4634,9 @@ impl Cx<'_> {
             if let Some(t) = self.str_refs_lub(&refs).or_else(|| self.borrowed_lub(&refs)) {
                 elem = Some(t);
             }
+        }
+        if elem.is_none() && let Some(first) = elems.first() {
+            elem = self.overloaded_result(first);
         }
         if elem.is_none() || is_clo(elem) {
             if let Some(f) = self.closures_lub(&elems.iter().collect::<Vec<_>>()) {

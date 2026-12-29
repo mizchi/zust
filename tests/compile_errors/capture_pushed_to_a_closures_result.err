@@ -1,0 +1,1 @@
+12:14: closure may outlive the current function, but it borrows `l`, which is owned by the current function (E0373)

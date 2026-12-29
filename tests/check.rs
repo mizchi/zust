@@ -5346,6 +5346,186 @@ fn uncalled_generic_fns() {
     assert!(d[1].msg.contains("cannot add `T` to `T`"), "{d:?}");
 }
 
+/// A placeholder body's `writer.write_le(1u8)` of a `writer: &mut W`, the method of `impl<W: Write + ?Sized>
+/// WriteBytesExt<u8> for W`, is the blanket impl's with Self = W, the by-value step of rustc's probe, not Self = `&mut W`
+/// by the autoref, which would ask writer to be declared mutable: also where a `by_ref` in the program has std's
+/// `impl Write for &mut W` among the impls for references (gif's encoder)
+#[test]
+fn blanket_method_of_a_mut_reference_receiver_takes_self_as_the_referent() {
+    let src = r#"use std::io;
+pub trait WriteBytesExt<T> {
+    fn write_le(&mut self, n: T) -> io::Result<()>;
+}
+impl<W: io::Write + ?Sized> WriteBytesExt<u8> for W {
+    fn write_le(&mut self, n: u8) -> io::Result<()> { self.write_all(&[n]) }
+}
+pub struct Encoder<W: io::Write> { w: Option<W> }
+impl<W: io::Write> Encoder<W> {
+    fn writer(&mut self) -> io::Result<&mut W> { self.w.as_mut().ok_or(io::Error::other("none")) }
+    pub fn put(&mut self) -> io::Result<()> {
+        let writer = self.writer()?;
+        writer.write_le(0x21u8)?;
+        writer.write_le(0u8)
+    }
+}
+fn main() {
+    let data = [1u8, 2];
+    let mut iter = data.chunks_exact(1);
+    let _ = iter.by_ref();
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+/// A closure calling a trait's `&mut self` method on a `&mut` field (`holder.reader.value(e)` with `impl Decode for
+/// Reader`) holds a unique borrow of `*holder.reader` while it lives: reading the referent before the closure's last call
+/// is E0503, as rustc's
+#[test]
+fn closure_calling_a_trait_mut_self_method_on_a_mut_field_borrows_the_referent() {
+    let src = r#"trait Decode { fn value(&mut self, entry: &u32) -> u32; }
+struct Reader(u32);
+impl Decode for Reader { fn value(&mut self, entry: &u32) -> u32 { self.0 += *entry; self.0 } }
+struct Holder<'a> { reader: &'a mut Reader }
+fn main() {
+    let mut reader = Reader(0);
+    let holder = Holder { reader: &mut reader };
+    let mut count = |entry: &u32| holder.reader.value(entry);
+    let seen = holder.reader.0;
+    println!("{} {}", count(&1), seen);
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.iter().any(|d| d.line == 9 && d.msg.contains("cannot use `holder.reader.0` because it was mutably borrowed")), "{d:?}");
+}
+
+/// In a library, a type parameter's method that only a std supertrait of its bound gives (`len` of `R: ChunksReader`
+/// with exr's `trait ChunksReader: Iterator + ExactSizeIterator`) is found, beside a trait of the program's that
+/// declares a method of that name (`ResizableVec::len`) and that R does not implement. A method that none of them
+/// gives (`resize`, ResizableVec's alone) is still E0599
+#[test]
+fn std_supertrait_method_of_a_type_parameter_beside_a_program_trait_method_of_that_name() {
+    let src = |call: &str| {
+        format!(
+            r#"#![crate_type = "lib"]
+pub trait ChunksReader: Sized + Iterator<Item = Result<u32, String>> + ExactSizeIterator {{
+    fn expected_chunk_count(&self) -> usize;
+}}
+pub trait ResizableVec<T>: AsMut<[T]> {{
+    fn resize(&mut self, new_len: usize, value: T);
+    fn len(&self) -> usize;
+}}
+impl<T: Clone> ResizableVec<T> for Vec<T> {{
+    fn resize(&mut self, new_len: usize, value: T) {{ Self::resize(self, new_len, value); }}
+    fn len(&self) -> usize {{ Self::len(self) }}
+}}
+pub struct Decompressor<R: ChunksReader> {{ remaining_chunks: R, pending: usize }}
+impl<R: ChunksReader> Iterator for Decompressor<R> {{
+    type Item = Result<u32, String>;
+    fn next(&mut self) -> Option<Self::Item> {{ self.remaining_chunks.next() }}
+    fn size_hint(&self) -> (usize, Option<usize>) {{
+        let remaining = {call} + self.pending;
+        (remaining, Some(remaining))
+    }}
+}}
+"#
+        )
+    };
+    let check = |call: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(&src(call));
+    let d = check("self.remaining_chunks.len()");
+    assert!(d.is_empty(), "{d:?}");
+    let d = check("{ self.remaining_chunks.resize(1, 0); 0 }");
+    assert!(d.iter().any(|d| d.line == 18 && d.msg.contains("no method named `resize` found for type parameter `R`")), "{d:?}");
+}
+
+/// In a library, `v.into()` of a `T: Pixel` with v_frame's `trait Pixel: Primitive + Into<u32> + Into<i32>` converts
+/// to the U a supertrait gives (`let v: u32 = v.into()`, av-scenechange's intra predictors). It is not std's
+/// `From<NonZero<u32>> for u32`, which a use of NonZeroU32 brings in. A target that no bound gives (`i64`) is still an
+/// error
+#[test]
+fn into_by_a_supertrait_bound_of_a_type_parameter_beside_std_from_impls_of_the_target() {
+    let src = |target: &str| {
+        format!(
+            r#"#![crate_type = "lib"]
+use std::num::NonZeroU32;
+pub trait CastFrom<T>: Copy {{ fn cast_from(v: T) -> Self; }}
+impl CastFrom<u32> for u8 {{ fn cast_from(v: u32) -> Self {{ v as u8 }} }}
+pub trait Primitive: CastFrom<u32> + Copy {{}}
+impl Primitive for u8 {{}}
+pub trait Pixel: Primitive + Into<u32> + Into<i32> + 'static {{}}
+impl Pixel for u8 {{}}
+pub fn average<T: Pixel>(left: &[T]) -> T {{
+    let sum = left.iter().fold(0u32, |acc, &v| {{
+        let v: u32 = v.into();
+        v + acc
+    }});
+    T::cast_from(sum / left.len() as u32)
+}}
+pub fn signed<T: Pixel>(v: T) -> {target} {{
+    let s: {target} = v.into();
+    s - 1
+}}
+pub fn nonzero(n: u32) -> u32 {{ NonZeroU32::new(n).map_or(0, |n| n.into()) }}
+"#
+        )
+    };
+    let check = |target: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(&src(target));
+    let d = check("i32");
+    assert!(d.is_empty(), "{d:?}");
+    let d = check("i64");
+    assert!(d.iter().any(|d| d.line == 17), "{d:?}");
+}
+
+/// In a library, a method that a where clause on a slice of a projection gives is the bound's. That is image's
+/// `self.inner_pixels().as_bytes()` with `[P::Subpixel]: EncodableLayout`. It is not the program's impl for `[u8]`,
+/// whose `&[u8]` receiver a `&[P::Subpixel]` is not. Without the where clause the call is still an error
+#[test]
+fn where_clause_method_of_a_slice_of_a_projection_beside_impls_for_slices_of_numbers() {
+    let src = |bound: &str| {
+        format!(
+            r#"#![crate_type = "lib"]
+use std::ops::Deref;
+pub trait EncodableLayout {{
+    fn as_bytes(&self) -> &[u8];
+}}
+impl EncodableLayout for [u8] {{
+    fn as_bytes(&self) -> &[u8] {{ self }}
+}}
+impl EncodableLayout for [u16] {{
+    fn as_bytes(&self) -> &[u8] {{ &[] }}
+}}
+pub trait Pixel: Copy {{ type Subpixel: Copy; }}
+#[derive(Clone, Copy)]
+pub struct Luma<T>(T);
+impl Pixel for Luma<u8> {{ type Subpixel = u8; }}
+impl Pixel for Luma<u16> {{ type Subpixel = u16; }}
+pub struct Buffer<P: Pixel, C> {{ data: C, pixel: std::marker::PhantomData<P> }}
+impl<P: Pixel, C: Deref<Target = [P::Subpixel]>> Buffer<P, C> {{
+    pub fn samples(&self) -> &[P::Subpixel] {{ &self.data[..] }}
+}}
+impl<P, C> Buffer<P, C>
+where
+    P: Pixel,
+    {bound}
+    C: Deref<Target = [P::Subpixel]>,
+{{
+    pub fn byte_len(&self) -> usize {{
+        length(self.samples().as_bytes())
+    }}
+}}
+fn length(bytes: &[u8]) -> usize {{ bytes.len() }}
+"#
+        )
+    };
+    let check = |bound: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(&src(bound));
+    let d = check("[P::Subpixel]: EncodableLayout,");
+    assert!(d.is_empty(), "{d:?}");
+    let d = check("");
+    assert!(d.iter().any(|d| d.line == 28), "{d:?}");
+}
+
 /// A constant whose value needs its own is E0391 at the constant, not an endless evaluation
 #[test]
 fn constant_cycles() {
@@ -8445,6 +8625,10 @@ fn dyn_compatibility() {
     assert_eq!(first("trait Super {\n    type G<T>;\n}\ntrait Child: Super {}\nfn f(_: &dyn Child) {}\nfn main() {}\n"), e(5, 14, "Super"), "through a supertrait");
     // (a method that requires `Self: Sized`, and a projection of `Self`, keep it dyn compatible)
     assert_eq!(first("trait A {\n    fn new() -> Self where Self: Sized;\n    type T;\n    fn get(&self) -> Self::T;\n}\nfn f(_: &dyn A<T = u8>) {}\nfn main() {}\n"), None, "exempt");
+    // (a type alias read as what it stands for: one of a projection of `Self` keeps it dyn compatible (proptest's
+    // `fn new_tree(&self, ..) -> NewTree<Self>`), one of `Self` itself does not)
+    assert_eq!(first("trait A {\n    type T;\n    fn get(&self) -> Proj<Self>;\n}\ntype Proj<S> = Option<<S as A>::T>;\nfn f(_: &dyn A<T = u8>) {}\nfn main() {}\n"), None, "alias of a projection");
+    assert_eq!(first("trait A {\n    fn all(&self) -> Own<Self>;\n}\ntype Own<S> = Vec<S>;\nfn f(_: &dyn A) {}\nfn main() {}\n"), e(5, 10, "A"), "alias of Self");
 }
 
 #[test]
@@ -9536,14 +9720,17 @@ fn trait_solver_checks_associated_bounds_of_object_type_arguments() {
     assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("T: Copy")), "{errors:?}");
     assert!(check(&source.replace("call<T>", "call<T: Copy>")).is_empty());
 
-    let source = "trait Accept<T> {}\n\
-        impl Accept<u32> for u16 {}\n\
-        trait Object<T> { type Item: Accept<T>; }\n\
-        fn require<T: ?Sized>() {}\n\
-        fn main() { require::<dyn Object<u32, Item = u16>>(); }\n";
-    assert!(check(source).is_empty());
-    let errors = check(&source.replace("dyn Object<u32", "dyn Object<u8"));
+    // (the bindings' bounds are proven where the parameter asks the object to implement its trait, as rustc has it)
+    let source = |arg: &str, bound: &str| format!("trait Accept<T> {{}}\n\
+        impl Accept<u32> for u16 {{}}\n\
+        trait Object<T> {{ type Item: Accept<T>; }}\n\
+        fn require<T: {bound}?Sized>() {{}}\n\
+        fn main() {{ require::<dyn Object<{arg}, Item = u16>>(); }}\n");
+    assert!(check(&source("u32", "Object<u32> + ")).is_empty());
+    let errors = check(&source("u8", "Object<u8> + "));
     assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("u16: Accept<u8>")), "{errors:?}");
+    // (not where it asks nothing of it: rustc takes `require::<dyn Object<u8, Item = u16>>()` of `T: ?Sized`)
+    assert!(check(&source("u8", "")).is_empty());
 }
 
 #[test]
@@ -14047,6 +14234,32 @@ fn main() {
         assert!(diagnostics.is_empty(), "{edition} {diagnostics:?}");
         let diagnostics = check(unique);
         assert!(diagnostics.iter().any(|d| d.msg.contains("as mutable")), "{edition} {diagnostics:?}");
+    }
+}
+
+/// Before edition 2021 a closure captures the whole `self` of a `&mut self` method: what it gives of a `&'a mut [u8]`
+/// in there is lent by that capture, unlike what it gives of a `&'a [u8]`, which is copied out
+/// (tests/editions/shared_reference_read_through_a_captured_self.rs)
+#[test]
+fn a_2018_closure_gives_no_part_of_a_mut_reference_in_its_capture() {
+    let source = |held: &str, result: &str| {
+        format!(
+            "struct Table<'a> {{ data: &'a {held} }}\n\
+             impl<'a> Table<'a> {{\n\
+             fn at(&mut self, t: Option<usize>) -> Option<{result}> {{\n\
+             t.map(|t| {{ let e = t + 1; &self.data[e] }})\n\
+             }}\n}}\n\
+             fn main() {{}}\n"
+        )
+    };
+    let check = |text: &str| Session::new(Options { edition: 2018, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(&source("[u8]", "&'a u8"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (held, result) in [("mut [u8]", "&u8"), ("mut [u8]", "&'a u8")] {
+        let diagnostics = check(&source(held, result));
+        let [d] = diagnostics.as_slice() else { panic!("{held} {result}: {diagnostics:?}") };
+        assert_eq!((d.line, d.col), (4, 7), "{held} {result}: {}", d.msg);
+        assert!(d.msg.starts_with("closure may outlive the current function, but it borrows `self`"), "{}", d.msg);
     }
 }
 

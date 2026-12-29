@@ -131,6 +131,10 @@ const STR_UNARY: &[&str] = &[
     "into_string", "into_boxed_str",
 ];
 
+/// A slice's methods of `&mut self` and of no other parameter, as values (`.map(<[u8]>::as_mut_ptr)`): closures of a
+/// `&mut [T]`
+const SLICE_MUT_UNARY: &[&str] = &["as_mut_ptr", "iter_mut"];
+
 /// std's OsStr's methods of str's names and of no other parameter, as values (`.map(OsStr::to_os_string)`): see
 /// STR_UNARY (its others, `to_str`, are the prelude's fns)
 const OS_STR_UNARY: &[&str] = &["len", "is_empty", "to_os_string", "to_owned", "is_ascii", "to_ascii_lowercase", "to_ascii_uppercase"];
@@ -441,12 +445,15 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 && let Ok(method) = std::str::from_utf8(tok(end + 3))
                 && (if is_sym(k + 1, b'[') {
                     matches!(method, "to_vec" | "to_owned" | "len" | "is_empty" | "first" | "last" | "iter" | "as_ptr")
+                        || SLICE_MUT_UNARY.contains(&method)
                 } else {
                     STR_UNARY.contains(&method) || method == "to_owned"
                 })
             {
                 let ty = &src[toks[k + 1].1..toks[end - 1].2];
-                repl.push((toks[k].1, toks[end + 3].2, format!("(|__fv: &{ty}| __fv.{method}())")));
+                // (one of `&mut self`, zune-jpeg's `out_bot.map(<[u8]>::as_mut_ptr)`: of a `&mut [T]`)
+                let r = if is_sym(k + 1, b'[') && SLICE_MUT_UNARY.contains(&method) { "&mut " } else { "&" };
+                repl.push((toks[k].1, toks[end + 3].2, format!("(|__fv: {r}{ty}| __fv.{method}())")));
                 k = end + 4;
                 continue;
             }
@@ -787,7 +794,9 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             (t, _) => first_of(t, name).or_else(|| {
                 // (std's enums' one-field variants, `.map(IpAddr::V4)` (ipnet): where the program declares no type of the
                 // name, an enum of unit variants too (`enum Bound { Included, Excluded }`, whose arities are none))
-                matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded"))
+                // (and io's SeekFrom and env's VarError, proptest's `static_map(any::<u64>(), SeekFrom::Start)`)
+                matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded")
+                    | ("SeekFrom", "Start" | "End" | "Current") | ("VarError", "NotUnicode"))
                     .then_some(1)
                     .filter(|_| *std_owners.entry(t.to_owned()).or_insert_with(|| {
                         !ar.iter().any(|a| a.0 == t)
@@ -1016,24 +1025,33 @@ fn bounded_type_param(src: &str, name: &str) -> bool {
 /// Whether src declares a struct, enum or union of the name (word-bounded: `struct Id(u32)`, `enum Id {`)
 /// Whether the program gives a type the name: a struct, enum, union or trait, an alias (`type Vec = Custom;`), a type
 /// parameter (`<Vec>`, `<A, Vec: X>`), or an import of it under the name (`use a::Vec;`, `use a::B as Vec;`), not one
-/// of std's (`use std::borrow::Cow;`). By the tokens, so comments and line breaks between them do not matter
+/// of std's (`use std::borrow::Cow;`, or by way of a crate's own name for it, `use crate::alloc::vec::Vec;` beside an
+/// `extern crate alloc;`, `use lib::std::{vec::Vec, ..};`). By the tokens, so comments and line breaks between them do
+/// not matter
 fn names_own_type(s: &[u8], toks: &[(u8, usize, usize)], name: &str) -> bool {
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
-    // (the `use` item the token at k is in, by its root: None where k is in none, before the item's `;`)
-    let use_root = |k: usize| -> Option<&[u8]> {
-        let mut j = k;
-        while j > 0 && k - j < 64 {
+    // (whether the name at k, imported by a `use` item, is of std's, by the path to it through its enclosing braces,
+    // `use {alloc::{boxed::Box, vec::Vec}, core::cmp};`: None where k is in no `use` item)
+    let use_of_std = |k: usize| -> Option<bool> {
+        let (mut j, mut depth, mut on_path, mut of_std) = (k, 0usize, true, false);
+        while j > 0 && k - j < 256 {
             j -= 1;
             if is_sym(j, b';') {
                 return None;
-            }
-            if toks[j].0 == 0 && tok(j) == b"use" {
-                let mut r = j + 1;
-                while is_sym(r, b':') {
-                    r += 1;
+            } else if is_sym(j, b'}') {
+                depth += 1;
+            } else if is_sym(j, b'{') {
+                on_path |= depth == 0;
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && is_sym(j, b',') {
+                on_path = false;
+            } else if depth == 0 && toks[j].0 == 0 {
+                match tok(j) {
+                    b"use" => return Some(of_std),
+                    b"std" | b"core" | b"alloc" => of_std |= on_path,
+                    _ => {}
                 }
-                return (r < toks.len() && toks[r].0 == 0).then(|| tok(r));
             }
         }
         None
@@ -1045,7 +1063,7 @@ fn names_own_type(s: &[u8], toks: &[(u8, usize, usize)], name: &str) -> bool {
                 || is_sym(k - 1, b',') && (is_sym(k + 1, b'>') || is_sym(k + 1, b':') && !is_sym(k + 2, b':'))
                 || (is_sym(k - 1, b':') || is_sym(k - 1, b'{') || is_sym(k - 1, b','))
                     && (is_sym(k + 1, b';') || is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
-                    && use_root(k).is_some_and(|root| !matches!(root, b"std" | b"core" | b"alloc"))
+                    && use_of_std(k) == Some(false)
         )
     })
 }

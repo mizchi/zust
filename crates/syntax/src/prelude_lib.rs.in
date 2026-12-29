@@ -940,6 +940,53 @@ impl<'a, T> ExactSizeIterator for __ResultIter<'a, T> {
 
 impl<'a, T> FusedIterator for __ResultIter<'a, T> {}
 
+// (std's result::IntoIter, a type of its own beside option's IntoIter, OptIter (proptest implements a trait for both):
+// what `r.into_iter()` gives only in a program that names the type, whose Result::into_iter the prelude's
+// with_result_into_iter rewrites; every other program keeps OptIter)
+pub struct __ResultIntoIter<T> {
+    inner: OptIter<T>,
+}
+
+impl<T> __ResultIntoIter<T> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    pub fn clone(&self) -> __ResultIntoIter<T>
+    where
+        T: Clone,
+    {
+        __ResultIntoIter { inner: self.inner.clone() }
+    }
+}
+
+impl<T> Iterator for __ResultIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.inner.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> DoubleEndedIterator for __ResultIntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+}
+
+impl<T> ExactSizeIterator for __ResultIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T> FusedIterator for __ResultIntoIter<T> {}
+
 impl<T, E> Result<T, E> {
     // (`for x in r`: the value of Ok, or none)
     pub fn iter(&self) -> __ResultIter<'_, T> {
@@ -3249,6 +3296,17 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
         i += 1;
     }
     r
+}
+
+// (std's `[V]::concat` for `V = [T; N]`: `pairs.concat()` of a `Vec<[u8; 2]>`)
+fn __exr_concat_arrays<T: Clone, const N: usize>(parts: &[[T; N]]) -> Vec<T> {
+    let mut joined = Vec::with_capacity(parts.len().checked_mul(N).expect("capacity overflow"));
+    let mut i = 0;
+    while i < parts.len() {
+        joined.extend_from_slice(&parts[i]);
+        i += 1;
+    }
+    joined
 }
 
 // (std's `[V]::join` for `V: Borrow<[T]>`, of a separator `&T` or `&[T]`: `[vec![1], vec![2, 3]].join(&0)`)
@@ -11669,12 +11727,73 @@ impl Iterator for Args {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.v.len() - self.i, Some(self.v.len() - self.i))
+    }
 }
 
 impl Args {
     pub fn len(&self) -> usize {
         self.v.len() - self.i
     }
+}
+
+impl DoubleEndedIterator for Args {
+    fn next_back(&mut self) -> Option<String> {
+        if self.i < self.v.len() { self.v.pop() } else { None }
+    }
+}
+
+impl ExactSizeIterator for Args {
+    fn len(&self) -> usize {
+        self.v.len() - self.i
+    }
+}
+
+// (std::env::ArgsOs, what `env::args_os()` gives: a type of its own beside Args (proptest implements a trait for
+// both). An OsString is a String here)
+pub struct ArgsOs {
+    __ao_inner: Args,
+}
+
+impl Iterator for ArgsOs {
+    type Item = String;
+    fn next(&mut self) -> Option<String> {
+        self.__ao_inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.__ao_inner.size_hint()
+    }
+}
+
+impl ArgsOs {
+    pub fn len(&self) -> usize {
+        self.__ao_inner.v.len() - self.__ao_inner.i
+    }
+}
+
+impl DoubleEndedIterator for ArgsOs {
+    fn next_back(&mut self) -> Option<String> {
+        let a = &mut self.__ao_inner;
+        if a.i < a.v.len() { a.v.pop() } else { None }
+    }
+}
+
+impl ExactSizeIterator for ArgsOs {
+    fn len(&self) -> usize {
+        self.__ao_inner.v.len() - self.__ao_inner.i
+    }
+}
+
+impl Debug for ArgsOs {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let a = &self.__ao_inner;
+        f.debug_struct("\x41rgsOs").field("inner", &&a.v[a.i..]).finish()
+    }
+}
+
+pub fn __exr_env_args_os() -> ArgsOs {
+    ArgsOs { __ao_inner: __exr_env_args() }
 }
 
 pub fn __exr_env_args() -> Args {
@@ -12219,6 +12338,14 @@ impl __CowPath {
         match self {
             Self::Borrowed(path) => PathBuf::from(path),
             Self::Owned(path) => path,
+        }
+    }
+
+    // (`cow.clone()`: a Cow, not the `&str` it derefs to: proptest's `Cow::into_owned(source_path.clone())`)
+    pub fn clone(&self) -> __CowPath {
+        match self {
+            Self::Borrowed(path) => Self::Borrowed(*path),
+            Self::Owned(path) => Self::Owned(path.clone()),
         }
     }
 }
@@ -13897,6 +14024,13 @@ pub struct PathBuf {
     s: String,
 }
 
+impl __StrCloneTarget for PathBuf {
+    fn __clone_from_str(&mut self, source: &str) {
+        self.s.clear();
+        self.s.push_str(source);
+    }
+}
+
 // The prelude lowers Path to str. A user's own Path type must not be used here.
 impl PartialEq<&str> for PathBuf {
     fn eq(&self, other: &&str) -> bool {
@@ -14363,7 +14497,7 @@ pub trait __PathExt {
     fn extension(&self) -> Option<&str>;
     fn parent(&self) -> Option<&str>;
     fn ancestors(&self) -> Ancestors<'_>;
-    fn with_extension(&self, e: &str) -> PathBuf;
+    fn with_extension<S: __AsPathStr>(&self, e: S) -> PathBuf;
     fn with_file_name<S: __AsPathStr>(&self, name: S) -> PathBuf;
     fn to_string_lossy(&self) -> Cow<'_, str>;
     fn to_str(&self) -> Option<&str>;
@@ -14442,7 +14576,7 @@ impl __PathExt for str {
     fn ancestors(&self) -> Ancestors<'_> {
         Ancestors { path: Some(self) }
     }
-    fn with_extension(&self, e: &str) -> PathBuf {
+    fn with_extension<S: __AsPathStr>(&self, e: S) -> PathBuf {
         let mut b = PathBuf { s: String::from(self) };
         b.set_extension(e);
         b
@@ -14656,6 +14790,13 @@ impl Deref for PathBuf {
     type Target = str;
     fn deref(&self) -> &str {
         self.s.as_str()
+    }
+}
+
+// (std's, a PathBuf given where a `&mut Path` is wanted: only for a program that writes one (prelude::select))
+impl DerefMut for PathBuf {
+    fn deref_mut(&mut self) -> &mut str {
+        self.s.as_mut_str()
     }
 }
 
@@ -14911,7 +15052,26 @@ pub fn __vros<K>(key: K) -> Option<OsString> {
     __exr_env_var_os(key)
 }
 
-pub type VarsOs = IntoIter<(OsString, OsString)>;
+// (std::env::VarsOs: a type of its own, not vec's IntoIter (proptest implements a trait for both))
+pub struct VarsOs {
+    __vs_inner: IntoIter<(OsString, OsString)>,
+}
+
+impl Iterator for VarsOs {
+    type Item = (OsString, OsString);
+    fn next(&mut self) -> Option<(OsString, OsString)> {
+        self.__vs_inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.__vs_inner.size_hint()
+    }
+}
+
+impl Debug for VarsOs {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x56arsOs").field("inner", &self.__vs_inner.as_slice()).finish()
+    }
+}
 
 pub fn __vrsos() -> VarsOs {
     let mut entries: Vec<(OsString, OsString)> = Vec::new();
@@ -14938,7 +15098,7 @@ pub fn __vrsos() -> VarsOs {
         }
     }
     __exr_unlock(lock);
-    entries.into_iter()
+    VarsOs { __vs_inner: entries.into_iter() }
 }
 
 // `env::split_paths(&path)`: `:` で区切った PathBuf の列
@@ -16726,6 +16886,13 @@ impl<W: Write> Write for BufWriter<W> {
     }
 }
 
+// (std's `impl<W: Write + Seek> Seek for BufWriter<W>`, which writes its buffer out first: there is none here)
+impl<W: Write + Seek> Seek for BufWriter<W> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64, IoError> {
+        self.w.seek(pos)
+    }
+}
+
 unsafe extern "C" {
     #[link_name = "exit"]
     fn __exr_exit(code: i32);
@@ -18138,6 +18305,13 @@ impl From<String> for Rc<str> {
     }
 }
 
+// (and of a PathBuf, for an `Rc<Path>`, a str's here)
+impl From<PathBuf> for Rc<str> {
+    fn from(path: PathBuf) -> Rc<str> {
+        Rc { p: __rc_str(&path.s) }
+    }
+}
+
 impl<T: Clone> From<&[T]> for Rc<[T]> {
     fn from(s: &[T]) -> Rc<[T]> {
         Rc { p: __rc_slice_clone(s) }
@@ -18170,6 +18344,12 @@ impl From<&str> for Arc<str> {
 impl From<String> for Arc<str> {
     fn from(s: String) -> Arc<str> {
         Arc { p: __rc_str(&s) }
+    }
+}
+
+impl From<PathBuf> for Arc<str> {
+    fn from(path: PathBuf) -> Arc<str> {
+        Arc { p: __rc_str(&path.s) }
     }
 }
 
@@ -30776,6 +30956,132 @@ impl<'a, T> ExactSizeIterator for __LinkedListIter<'a, T> {
 
 impl<'a, T> FusedIterator for __LinkedListIter<'a, T> {}
 
+// (std's linked_list, btree_set and binary_heap IntoIter, types of their own beside VecDeque's DqIntoIter and Vec's
+// IntoIter, which they hold (proptest implements a trait for each): what `into_iter()` gives only in a program that
+// names them, whose collections' into_iter the prelude's with_std_into_iters rewrites; every other program keeps those)
+pub struct __LinkedListIntoIter<T> {
+    inner: DqIntoIter<T>,
+}
+
+impl<T> __LinkedListIntoIter<T> {
+    pub fn len(&self) -> usize {
+        self.inner.d.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+    pub fn clone(&self) -> __LinkedListIntoIter<T>
+    where
+        T: Clone,
+    {
+        __LinkedListIntoIter { inner: DqIntoIter { d: self.inner.d.clone() } }
+    }
+}
+
+impl<T> Iterator for __LinkedListIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for __LinkedListIntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> ExactSizeIterator for __LinkedListIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.d.len()
+    }
+}
+
+impl<T> FusedIterator for __LinkedListIntoIter<T> {}
+
+pub struct __BtSetIntoIter<T> {
+    inner: IntoIter<T>,
+}
+
+impl<T> __BtSetIntoIter<T> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> Iterator for __BtSetIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for __BtSetIntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> ExactSizeIterator for __BtSetIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T> FusedIterator for __BtSetIntoIter<T> {}
+
+pub struct __HeapIntoIter<T> {
+    inner: IntoIter<T>,
+}
+
+impl<T> __HeapIntoIter<T> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+    pub fn clone(&self) -> __HeapIntoIter<T>
+    where
+        T: Clone,
+    {
+        __HeapIntoIter { inner: self.inner.clone() }
+    }
+}
+
+impl<T> Iterator for __HeapIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for __HeapIntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> ExactSizeIterator for __HeapIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T> FusedIterator for __HeapIntoIter<T> {}
+
 impl<T> __FromIter for LinkedList<T> {
     fn __from_iter<I: Iterator>(it: I) -> LinkedList<T> {
         LinkedList { d: VecDeque::__from_iter(it) }
@@ -33563,6 +33869,116 @@ impl Debug for CharEscape {
     }
 }
 
+// (`use core::char::EscapeUnicode;`'s names, and `char::EscapeDebug`'s, written so by then (STD_RENAMES))
+pub type __ChEscDbg_ = CharEscape;
+pub type __ChEscDefalt = CharEscape;
+pub type __ChEscUnicod = CharEscape;
+
+// (char's three escapes as types of their own, for a program that names two of them (proptest implements a trait for
+// each): what the aliases above and char's escape methods give then (the prelude's with_std_into_iters); every other
+// program has CharEscape for all three)
+#[derive(Clone)]
+pub struct __ChEscDbgW {
+    e: CharEscape,
+}
+
+impl Iterator for __ChEscDbgW {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        self.e.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.e.n - self.e.i;
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for __ChEscDbgW {
+    fn len(&self) -> usize {
+        self.e.n - self.e.i
+    }
+}
+
+impl Display for __ChEscDbgW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Display::fmt(&self.e, f)
+    }
+}
+
+impl Debug for __ChEscDbgW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.e, f)
+    }
+}
+
+#[derive(Clone)]
+pub struct __ChEscDefaltW {
+    e: CharEscape,
+}
+
+impl Iterator for __ChEscDefaltW {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        self.e.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.e.n - self.e.i;
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for __ChEscDefaltW {
+    fn len(&self) -> usize {
+        self.e.n - self.e.i
+    }
+}
+
+impl Display for __ChEscDefaltW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Display::fmt(&self.e, f)
+    }
+}
+
+impl Debug for __ChEscDefaltW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.e, f)
+    }
+}
+
+#[derive(Clone)]
+pub struct __ChEscUnicodW {
+    e: CharEscape,
+}
+
+impl Iterator for __ChEscUnicodW {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        self.e.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.e.n - self.e.i;
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for __ChEscUnicodW {
+    fn len(&self) -> usize {
+        self.e.n - self.e.i
+    }
+}
+
+impl Display for __ChEscUnicodW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Display::fmt(&self.e, f)
+    }
+}
+
+impl Debug for __ChEscUnicodW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.e, f)
+    }
+}
+
 fn __exr_char_esc_of<G>(s: &str, kind: u8) -> CharEscape {
     let mut e = CharEscape { kind, buf: ['\0'; 10], n: 0, i: 0 };
     for c in s.chars() {
@@ -33887,6 +34303,19 @@ impl Error for DecodeUtf16Error {
 
 pub fn __core_decode_utf16<I: IntoIterator<Item = u16>>(iter: I) -> DecodeUtf16<I::IntoIter> {
     DecodeUtf16 { __du_iter: iter.into_iter(), __du_buf: None }
+}
+
+// (std's derived Clone and Debug: proptest's `arbitrary!(DecodeUtf16<..>, ..)` needs it Debug)
+impl<I: Clone> Clone for DecodeUtf16<I> {
+    fn clone(&self) -> DecodeUtf16<I> {
+        DecodeUtf16 { __du_iter: self.__du_iter.clone(), __du_buf: self.__du_buf }
+    }
+}
+
+impl<I: Debug> Debug for DecodeUtf16<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x44ecodeUtf16").field("iter", &self.__du_iter).field("buf", &self.__du_buf).finish()
+    }
 }
 
 impl<I: Iterator<Item = u16>> Iterator for DecodeUtf16<I> {
@@ -40365,11 +40794,23 @@ impl String {
     }
 }
 
+pub trait __StrCloneTarget {
+    fn __clone_from_str(&mut self, source: &str);
+}
+
+impl __StrCloneTarget for String {
+    fn __clone_from_str(&mut self, source: &str) {
+        self.clear();
+        self.push_str(source);
+    }
+}
+
 // (str's methods std has that zustc does not build in)
 impl str {
-    pub fn clone_into(&self, target: &mut String) {
-        target.clear();
-        target.push_str(self);
+    // (a `Path`'s too, which the prelude lowers to str: `path.clone_into(&mut self.output_directory)` of a PathBuf,
+    // criterion's)
+    pub fn clone_into<T: __StrCloneTarget>(&self, target: &mut T) {
+        target.__clone_from_str(self);
     }
     pub fn trim_prefix<P: __StrTrimPattern>(&self, prefix: P) -> &str {
         match prefix.__strip_prefix_of(self) {
@@ -40781,13 +41222,13 @@ impl Iterator for Vars {
 
 impl Debug for Vars {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.debug_struct("\x56ars").finish_non_exhaustive()
+        f.debug_struct("\x56ars").field("inner", &self.__vs_inner.as_slice()).finish()
     }
 }
 
 // `env::vars()`: the environment's pairs (std panics on one that is not Unicode; the prelude's are as read)
 pub fn __core_vars() -> Vars {
-    Vars { __vs_inner: __vrsos() }
+    Vars { __vs_inner: __vrsos().__vs_inner }
 }
 
 // `env::home_dir()`: $HOME, or else the user's entry in /etc/passwd (std asks getpwuid_r)
@@ -42089,6 +42530,11 @@ impl<'a, T: Debug> Debug for __ResultIter<'a, T> {
         f.debug_struct("\x49ter").field("inner", &self.inner.v).finish()
     }
 }
+impl<T: Debug> Debug for __ResultIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x49ntoIter").field("inner", &self.inner.v).finish()
+    }
+}
 impl<T: Debug> Debug for __FutReady<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         f.debug_tuple("\x52eady").field(&self.v).finish()
@@ -42824,6 +43270,22 @@ impl<'a, T: Debug, const HEAP: bool> Debug for __SetHeapIter<'a, T, HEAP> {
 impl<T: Debug> Debug for DqIntoIter<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         f.debug_tuple("\x49ntoIter").field(&self.d).finish()
+    }
+}
+// (std's: the list's, and the heap's, elements not taken yet; the set's, them as a field)
+impl<T: Debug> Debug for __LinkedListIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x49ntoIter").field(&self.inner.d).finish()
+    }
+}
+impl<T: Debug> Debug for __BtSetIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x49ntoIter").field("iter", &self.inner.as_slice()).finish()
+    }
+}
+impl<T: Debug> Debug for __HeapIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x49ntoIter").field(&self.inner.as_slice()).finish()
     }
 }
 impl<'a, T: Debug> Debug for __LinkedListIter<'a, T> {
