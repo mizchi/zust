@@ -19601,7 +19601,19 @@ impl Cx<'_> {
             let param_apart = || !ref_self && matches!(pt, Ty::Param(k) if !self.prog.ret_names_param(id, k));
             let ranked_argument = || self.bound_call != 0 && !ref_self && i + skip == 1 && matches!(pt, Ty::Param(_))
                 && matches!(strip_paren(a), Expr::Ref(false, _)) && self.bk_hrtb_argument_apart(id).is_some();
-            let flows = !(top_ref && (matches!(pt, Ty::Ref(..)) || param_apart() || ranked_argument())
+            // (a result that is an associated type of the caller's parameter, with a lifetime in its trait's arguments:
+            // `seed.deserialize(Key { de: &mut *self.de })?` of `V: DeserializeSeed<'de>` gives a `V::Value`, whose `'de`
+            // is none of the argument's)
+            let by_projection = self.bk_on() && self.prog.any_placeholder() && !store_args.contains(&(i + skip))
+                && !self.bk_ret_from(id, i + skip) && !self.bk_param_flows(id, i + skip)
+                && {
+                    let mut known = sol.clone();
+                    if let Ty::Param(k) = pt && let Some(own @ None) = known.get_mut(k as usize) {
+                        *own = self.peek(a);
+                    }
+                    borrowck::borrows_by_projection(self.prog, self.prog.partial_subst(sig0.ret, &known), 0)
+                };
+            let flows = !(top_ref && (matches!(pt, Ty::Ref(..)) || by_projection || param_apart() || ranked_argument())
                 && !self.bk_ret_from(id, i + skip)) || store_args.contains(&(i + skip));
             // (`&mut self` activation or a reference passed as `self` by value needs the original loans at the call)
             let hold = self.bk_on() && (self.bk.hold_args || (ref_self && !top_ref));
@@ -19628,7 +19640,7 @@ impl Cx<'_> {
                 && matches!(self.prog.names[id as usize].rsplit_once("::"),
                     Some(("HashMap" | "BTreeMap", "get" | "get_mut" | "get_key_value" | "__get_by_borrow" | "__get_mut_by_borrow")));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
-                && (lookup_key || iterator_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
+                && (lookup_key || iterator_predicate || by_projection || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
                     && ((!top_ref && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
                         || self.elided_argument_apart(id, &sig0, i + skip, pt)))
                         // A fully described argument's regions can be independent of the result even with an
@@ -22802,9 +22814,12 @@ impl Cx<'_> {
         let result = self.call_fn(f, Some((v, vt)), &args, tf, expected, call_pos);
         if let Some(start) = temps {
             self.bk_call_temps_end(start);
-            // (a result without a reference borrows nothing: `c.as_char()` of `impl AsChar for &char`)
+            // (a result without a reference borrows nothing: `c.as_char()` of `impl AsChar for &char`; and one that is an
+            // associated type of the caller's parameter, `V::Value` with `V: Visitor<'de>`, only what the signature says)
             if let Ok((_, out)) = &result
-                && !borrowck::has_refs(self.prog, *out, 0)
+                && (!borrowck::has_refs(self.prog, *out, 0)
+                    || self.prog.any_placeholder() && borrowck::borrows_by_projection(self.prog, *out, 0)
+                        && (0..=args.len()).all(|i| !self.bk_ret_from(f, i) && !self.bk_param_flows(f, i)))
                 && let Some(frame) = recv_mark.0.checked_sub(1).and_then(|i| self.bk.frames.get_mut(i))
             {
                 frame.truncate(recv_mark.1);

@@ -28985,3 +28985,38 @@ fn a_bounds_fn_beside_a_blanket_impl_that_holds() {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// A value of an associated type of a parameter by a trait with a lifetime, `S::Value` of `S: Seed<'de>`, borrows for
+/// `'de` alone: not what a call that gives it was passed besides (serde_json's)
+#[test]
+fn a_bounds_projection_borrows_for_its_lifetime_alone() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "pub struct Error;\n\
+                 pub trait Der<'de>: Sized { type Error; }\n\
+                 pub trait Seed<'de>: Sized { type Value; fn de<D: Der<'de>>(self, d: D) -> Result<Self::Value, D::Error>; fn text(self, s: &'de [u8]) -> Self::Value; fn any(self, s: &[u8]) -> Self::Value; }\n\
+                 pub struct Dz<'r> { r: &'r [u8], n: u8 }\n\
+                 impl<'r> Dz<'r> { fn step(&mut self) { self.n += 1; } }\n\
+                 impl<'de> Der<'de> for &mut Dz<'de> { type Error = Error; }\n\
+                 pub struct Key<'a, 'r> { de: &'a mut Dz<'r> }\n\
+                 impl<'de, 'a> Der<'de> for Key<'a, 'de> { type Error = Error; }\n\
+                 pub trait By<'de>: Sized { fn by<V: Seed<'de>>(self, v: V) -> Result<V::Value, Error>; }\n\
+                 impl<'de, 'a> By<'de> for &'a mut Dz<'de> { fn by<V: Seed<'de>>(self, v: V) -> Result<V::Value, Error> { v.de(self) } }\n\
+                 fn main() {}\n";
+    for (call, then, wrong) in [
+        ("seed.de(&mut *x.de)", "x.de.step();", ""),
+        ("seed.de(Key { de: &mut *x.de })", "x.de.step();", ""),
+        ("S::de(seed, Key { de: &mut *x.de })", "x.de.step();", ""),
+        ("x.de.by(seed)", "x.de.step();", ""),
+        ("Ok::<_, Error>(seed.text(x.de.r))", "x.de.step();", ""),
+        ("Ok::<_, Error>(seed.any(&own))", "own[0] = 2;", ""),
+        ("Ok::<_, Error>(seed.text(&own))", "x.de.step();", "`own` does not live long enough"),
+    ] {
+        for bind in ["let v = match @ { Ok(v) => v, Err(_) => return };", "let Ok(v) = @ else { return };", "let v = (@, 1u8);"] {
+            let bind = bind.replace('@', call);
+            let source = format!("{table}fn f<'de, S: Seed<'de>>(seed: S, x: Key<'_, 'de>) {{ let mut own = [1u8, 2]; {bind} {then} drop(v); }}\n");
+            let errors = check(&source);
+            let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 12 && errors[0].msg.contains(wrong) };
+            assert!(right, "{source} {errors:?}");
+        }
+    }
+}

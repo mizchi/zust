@@ -1392,6 +1392,21 @@ fn projection_names_lifetime(name: &str) -> bool {
     name.starts_with('<') && name.rsplit_once(">::").is_some_and(|(of, _)| of.contains('\''))
 }
 
+/// Whether all that a value of type t may borrow for is the lifetimes of such associated types (projection_names_lifetime),
+/// `Result<<V as Seed<'de>>::Value, Error>`: what a call that gives one takes is in it only where the signature says so
+#[cold]
+#[inline(never)]
+pub(crate) fn borrows_by_projection(prog: &Program, t: Ty, depth: u32) -> bool {
+    match t {
+        Ty::Struct(s) if prog.is_placeholder(s) => projection_names_lifetime(&prog.structs[s as usize].name),
+        Ty::Struct(s) if depth < 8 && (prog.is_tuple(s) || prog.struct_item.get(prog.base_of(s) as usize).is_some_and(|&item| item >= prog.prelude_from)) && !is_view(prog, s) => {
+            let mut holding = prog.structs[s as usize].args.iter().filter(|&&a| has_refs(prog, a, 0)).peekable();
+            holding.peek().is_some() && holding.all(|&a| borrows_by_projection(prog, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a value of type t may hold a reference (and so a loan)
 pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
     has_refs_with(prog, t, false)
