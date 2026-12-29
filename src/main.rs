@@ -4,12 +4,21 @@
 //!   zustc check <input.rs> [-j N]     type check only (shows all diagnostics; with many fns, splits them across N child processes)
 //!   zustc check --workspace <workspace> [-o dir]   type check every crate of a workspace (no objects)
 
+// Avoid loading libgcc_s on every short-lived invocation. Scope the native
+// library to this binary, including when zustc is also used as a library.
+#[cfg(all(zust_gcc_eh, not(test), not(target_feature = "crt-static")))]
+#[link(name = "gcc_eh", kind = "static")]
+unsafe extern "C" {}
+
 use std::path::PathBuf;
 
 use zustc::session::{Options, Session};
 
 mod stamp;
 mod check_cache;
+mod main_stack;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", any(test, target_env = "musl")))]
+mod small_alloc;
 
 fn usage() -> ! {
     eprintln!(
@@ -76,7 +85,8 @@ fn die(msg: String) -> ! {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut job_flags = Vec::new();
     let mut args = argv.iter().map(String::as_str).peekable();
     let mut o = Options::default();
     let mut input = PathBuf::new();
@@ -84,9 +94,8 @@ fn main() {
     let mut mode = "build";
     // (`check --workspace`: the input is a workspace file, as `zustc build` takes)
     let mut workspace = false;
-    // (Backend: Cranelift by default. minclif with ZUSTC_BACKEND=minclif / --backend=minclif)
-    let mut backend = std::env::var("ZUSTC_BACKEND").unwrap_or_else(|_| "cranelift".to_string());
-    let mut target = String::from(zustc::target::Target::X86_64Linux.triple());
+    let mut backend_flag = None;
+    let mut target = zustc::target::Target::X86_64Linux.triple();
     match args.peek().copied() {
         Some("check") => {
             mode = "check";
@@ -114,12 +123,17 @@ fn main() {
                 let d = args.next().unwrap_or_else(|| usage());
                 o.lib_dirs.push(d.strip_prefix("native=").or_else(|| d.strip_prefix("all=")).unwrap_or(d).into());
             }
-            "-j" => o.jobs = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "-j" => {
+                o.jobs = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
+                if mode == "check" {
+                    job_flags.push(argv.len() - args.len() - 2);
+                }
+            }
             s if s.starts_with("--edition=") => o.edition = edition(&s["--edition=".len()..]),
             "--edition" => o.edition = edition(args.next().unwrap_or_else(|| usage())),
-            s if s.starts_with("--backend=") => backend = s["--backend=".len()..].to_string(),
-            "--target" => target = args.next().unwrap_or_else(|| usage()).to_owned(),
-            s if s.starts_with("--target=") => target = s["--target=".len()..].to_string(),
+            s if s.starts_with("--backend=") => backend_flag = Some(&s["--backend=".len()..]),
+            "--target" => target = args.next().unwrap_or_else(|| usage()),
+            s if s.starts_with("--target=") => target = &s["--target=".len()..],
             s if s.starts_with("--linker=") => o.linker = Some(s["--linker=".len()..].into()),
             // `--cfg name` / `--cfg name="value"` (rustc's form)
             "--cfg" => o.cfgs.push(cfg_arg(args.next().unwrap_or_else(|| usage()))),
@@ -135,16 +149,24 @@ fn main() {
     if input.as_os_str().is_empty() {
         usage();
     }
-    o.target = zustc::target::Target::by_triple(&target).unwrap_or_else(|| {
+    o.target = zustc::target::Target::by_triple(target).unwrap_or_else(|| {
         eprintln!("error: unknown target `{target}` ({})", zustc::target::Target::known());
         std::process::exit(2);
     });
+    // Workspace builds track the environment in their own input log.
+    // SAFETY: argument parsing has not started threads or mutated the environment.
+    let vars = (mode != "workspace" && !(mode == "check" && workspace))
+        .then(|| unsafe { stamp::startup_vars() });
+    // Keep native lookup semantics for duplicate keys and Windows.
+    let env_backend = (backend_flag.is_none() && vars.as_ref().is_none_or(|v| v.backend))
+        .then(|| std::env::var("ZUSTC_BACKEND").ok()).flatten();
+    let mut backend = backend_flag.or(env_backend.as_deref()).unwrap_or("cranelift");
     // (a wasm module: its own backend and writer, no linker)
     if o.target.is_wasm() {
-        backend = "wasm".to_string();
+        backend = "wasm";
         o.module_writer = Some(zustc::wasm_backend::write_module);
     }
-    match backend.as_str() {
+    match backend {
         // (the wasm lowerer only with the wasm writer: `--target wasm32-unknown-unknown`, never alone)
         "wasm" if o.module_writer.is_some() => o.backend = Some(zustc::wasm_backend::compile),
         // (AArch64: Cranelift's AArch64 backend; minclif writes x86-64 alone)
@@ -195,8 +217,7 @@ fn main() {
             Err(e) => die(e),
         }
     }
-    // SAFETY: the CLI has not started any threads or changed the environment.
-    let vars = unsafe { stamp::startup_vars() };
+    let vars = vars.expect("standalone command");
     // rustc infers a standalone crate name from the file stem unless
     // the source supplies its own. Only read the file here on error.
     if let Some(stem) = input.file_stem().and_then(|s| s.to_str())
@@ -207,18 +228,38 @@ fn main() {
         die(format!("invalid character '{c}' in crate name: `{}`", stem.replace('-', "_")));
     }
     if mode == "check" {
-        let cache = if o.no_cache { None } else { check_cache::path(&argv) };
-        let witness = cache.as_ref().and_then(|path| check_cache::Witness::start(&argv, &vars, &input, path));
-        if let (Some(path), Some(w)) = (&cache, &witness) && w.fresh(path) {
-            if o.time {
-                eprintln!("  fresh (unchanged check input)");
-            }
-            return;
+        // Changing parallelism cannot invalidate a successful check.
+        // Remove only parsed options, preserving e.g. a literal "-j"
+        // passed as the directory following -L.
+        for i in job_flags.into_iter().rev() {
+            argv.drain(i..i + 2);
         }
+        let slot = if o.no_cache { None } else { check_cache::slot(&argv) };
+        let (cache, mut witness) = match slot {
+            Some((path, stamp, key)) => {
+                let witness = check_cache::Witness::start(key, &vars, &input, stamp);
+                (Some(path), witness)
+            }
+            None => (None, None),
+        };
+        let source = match cache.as_deref().zip(witness.as_mut()).and_then(|(p, w)| w.probe(&input, p)) {
+            Some(check_cache::Probe::Fresh) => {
+                if o.time {
+                    eprintln!("  fresh (unchanged check input)");
+                }
+                return;
+            }
+            Some(check_cache::Probe::Read(source)) => Some(source),
+            None => None,
+        };
         // (Files of `mod x;` are read too. Diagnostic lines are those of the combined source: as is for a single file)
         // Keep the CLI spelling in loader diagnostics, including module cycles.
         let root = input.to_string_lossy();
-        let (src, mut map) = zustc::srcmap::load_crate_keeping_externs(&input, &root, &o.cfg_with(&o.features)).unwrap_or_else(|e| die(e));
+        let cfg = o.cfg_with(&o.features);
+        let (src, mut map) = match source {
+            Some(text) => zustc::srcmap::load_check_source(&input, &root, &cfg, text),
+            None => zustc::srcmap::load_crate_keeping_externs(&input, &root, &cfg),
+        }.unwrap_or_else(|e| die(e));
         // (`--test`: checked with the harness, as it is built: a crate of tests needs no `main` of its own)
         let src = if o.test {
             let cfg = o.cfg_with(&o.features);
@@ -307,8 +348,8 @@ fn main() {
     let mut sp = output.as_os_str().to_owned();
     sp.push(".stamp");
     let sp = PathBuf::from(sp);
-    let key = stamp::key(&argv, &vars);
-    if !o.no_cache && std::env::var_os("ZUSTC_NO_STAMP").is_none() {
+    let key = stamp::key(&argv, vars.digest);
+    if !o.no_cache && !vars.disabled {
         if stamp::fresh(&sp, &key) {
             if o.time {
                 eprintln!("  fresh (no stamp moved)");
@@ -322,13 +363,7 @@ fn main() {
     let mut cp = output.as_os_str().to_owned();
     cp.push(".cache");
     let cp = PathBuf::from(cp);
-    // A forced stamp miss changes freshness only. It must not change
-    // the compiler or environment identity of a newly written object.
-    let context = if std::env::var_os("ZUSTC_NO_STAMP").is_some() {
-        let mut vars = vars.clone();
-        vars.retain(|(name, _)| name != "ZUSTC_NO_STAMP");
-        stamp::key(&argv, &vars)
-    } else { key.clone() };
+    let context = if vars.disabled { stamp::key(&argv, vars.build_context) } else { key.clone() };
     match s.build_path_cached(&input, "src/main.rs", &output, Some((&cp, &context))) {
         Ok((_, reused)) => {
             if !reused && let Err(e) = s.finish_standalone_build(&cp) {

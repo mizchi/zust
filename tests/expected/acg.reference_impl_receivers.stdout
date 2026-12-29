@@ -1,0 +1,16 @@
+str ab 2 7
+str xyz 7
+str boxed str rc
+slice [1, 2, 3] slice [2, 3] 7
+slice [4, 5] slice [1]
+slice [6] 11
+st St(1) 7
+st St(2) box St(3)
+st St(4)
+st St(5) 21
+i64 2
+32
+i32 8 i32 9 i32 9
+14 57
+["box St(7)", "box St(7)"]
+fn 2 63 fn 2 (7, 7)

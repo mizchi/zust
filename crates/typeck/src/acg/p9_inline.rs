@@ -76,18 +76,24 @@ impl<'p> Cx<'p> {
         }) {
             return Ok(None);
         }
+        // Resolving a lifetime inside an associated type binding (e.g.
+        // Iterator<Item = Word<'a>>) also needs the callee's region state,
+        // even when the trait itself has no lifetime parameters.
+        if matches!(sig.ret, Ty::Box(Ty::Dyn(name)) if name.contains('=') && name.contains('\'')) {
+            return Ok(None);
+        }
         // The callee's region state resolves the trait lifetimes in its result.
         if self.prog.tdb.has_trait_arg_regions && sig.regions.as_deref().is_some_and(|regions| {
             regions.slots.last().is_some_and(|slots| slots.contains(&crate::types::R_DYN_ARGS))
         }) {
             return Ok(None);
         }
-        let (body_id, env, fnptr, path_callback, path_captures, closure_param_bounds) = {
+        let (body_id, env, fnptr, path_callback, path_captures, closure_param_bounds, closure_bound_calls) = {
             let g = self.insts.lock().unwrap();
             let instance = g.get(target);
             if instance.is_some_and(|i| i.once) { return Ok(None); }
             let body = g.body_of(target);
-            (body, g.env(self.prog, target), instance.is_some_and(|i| i.fnptr), g.path_callbacks.contains(&body), g.path_captures.get(&body).cloned().unwrap_or_default(), g.closure_param_bounds.get(&body).cloned())
+            (body, g.env(self.prog, target), instance.is_some_and(|i| i.fnptr), g.path_callbacks.contains(&body), g.path_captures.get(&body).cloned().unwrap_or_default(), g.closure_param_bounds.get(&body).cloned(), g.closure_bound_calls.get(&body).cloned())
         };
         let Some(f) = self.inl.bodies.get(&body_id) else { return Ok(None) };
         // A user callback needs its own cleanup list when invoked from
@@ -109,6 +115,9 @@ impl<'p> Cx<'p> {
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)
         let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
         let (root, base_k) = match self.prog.closures.get(&body_id) {
+            // The closure resolves the item lifetime inferred from its
+            // consumer. The caller's region context cannot do that here.
+            Some(_) if matches!(sig.ret, Ty::Box(Ty::Dyn(name)) if name.contains("'_")) => return Ok(None),
             Some(cd) => {
                 if let Some(Ty::Ptr(_, Ty::Struct(sid))) = sig.params.first() {
                     let sd = &self.prog.structs[*sid as usize];
@@ -134,6 +143,9 @@ impl<'p> Cx<'p> {
         let mut gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
         if let (Some(closure), Some(bounds)) = (self.prog.closures.get(&body_id), closure_param_bounds) {
             add_inferred_closure_params(self.prog, &mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds, &extra);
+        }
+        if root != body_id && let Some(calls) = &closure_bound_calls {
+            self.prog.give_closure_calls(root, calls);
         }
         // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
         let shared_body = flat_adapter.is_none() && projected_body.is_none();

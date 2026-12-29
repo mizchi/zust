@@ -79,8 +79,7 @@ def build_kpis():
     run_measured(build)
     run_measured(build)
     noop = min(instructions(build) for _ in range(3))
-    # (the cache's compiler id is the stat of /proc/self/exe, which under valgrind is valgrind's: a no-op build under it,
-    #  not short-circuited by the stamps, leaves the cache the measured edit build reads as its own)
+    # Warm the content cache under the same profiler, bypassing the stamp shortcut.
     instructions(build, env={"ZUSTC_NO_STAMP": "1"})
     gen(5000, 3, src)
     edit = instructions(build)
@@ -106,9 +105,8 @@ def traits_kpis(n=50):
     build = [ZUSTC, src, "-o", exe]
     run_measured(build)
     check = min(instructions([ZUSTC, "check", "-j", "1", src]) for _ in range(3))
-    # (a build under valgrind does not take the stamps' shortcut, and leaves the cache the edit build reads: without
-    # it, the cache of the build above is another compiler's (the stat of /proc/self/exe is valgrind's), and the edit
-    # build is a whole one, by forked workers. Until 2026-11-29 it was, and its count was one worker's)
+    # Warm the content cache under the same profiler. A full build here would fork
+    # workers and the following edit must measure the work of a single process.
     instructions(build, env={"ZUSTC_NO_STAMP": "1"})
     gen_t(3)
     edit = instructions(build)
@@ -159,9 +157,8 @@ def patterns_kpis(n=4):
 
 def line_edit_kpis():
     """LINE_EDITS' programs, side by side: `check` and a build, each after one of the program as it was and a line added
-    to one of its functions. Every run is under valgrind, as realworld_kpis' (the caches are keyed by the compiler's
-    identity, which under valgrind is valgrind's), with a cache directory of its own: check keeps its cache in the
-    user's"""
+    to one of its functions. Run every step under valgrind with a private cache directory
+    to isolate check results from the user's cache."""
     def program(name):
         (script, *args), head, line = LINE_EDITS[name]
         d = os.path.join(WORK, "line-edits", name)
@@ -190,9 +187,8 @@ def line_edit_kpis():
 def realworld_kpis(app):
     """bench/realworld.py's app (cratebench/realworld/apps/<app>): the instructions of zago in a no-op build (the least
     of 3), a build after a line added to `fn main` (edit-app) and one after a doc comment on a type with derives, on top
-    of it (edit-type). Every build runs under valgrind: zustc keys its caches by the compiler's identity (the stat of
-    /proc/self/exe), which under valgrind is valgrind's, so a build under valgrind after a native one would compile every
-    crate again. The first builds are not counted: a cold one (its forked workers side by side at -j 4; the children it
+    of it (edit-type). Warm up under the same profiler before counting instructions.
+    The two unmeasured builds include a cold one (its forked workers side by side at -j 4; the children it
     starts, rustc for the proc-macro crates among them, run natively), then one at -j 1, which the -j 4 one leaves to do"""
     import realworld as rw
     # (a fixed place: the paths go into the build, and so into the counts)

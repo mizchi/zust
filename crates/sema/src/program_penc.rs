@@ -292,7 +292,7 @@ impl PEnc for FieldPriv {
 
 impl PEnc for FnSig {
     fn penc(&self, w: &mut Vec<u8>) {
-        let FnSig { params, ret, symbol, is_extern, extern_rust, foreign_abi, target_features, naked_win64, async_no_suspend, variadic, is_main, impl_of, has_self, generics, trait_of, has_body, impl_trait, self_ty, export, panic_handler, is_unsafe, is_const, ret_from, regions } = self;
+        let FnSig { params, ret, symbol, is_extern, extern_rust, foreign_abi, target_features, naked_win64, async_no_suspend, variadic, is_main, impl_of, has_self, generics, trait_of, has_body, impl_trait, self_ty, export, panic_handler, is_unsafe, is_const, ret_from, option_tuple_refs, regions } = self;
         PEnc::penc(params, w);
         PEnc::penc(ret, w);
         PEnc::penc(symbol, w);
@@ -316,10 +316,11 @@ impl PEnc for FnSig {
         PEnc::penc(is_unsafe, w);
         PEnc::penc(is_const, w);
         PEnc::penc(ret_from, w);
+        PEnc::penc(option_tuple_refs, w);
         PEnc::penc(regions, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(FnSig { params: PEnc::pdec(r)?, ret: PEnc::pdec(r)?, symbol: PEnc::pdec(r)?, is_extern: PEnc::pdec(r)?, extern_rust: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, target_features: PEnc::pdec(r)?, naked_win64: PEnc::pdec(r)?, async_no_suspend: PEnc::pdec(r)?, variadic: PEnc::pdec(r)?, is_main: PEnc::pdec(r)?, impl_of: PEnc::pdec(r)?, has_self: PEnc::pdec(r)?, generics: PEnc::pdec(r)?, trait_of: PEnc::pdec(r)?, has_body: PEnc::pdec(r)?, impl_trait: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, export: PEnc::pdec(r)?, panic_handler: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)?, is_const: PEnc::pdec(r)?, ret_from: PEnc::pdec(r)?, regions: PEnc::pdec(r)? })
+        Some(FnSig { params: PEnc::pdec(r)?, ret: PEnc::pdec(r)?, symbol: PEnc::pdec(r)?, is_extern: PEnc::pdec(r)?, extern_rust: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, target_features: PEnc::pdec(r)?, naked_win64: PEnc::pdec(r)?, async_no_suspend: PEnc::pdec(r)?, variadic: PEnc::pdec(r)?, is_main: PEnc::pdec(r)?, impl_of: PEnc::pdec(r)?, has_self: PEnc::pdec(r)?, generics: PEnc::pdec(r)?, trait_of: PEnc::pdec(r)?, has_body: PEnc::pdec(r)?, impl_trait: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, export: PEnc::pdec(r)?, panic_handler: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)?, is_const: PEnc::pdec(r)?, ret_from: PEnc::pdec(r)?, option_tuple_refs: PEnc::pdec(r)?, regions: PEnc::pdec(r)? })
     }
 }
 
@@ -364,6 +365,20 @@ impl PEnc for LayoutProjection {
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
         Some(LayoutProjection { subject: PEnc::pdec(r)?, trait_name: PEnc::pdec(r)?, trait_args: PEnc::pdec(r)?, member: PEnc::pdec(r)?, expected: PEnc::pdec(r)? })
+    }
+}
+
+impl PEnc for MethodTraits {
+    fn penc(&self, w: &mut Vec<u8>) {
+        let MethodTraits { namesake, with_arguments, of_reference, by_self, of_pointer } = self;
+        PEnc::penc(namesake, w);
+        PEnc::penc(with_arguments, w);
+        PEnc::penc(of_reference, w);
+        PEnc::penc(by_self, w);
+        PEnc::penc(of_pointer, w);
+    }
+    fn pdec(r: &mut PRd) -> Option<Self> {
+        Some(MethodTraits { namesake: PEnc::pdec(r)?, with_arguments: PEnc::pdec(r)?, of_reference: PEnc::pdec(r)?, by_self: PEnc::pdec(r)?, of_pointer: PEnc::pdec(r)? })
     }
 }
 
@@ -444,7 +459,7 @@ impl PEnc for PrimPicks {
 
 impl PEnc for Program {
     fn penc(&self, w: &mut Vec<u8>) {
-        let Program { track_caller, tracked_extern_sites, names, index, path_strip_prefix, path_to_owned, track_path_values, path_wrapped_returns, path_result_ok, path_option_map, path_params, path_fields, path_returns, os_string_push, os_string_into_vec, os_string_receivers, os_str_receivers, os_string_ext_scopes, os_string_ext_hoists, os_string_ext_item_cols, os_text_returns, std_os_string_alias, std_os_str_alias, sigs, target_feature_lists, item_of, str_ref_impl_headers, assoc_index, assocs_by_name, ref_preds, self_static_any, normalized, fn_preds, static_blankets, hr_outlives, structs, struct_index, cow_os_str_base, os_str_alias_shadowed, cow_slice_base, cow_sized_base, cow_path_base, boxed_path_base, boxed_path_alias_shadowed, variant_names, variant_shadowed, opaque, prelude_from, std_items_from, unwind_safe, assoc_param_fn_bounds, assoc_iter_item_bounds, assoc_future_outputs, overflow_checks, deny_unreachable, variant_binding_levels, variant_binding_key, derived_peq, derived, const_param_tys, struct_defaults, copy_params, adt_trait_bounds, adt_self_bounds, adt_signature_bounds, unsized_params, fn_sized_gens, fn_unsized_gens, impl_sized_gens, fn_maybe_unsized, probe_bounds, probe_mask, probe_siblings, probe_memo, tail_syn, nongeneric_struct_ids, has_mods, has_dyn, field_priv, private_dep_methods, tuple_field_priv, tuple_field_item_lines, trait_clone_fns, multi_trait_methods, scalar_extension_methods, multi_blanket_methods, ambiguous_methods, ambiguous_consts, unbounded_blankets, use_names, float_mod_uses, std_fn_imports, std_fn_globs, io_module_imports, fmt_imports, fmt_write_scopes, fmt_scopes, op_assign_imports, op_imports, index_imports, borrow_imported, any_import_scopes, borrow_mut_scopes, borrow_scopes, borrow_name_scopes, lower_consts, deny_must_use, edition, recursion_limit, target, item_editions, alias_editions, path_lts, deny_unused_alloc, capture_migration_lints, deny_unused_mut, deny_tail_expr_drop_order, allow_overflowing_literals, allow_arithmetic_overflow, use_prefixes, use_leaves, imported_variants, fn_traits, const_trait_impl, const_for, const_try, allow_implicit_autorefs, deny_trivial_casts, cast_lint_dependency_items, deny_late_bound_args, deny_deprecated_safe, deny_future_prelude_collision, future_collision_lints, const_transmute_lints, unnecessary_transmute_lints, unsafe_op_lints, unused_drop_lints, double_ref_lints, noop_method_lints, positional_format_lints, range_gap_lints, range_overlap_lints, future_imports, must_use_fns, must_use_type_items, allow_unused_must_use_items, must_use_traits, prim_mut_methods, primitive_binary_operators, opt, blanket, blanket_all, item_crate, blanket_item_crate, dep_visible, non_exhaustive, blanket_bounds, blanket_selfs, blanket_traits, ref_dispatch, num_trait_methods, bound_inherent_methods, clone_gen, self_consts, trait_const_types, ref_impls_of, user_methods, generic_methods, provided_statics, gat_drops, user_default_names, deref_types, ref_impl_defaults, deep_ref_methods, assoc_bound_traits, prim_picks, unions, unit_structs, reprs, explicit_payload_discr, packed, min_align, repr_c, const_fns, early_std_assert_unchecked, const_generic_fns, const_scalar_fns, const_unit_fns, early_trait_consts, early_record_consts, early_scalar_consts, early_record_constructors, scalar_const_bound_checks, const_fn_tys, const_fn_specializations, const_constructors, const_pointer_layouts, const_callable_fns, callable_impl_bounds, const_callable_obligations, collect_layout_projections, layout_projections, const_callable_traits_ready, early_opaque_results, early_const_fn_items, early_record_methods, early_generic_record_methods, overloads, self_ty_groups, self_ty_group_fns, fn_targs, trait_scopes, hoisted_traits, hoisted_trait_declarations, own_src, own_last_line, own_root_module, disambiguate_numeric_from, trait_import_scopes, deferred_trait_imports, deferred_blanket_imports, trait_import_hoists, trait_import_item_cols, prim_trait_scopes, method_trait_scopes, pin_trait_scopes, ref_trait_scopes, deref_trait_scopes, op_trait_scopes, op_rival_methods, struct_trait_scopes, expanded_struct_trait_source, trait_source_mentions, struct_trait_item_positions, dyn_blanket_trait_scopes, multi_method_trait_scopes, io_trait_scopes, unit_trait_scopes, unit_traits, item_lines, by_last, ref_method_groups, ref_groups, traits, ref_impls, dyn_ref_impls, any_dyn_ref_impl, scalar_ref_impls_cell, ref_impl_pats, slice_impl_pats, dyn_impls, dyn_impls_exact, dyn_impls_lt, fnptr_impls, trait_supers, trait_sized_supers, trait_marker_supers, impl_fn_targs, generic_impl_fn_targs, as_ref_text_targets, text_target_aliases_shadowed, trait_super_args, trait_super_binds, trait_lt_supers, trait_self_outlives, trait_object_defaults, any_immutable_static, alias_lts, alias_fixed_lt, alias_rcodes, trait_ngen, trait_params, trait_const_params, trait_type_defaults, impl_targs, impl_targs_lts, impl_targ_bounds, impls, impls_by_type, impl_selfs, user_traits, impld_traits, targ_traits, targ_traits_key, targ_assoc_names, ref_fns, tdb, deferred_projection_conflicts, trait_decls, deny_bare_trait, static_copy, static_self_consts, const_regions, blanket_consts, assoc_regions, assoc_ty_outlives, assoc_items, early_syn, const_generics, const_values, panic_handler, panic_source, type_name_crate, type_name_owners, type_name_wrappers, type_name_async, consts, anonymous_consts, const_index, const_by_last, const_group, const_groups, const_impls, prim_impls, prim_ref_only, ref_slice_traits, slice_impls, closures, closure_by, closure_of_struct, inst_keys, drop_impls, nonregular_drop, deref_to_seq, deref_mut_of, has_drop, assocs, wide_array_assocs, assoc_bounds, nested_assoc_bounds, assoc_where_unread, gat_declared, opaque_generic, opaque_binds, opaque_return_bounds, opaque_static, opaque_ref_captures, opaque_shown, fn_where_hr, fn_ref_eq_hr, peq, aliases, alias_defaults, alias_const_param_tys, pord, struct_item, adt_regions, member_parts, direct_ref_fields } = self;
+        let Program { track_caller, tracked_extern_sites, names, index, path_strip_prefix, path_to_owned, track_path_values, path_wrapped_returns, path_result_ok, path_option_map, path_params, path_fields, path_returns, os_string_push, os_string_into_vec, os_string_receivers, os_str_receivers, os_string_ext_scopes, os_string_ext_hoists, os_string_ext_item_cols, os_text_returns, std_os_string_alias, std_os_str_alias, sigs, target_feature_lists, item_of, str_ref_impl_headers, assoc_index, assocs_by_name, ref_preds, self_static_any, normalized, fn_preds, static_blankets, hr_outlives, structs, struct_index, cow_os_str_base, os_str_alias_shadowed, cow_slice_base, cow_sized_base, cow_path_base, boxed_path_base, boxed_path_alias_shadowed, variant_names, variant_shadowed, opaque, prelude_from, std_items_from, unwind_safe, assoc_param_fn_bounds, assoc_iter_item_bounds, assoc_future_outputs, overflow_checks, deny_unreachable, variant_binding_levels, variant_binding_key, derived_peq, derived, const_param_tys, struct_defaults, copy_params, adt_trait_bounds, adt_self_bounds, adt_signature_bounds, unsized_params, fn_sized_gens, fn_unsized_gens, impl_sized_gens, fn_maybe_unsized, probe_bounds, probe_mask, probe_siblings, probe_memo, tail_syn, nongeneric_struct_ids, has_mods, has_dyn, field_priv, private_dep_methods, tuple_field_priv, tuple_field_item_lines, hoisted_items, trait_clone_fns, multi_trait_methods, scalar_extension_methods, multi_blanket_methods, ambiguous_methods, ambiguous_consts, unbounded_blankets, use_names, float_mod_uses, std_fn_imports, std_fn_globs, io_module_imports, fmt_imports, fmt_write_scopes, fmt_scopes, op_assign_imports, op_imports, index_imports, borrow_imported, any_import_scopes, borrow_mut_scopes, borrow_scopes, std_trait_scopes, std_trait_scope_names, borrow_name_scopes, lower_consts, deny_must_use, edition, recursion_limit, target, item_editions, alias_editions, path_lts, deny_unused_alloc, capture_migration_lints, deny_unused_mut, deny_tail_expr_drop_order, allow_overflowing_literals, allow_arithmetic_overflow, use_prefixes, use_leaves, imported_variants, fn_traits, const_trait_impl, const_for, const_try, allow_implicit_autorefs, deny_trivial_casts, cast_lint_dependency_items, deny_late_bound_args, deny_deprecated_safe, deny_future_prelude_collision, future_collision_lints, const_transmute_lints, unnecessary_transmute_lints, unsafe_op_lints, unused_drop_lints, double_ref_lints, noop_method_lints, positional_format_lints, range_gap_lints, range_overlap_lints, future_imports, must_use_fns, must_use_type_items, allow_unused_must_use_items, must_use_traits, prim_mut_methods, primitive_binary_operators, opt, blanket, blanket_all, item_crate, blanket_item_crate, dep_visible, non_exhaustive, blanket_bounds, blanket_selfs, blanket_traits, ref_dispatch, num_trait_methods, bound_inherent_methods, clone_gen, self_consts, trait_const_types, param_trait_consts, ref_impls_of, user_methods, generic_methods, gat_drops, user_default_names, deref_types, ref_impl_defaults, deep_ref_methods, ref_self_methods, assoc_bound_traits, prim_picks, unions, unit_structs, reprs, explicit_payload_discr, packed, min_align, repr_c, const_fns, early_std_assert_unchecked, const_generic_fns, const_scalar_fns, const_unit_fns, early_trait_consts, early_record_consts, early_scalar_consts, early_record_constructors, scalar_const_bound_checks, const_fn_tys, const_fn_specializations, const_constructors, const_pointer_layouts, const_callable_fns, callable_impl_bounds, const_callable_obligations, collect_layout_projections, layout_projections, const_callable_traits_ready, early_opaque_results, early_const_fn_items, early_record_methods, early_generic_record_methods, overloads, self_ty_groups, self_ty_group_fns, fn_targs, trait_scopes, hoisted_traits, hoisted_trait_declarations, body_traits, own_src, own_last_line, own_root_module, disambiguate_numeric_from, trait_import_scopes, deferred_trait_imports, deferred_blanket_imports, trait_import_hoists, written_columns, trait_import_item_cols, prim_trait_scopes, method_trait_scopes, pin_trait_scopes, ref_trait_scopes, deref_trait_scopes, op_trait_scopes, op_rival_methods, struct_trait_scopes, expanded_struct_trait_source, trait_source_mentions, struct_trait_item_positions, dyn_blanket_trait_scopes, multi_method_trait_scopes, io_trait_scopes, unit_trait_scopes, unit_traits, item_lines, by_last, ref_method_groups, ref_groups, traits, ref_impls, dyn_ref_impls, any_dyn_ref_impl, scalar_ref_impls_cell, ref_impl_pats, slice_impl_pats, dyn_impls, dyn_impls_exact, dyn_impls_lt, fnptr_impls, trait_supers, trait_sized_supers, trait_marker_supers, impl_fn_targs, generic_impl_fn_targs, as_ref_text_targets, text_target_aliases_shadowed, trait_super_args, trait_super_binds, trait_lt_supers, trait_self_outlives, trait_object_defaults, any_immutable_static, alias_lts, alias_fixed_lt, alias_rcodes, trait_ngen, trait_params, trait_const_params, trait_type_defaults, impl_targs, impl_targs_lts, impl_targ_bounds, impls, impls_by_type, impl_selfs, user_traits, impld_traits, targ_traits, targ_traits_key, targ_assoc_names, ref_fns, tdb, deferred_projection_conflicts, trait_decls, deny_bare_trait, static_copy, static_self_consts, const_regions, blanket_consts, assoc_regions, assoc_ty_outlives, assoc_items, early_syn, const_generics, const_values, panic_handler, panic_source, type_name_crate, type_name_owners, type_name_wrappers, type_name_async, consts, anonymous_consts, const_index, const_by_last, const_group, const_groups, const_impls, prim_impls, prim_ref_only, ref_slice_traits, slice_impls, closures, closure_by, closure_of_struct, inst_keys, drop_impls, nonregular_drop, deref_to_seq, deref_mut_of, has_drop, assocs, wide_array_assocs, assoc_bounds, nested_assoc_bounds, assoc_where_unread, gat_declared, opaque_generic, opaque_binds, opaque_return_bounds, opaque_static, opaque_ref_captures, opaque_shown, fn_where_hr, fn_ref_eq_hr, peq, aliases, alias_defaults, alias_const_param_tys, pord, struct_item, adt_regions, member_parts, direct_ref_fields, const_table, iterator_item_from_self, prim_trait_names, reexported_trait_methods } = self;
         PEnc::penc(track_caller, w);
         PEnc::penc(tracked_extern_sites, w);
         PEnc::penc(names, w);
@@ -527,6 +542,7 @@ impl PEnc for Program {
         PEnc::penc(private_dep_methods, w);
         PEnc::penc(tuple_field_priv, w);
         PEnc::penc(tuple_field_item_lines, w);
+        PEnc::penc(hoisted_items, w);
         PEnc::penc(trait_clone_fns, w);
         PEnc::penc(multi_trait_methods, w);
         PEnc::penc(scalar_extension_methods, w);
@@ -549,6 +565,8 @@ impl PEnc for Program {
         PEnc::penc(any_import_scopes, w);
         PEnc::penc(borrow_mut_scopes, w);
         PEnc::penc(borrow_scopes, w);
+        PEnc::penc(std_trait_scopes, w);
+        PEnc::penc(std_trait_scope_names, w);
         PEnc::penc(borrow_name_scopes, w);
         PEnc::penc(lower_consts, w);
         PEnc::penc(deny_must_use, w);
@@ -610,15 +628,16 @@ impl PEnc for Program {
         PEnc::penc(clone_gen, w);
         PEnc::penc(self_consts, w);
         PEnc::penc(trait_const_types, w);
+        PEnc::penc(param_trait_consts, w);
         PEnc::penc(ref_impls_of, w);
         PEnc::penc(user_methods, w);
         PEnc::penc(generic_methods, w);
-        PEnc::penc(provided_statics, w);
         PEnc::penc(gat_drops, w);
         PEnc::penc(user_default_names, w);
         PEnc::penc(deref_types, w);
         PEnc::penc(ref_impl_defaults, w);
         PEnc::penc(deep_ref_methods, w);
+        PEnc::penc(ref_self_methods, w);
         PEnc::penc(assoc_bound_traits, w);
         PEnc::penc(prim_picks, w);
         PEnc::penc(unions, w);
@@ -659,6 +678,7 @@ impl PEnc for Program {
         PEnc::penc(trait_scopes, w);
         PEnc::penc(hoisted_traits, w);
         PEnc::penc(hoisted_trait_declarations, w);
+        PEnc::penc(body_traits, w);
         PEnc::penc(own_src, w);
         PEnc::penc(own_last_line, w);
         PEnc::penc(own_root_module, w);
@@ -667,6 +687,7 @@ impl PEnc for Program {
         PEnc::penc(deferred_trait_imports, w);
         PEnc::penc(deferred_blanket_imports, w);
         PEnc::penc(trait_import_hoists, w);
+        PEnc::penc(written_columns, w);
         PEnc::penc(trait_import_item_cols, w);
         PEnc::penc(prim_trait_scopes, w);
         PEnc::penc(method_trait_scopes, w);
@@ -794,9 +815,420 @@ impl PEnc for Program {
         PEnc::penc(adt_regions, w);
         PEnc::penc(member_parts, w);
         PEnc::penc(direct_ref_fields, w);
+        PEnc::penc(const_table, w);
+        PEnc::penc(iterator_item_from_self, w);
+        PEnc::penc(prim_trait_names, w);
+        PEnc::penc(reexported_trait_methods, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(Program { track_caller: PEnc::pdec(r)?, tracked_extern_sites: PEnc::pdec(r)?, names: PEnc::pdec(r)?, index: PEnc::pdec(r)?, path_strip_prefix: PEnc::pdec(r)?, path_to_owned: PEnc::pdec(r)?, track_path_values: PEnc::pdec(r)?, path_wrapped_returns: PEnc::pdec(r)?, path_result_ok: PEnc::pdec(r)?, path_option_map: PEnc::pdec(r)?, path_params: PEnc::pdec(r)?, path_fields: PEnc::pdec(r)?, path_returns: PEnc::pdec(r)?, os_string_push: PEnc::pdec(r)?, os_string_into_vec: PEnc::pdec(r)?, os_string_receivers: PEnc::pdec(r)?, os_str_receivers: PEnc::pdec(r)?, os_string_ext_scopes: PEnc::pdec(r)?, os_string_ext_hoists: PEnc::pdec(r)?, os_string_ext_item_cols: PEnc::pdec(r)?, os_text_returns: PEnc::pdec(r)?, std_os_string_alias: PEnc::pdec(r)?, std_os_str_alias: PEnc::pdec(r)?, sigs: PEnc::pdec(r)?, target_feature_lists: PEnc::pdec(r)?, item_of: PEnc::pdec(r)?, str_ref_impl_headers: PEnc::pdec(r)?, assoc_index: PEnc::pdec(r)?, assocs_by_name: PEnc::pdec(r)?, ref_preds: PEnc::pdec(r)?, self_static_any: PEnc::pdec(r)?, normalized: PEnc::pdec(r)?, fn_preds: PEnc::pdec(r)?, static_blankets: PEnc::pdec(r)?, hr_outlives: PEnc::pdec(r)?, structs: PEnc::pdec(r)?, struct_index: PEnc::pdec(r)?, cow_os_str_base: PEnc::pdec(r)?, os_str_alias_shadowed: PEnc::pdec(r)?, cow_slice_base: PEnc::pdec(r)?, cow_sized_base: PEnc::pdec(r)?, cow_path_base: PEnc::pdec(r)?, boxed_path_base: PEnc::pdec(r)?, boxed_path_alias_shadowed: PEnc::pdec(r)?, variant_names: PEnc::pdec(r)?, variant_shadowed: PEnc::pdec(r)?, opaque: PEnc::pdec(r)?, prelude_from: PEnc::pdec(r)?, std_items_from: PEnc::pdec(r)?, unwind_safe: PEnc::pdec(r)?, assoc_param_fn_bounds: PEnc::pdec(r)?, assoc_iter_item_bounds: PEnc::pdec(r)?, assoc_future_outputs: PEnc::pdec(r)?, overflow_checks: PEnc::pdec(r)?, deny_unreachable: PEnc::pdec(r)?, variant_binding_levels: PEnc::pdec(r)?, variant_binding_key: PEnc::pdec(r)?, derived_peq: PEnc::pdec(r)?, derived: PEnc::pdec(r)?, const_param_tys: PEnc::pdec(r)?, struct_defaults: PEnc::pdec(r)?, copy_params: PEnc::pdec(r)?, adt_trait_bounds: PEnc::pdec(r)?, adt_self_bounds: PEnc::pdec(r)?, adt_signature_bounds: PEnc::pdec(r)?, unsized_params: PEnc::pdec(r)?, fn_sized_gens: PEnc::pdec(r)?, fn_unsized_gens: PEnc::pdec(r)?, impl_sized_gens: PEnc::pdec(r)?, fn_maybe_unsized: PEnc::pdec(r)?, probe_bounds: PEnc::pdec(r)?, probe_mask: PEnc::pdec(r)?, probe_siblings: PEnc::pdec(r)?, probe_memo: PEnc::pdec(r)?, tail_syn: PEnc::pdec(r)?, nongeneric_struct_ids: PEnc::pdec(r)?, has_mods: PEnc::pdec(r)?, has_dyn: PEnc::pdec(r)?, field_priv: PEnc::pdec(r)?, private_dep_methods: PEnc::pdec(r)?, tuple_field_priv: PEnc::pdec(r)?, tuple_field_item_lines: PEnc::pdec(r)?, trait_clone_fns: PEnc::pdec(r)?, multi_trait_methods: PEnc::pdec(r)?, scalar_extension_methods: PEnc::pdec(r)?, multi_blanket_methods: PEnc::pdec(r)?, ambiguous_methods: PEnc::pdec(r)?, ambiguous_consts: PEnc::pdec(r)?, unbounded_blankets: PEnc::pdec(r)?, use_names: PEnc::pdec(r)?, float_mod_uses: PEnc::pdec(r)?, std_fn_imports: PEnc::pdec(r)?, std_fn_globs: PEnc::pdec(r)?, io_module_imports: PEnc::pdec(r)?, fmt_imports: PEnc::pdec(r)?, fmt_write_scopes: PEnc::pdec(r)?, fmt_scopes: PEnc::pdec(r)?, op_assign_imports: PEnc::pdec(r)?, op_imports: PEnc::pdec(r)?, index_imports: PEnc::pdec(r)?, borrow_imported: PEnc::pdec(r)?, any_import_scopes: PEnc::pdec(r)?, borrow_mut_scopes: PEnc::pdec(r)?, borrow_scopes: PEnc::pdec(r)?, borrow_name_scopes: PEnc::pdec(r)?, lower_consts: PEnc::pdec(r)?, deny_must_use: PEnc::pdec(r)?, edition: PEnc::pdec(r)?, recursion_limit: PEnc::pdec(r)?, target: PEnc::pdec(r)?, item_editions: PEnc::pdec(r)?, alias_editions: PEnc::pdec(r)?, path_lts: PEnc::pdec(r)?, deny_unused_alloc: PEnc::pdec(r)?, capture_migration_lints: PEnc::pdec(r)?, deny_unused_mut: PEnc::pdec(r)?, deny_tail_expr_drop_order: PEnc::pdec(r)?, allow_overflowing_literals: PEnc::pdec(r)?, allow_arithmetic_overflow: PEnc::pdec(r)?, use_prefixes: PEnc::pdec(r)?, use_leaves: PEnc::pdec(r)?, imported_variants: PEnc::pdec(r)?, fn_traits: PEnc::pdec(r)?, const_trait_impl: PEnc::pdec(r)?, const_for: PEnc::pdec(r)?, const_try: PEnc::pdec(r)?, allow_implicit_autorefs: PEnc::pdec(r)?, deny_trivial_casts: PEnc::pdec(r)?, cast_lint_dependency_items: PEnc::pdec(r)?, deny_late_bound_args: PEnc::pdec(r)?, deny_deprecated_safe: PEnc::pdec(r)?, deny_future_prelude_collision: PEnc::pdec(r)?, future_collision_lints: PEnc::pdec(r)?, const_transmute_lints: PEnc::pdec(r)?, unnecessary_transmute_lints: PEnc::pdec(r)?, unsafe_op_lints: PEnc::pdec(r)?, unused_drop_lints: PEnc::pdec(r)?, double_ref_lints: PEnc::pdec(r)?, noop_method_lints: PEnc::pdec(r)?, positional_format_lints: PEnc::pdec(r)?, range_gap_lints: PEnc::pdec(r)?, range_overlap_lints: PEnc::pdec(r)?, future_imports: PEnc::pdec(r)?, must_use_fns: PEnc::pdec(r)?, must_use_type_items: PEnc::pdec(r)?, allow_unused_must_use_items: PEnc::pdec(r)?, must_use_traits: PEnc::pdec(r)?, prim_mut_methods: PEnc::pdec(r)?, primitive_binary_operators: PEnc::pdec(r)?, opt: PEnc::pdec(r)?, blanket: PEnc::pdec(r)?, blanket_all: PEnc::pdec(r)?, item_crate: PEnc::pdec(r)?, blanket_item_crate: PEnc::pdec(r)?, dep_visible: PEnc::pdec(r)?, non_exhaustive: PEnc::pdec(r)?, blanket_bounds: PEnc::pdec(r)?, blanket_selfs: PEnc::pdec(r)?, blanket_traits: PEnc::pdec(r)?, ref_dispatch: PEnc::pdec(r)?, num_trait_methods: PEnc::pdec(r)?, bound_inherent_methods: PEnc::pdec(r)?, clone_gen: PEnc::pdec(r)?, self_consts: PEnc::pdec(r)?, trait_const_types: PEnc::pdec(r)?, ref_impls_of: PEnc::pdec(r)?, user_methods: PEnc::pdec(r)?, generic_methods: PEnc::pdec(r)?, provided_statics: PEnc::pdec(r)?, gat_drops: PEnc::pdec(r)?, user_default_names: PEnc::pdec(r)?, deref_types: PEnc::pdec(r)?, ref_impl_defaults: PEnc::pdec(r)?, deep_ref_methods: PEnc::pdec(r)?, assoc_bound_traits: PEnc::pdec(r)?, prim_picks: PEnc::pdec(r)?, unions: PEnc::pdec(r)?, unit_structs: PEnc::pdec(r)?, reprs: PEnc::pdec(r)?, explicit_payload_discr: PEnc::pdec(r)?, packed: PEnc::pdec(r)?, min_align: PEnc::pdec(r)?, repr_c: PEnc::pdec(r)?, const_fns: PEnc::pdec(r)?, early_std_assert_unchecked: PEnc::pdec(r)?, const_generic_fns: PEnc::pdec(r)?, const_scalar_fns: PEnc::pdec(r)?, const_unit_fns: PEnc::pdec(r)?, early_trait_consts: PEnc::pdec(r)?, early_record_consts: PEnc::pdec(r)?, early_scalar_consts: PEnc::pdec(r)?, early_record_constructors: PEnc::pdec(r)?, scalar_const_bound_checks: PEnc::pdec(r)?, const_fn_tys: PEnc::pdec(r)?, const_fn_specializations: PEnc::pdec(r)?, const_constructors: PEnc::pdec(r)?, const_pointer_layouts: PEnc::pdec(r)?, const_callable_fns: PEnc::pdec(r)?, callable_impl_bounds: PEnc::pdec(r)?, const_callable_obligations: PEnc::pdec(r)?, collect_layout_projections: PEnc::pdec(r)?, layout_projections: PEnc::pdec(r)?, const_callable_traits_ready: PEnc::pdec(r)?, early_opaque_results: PEnc::pdec(r)?, early_const_fn_items: PEnc::pdec(r)?, early_record_methods: PEnc::pdec(r)?, early_generic_record_methods: PEnc::pdec(r)?, overloads: PEnc::pdec(r)?, self_ty_groups: PEnc::pdec(r)?, self_ty_group_fns: PEnc::pdec(r)?, fn_targs: PEnc::pdec(r)?, trait_scopes: PEnc::pdec(r)?, hoisted_traits: PEnc::pdec(r)?, hoisted_trait_declarations: PEnc::pdec(r)?, own_src: PEnc::pdec(r)?, own_last_line: PEnc::pdec(r)?, own_root_module: PEnc::pdec(r)?, disambiguate_numeric_from: PEnc::pdec(r)?, trait_import_scopes: PEnc::pdec(r)?, deferred_trait_imports: PEnc::pdec(r)?, deferred_blanket_imports: PEnc::pdec(r)?, trait_import_hoists: PEnc::pdec(r)?, trait_import_item_cols: PEnc::pdec(r)?, prim_trait_scopes: PEnc::pdec(r)?, method_trait_scopes: PEnc::pdec(r)?, pin_trait_scopes: PEnc::pdec(r)?, ref_trait_scopes: PEnc::pdec(r)?, deref_trait_scopes: PEnc::pdec(r)?, op_trait_scopes: PEnc::pdec(r)?, op_rival_methods: PEnc::pdec(r)?, struct_trait_scopes: PEnc::pdec(r)?, expanded_struct_trait_source: PEnc::pdec(r)?, trait_source_mentions: PEnc::pdec(r)?, struct_trait_item_positions: PEnc::pdec(r)?, dyn_blanket_trait_scopes: PEnc::pdec(r)?, multi_method_trait_scopes: PEnc::pdec(r)?, io_trait_scopes: PEnc::pdec(r)?, unit_trait_scopes: PEnc::pdec(r)?, unit_traits: PEnc::pdec(r)?, item_lines: PEnc::pdec(r)?, by_last: PEnc::pdec(r)?, ref_method_groups: PEnc::pdec(r)?, ref_groups: PEnc::pdec(r)?, traits: PEnc::pdec(r)?, ref_impls: PEnc::pdec(r)?, dyn_ref_impls: PEnc::pdec(r)?, any_dyn_ref_impl: PEnc::pdec(r)?, scalar_ref_impls_cell: PEnc::pdec(r)?, ref_impl_pats: PEnc::pdec(r)?, slice_impl_pats: PEnc::pdec(r)?, dyn_impls: PEnc::pdec(r)?, dyn_impls_exact: PEnc::pdec(r)?, dyn_impls_lt: PEnc::pdec(r)?, fnptr_impls: PEnc::pdec(r)?, trait_supers: PEnc::pdec(r)?, trait_sized_supers: PEnc::pdec(r)?, trait_marker_supers: PEnc::pdec(r)?, impl_fn_targs: PEnc::pdec(r)?, generic_impl_fn_targs: PEnc::pdec(r)?, as_ref_text_targets: PEnc::pdec(r)?, text_target_aliases_shadowed: PEnc::pdec(r)?, trait_super_args: PEnc::pdec(r)?, trait_super_binds: PEnc::pdec(r)?, trait_lt_supers: PEnc::pdec(r)?, trait_self_outlives: PEnc::pdec(r)?, trait_object_defaults: PEnc::pdec(r)?, any_immutable_static: PEnc::pdec(r)?, alias_lts: PEnc::pdec(r)?, alias_fixed_lt: PEnc::pdec(r)?, alias_rcodes: PEnc::pdec(r)?, trait_ngen: PEnc::pdec(r)?, trait_params: PEnc::pdec(r)?, trait_const_params: PEnc::pdec(r)?, trait_type_defaults: PEnc::pdec(r)?, impl_targs: PEnc::pdec(r)?, impl_targs_lts: PEnc::pdec(r)?, impl_targ_bounds: PEnc::pdec(r)?, impls: PEnc::pdec(r)?, impls_by_type: PEnc::pdec(r)?, impl_selfs: PEnc::pdec(r)?, user_traits: PEnc::pdec(r)?, impld_traits: PEnc::pdec(r)?, targ_traits: PEnc::pdec(r)?, targ_traits_key: PEnc::pdec(r)?, targ_assoc_names: PEnc::pdec(r)?, ref_fns: PEnc::pdec(r)?, tdb: PEnc::pdec(r)?, deferred_projection_conflicts: PEnc::pdec(r)?, trait_decls: PEnc::pdec(r)?, deny_bare_trait: PEnc::pdec(r)?, static_copy: PEnc::pdec(r)?, static_self_consts: PEnc::pdec(r)?, const_regions: PEnc::pdec(r)?, blanket_consts: PEnc::pdec(r)?, assoc_regions: PEnc::pdec(r)?, assoc_ty_outlives: PEnc::pdec(r)?, assoc_items: PEnc::pdec(r)?, early_syn: PEnc::pdec(r)?, const_generics: PEnc::pdec(r)?, const_values: PEnc::pdec(r)?, panic_handler: PEnc::pdec(r)?, panic_source: PEnc::pdec(r)?, type_name_crate: PEnc::pdec(r)?, type_name_owners: PEnc::pdec(r)?, type_name_wrappers: PEnc::pdec(r)?, type_name_async: PEnc::pdec(r)?, consts: PEnc::pdec(r)?, anonymous_consts: PEnc::pdec(r)?, const_index: PEnc::pdec(r)?, const_by_last: PEnc::pdec(r)?, const_group: PEnc::pdec(r)?, const_groups: PEnc::pdec(r)?, const_impls: PEnc::pdec(r)?, prim_impls: PEnc::pdec(r)?, prim_ref_only: PEnc::pdec(r)?, ref_slice_traits: PEnc::pdec(r)?, slice_impls: PEnc::pdec(r)?, closures: PEnc::pdec(r)?, closure_by: PEnc::pdec(r)?, closure_of_struct: PEnc::pdec(r)?, inst_keys: PEnc::pdec(r)?, drop_impls: PEnc::pdec(r)?, nonregular_drop: PEnc::pdec(r)?, deref_to_seq: PEnc::pdec(r)?, deref_mut_of: PEnc::pdec(r)?, has_drop: PEnc::pdec(r)?, assocs: PEnc::pdec(r)?, wide_array_assocs: PEnc::pdec(r)?, assoc_bounds: PEnc::pdec(r)?, nested_assoc_bounds: PEnc::pdec(r)?, assoc_where_unread: PEnc::pdec(r)?, gat_declared: PEnc::pdec(r)?, opaque_generic: PEnc::pdec(r)?, opaque_binds: PEnc::pdec(r)?, opaque_return_bounds: PEnc::pdec(r)?, opaque_static: PEnc::pdec(r)?, opaque_ref_captures: PEnc::pdec(r)?, opaque_shown: PEnc::pdec(r)?, fn_where_hr: PEnc::pdec(r)?, fn_ref_eq_hr: PEnc::pdec(r)?, peq: PEnc::pdec(r)?, aliases: PEnc::pdec(r)?, alias_defaults: PEnc::pdec(r)?, alias_const_param_tys: PEnc::pdec(r)?, pord: PEnc::pdec(r)?, struct_item: PEnc::pdec(r)?, adt_regions: PEnc::pdec(r)?, member_parts: PEnc::pdec(r)?, direct_ref_fields: PEnc::pdec(r)? })
+        #[inline(never)]
+        fn group<T: PEnc>(r: &mut PRd) -> Option<T> { T::pdec(r) }
+        let g0: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g1: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g2: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g3: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g4: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g5: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g6: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g7: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g8: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g9: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g10: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g11: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g12: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g13: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g14: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g15: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g16: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g17: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g18: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g19: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g20: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g21: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g22: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g23: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g24: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g25: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g26: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g27: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g28: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g29: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g30: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g31: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g32: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g33: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g34: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g35: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g36: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g37: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g38: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g39: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g40: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g41: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g42: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g43: (_,_,_,_,_,_,_,_,) = group(r)?;
+        let g44: (_,_,_,_,_,_,_,) = group(r)?;
+        Some(Program {
+            track_caller: g0.0,
+            tracked_extern_sites: g0.1,
+            names: g0.2,
+            index: g0.3,
+            path_strip_prefix: g0.4,
+            path_to_owned: g0.5,
+            track_path_values: g0.6,
+            path_wrapped_returns: g0.7,
+            path_result_ok: g1.0,
+            path_option_map: g1.1,
+            path_params: g1.2,
+            path_fields: g1.3,
+            path_returns: g1.4,
+            os_string_push: g1.5,
+            os_string_into_vec: g1.6,
+            os_string_receivers: g1.7,
+            os_str_receivers: g2.0,
+            os_string_ext_scopes: g2.1,
+            os_string_ext_hoists: g2.2,
+            os_string_ext_item_cols: g2.3,
+            os_text_returns: g2.4,
+            std_os_string_alias: g2.5,
+            std_os_str_alias: g2.6,
+            sigs: g2.7,
+            target_feature_lists: g3.0,
+            item_of: g3.1,
+            str_ref_impl_headers: g3.2,
+            assoc_index: g3.3,
+            assocs_by_name: g3.4,
+            ref_preds: g3.5,
+            self_static_any: g3.6,
+            normalized: g3.7,
+            fn_preds: g4.0,
+            static_blankets: g4.1,
+            hr_outlives: g4.2,
+            structs: g4.3,
+            struct_index: g4.4,
+            cow_os_str_base: g4.5,
+            os_str_alias_shadowed: g4.6,
+            cow_slice_base: g4.7,
+            cow_sized_base: g5.0,
+            cow_path_base: g5.1,
+            boxed_path_base: g5.2,
+            boxed_path_alias_shadowed: g5.3,
+            variant_names: g5.4,
+            variant_shadowed: g5.5,
+            opaque: g5.6,
+            prelude_from: g5.7,
+            std_items_from: g6.0,
+            unwind_safe: g6.1,
+            assoc_param_fn_bounds: g6.2,
+            assoc_iter_item_bounds: g6.3,
+            assoc_future_outputs: g6.4,
+            overflow_checks: g6.5,
+            deny_unreachable: g6.6,
+            variant_binding_levels: g6.7,
+            variant_binding_key: g7.0,
+            derived_peq: g7.1,
+            derived: g7.2,
+            const_param_tys: g7.3,
+            struct_defaults: g7.4,
+            copy_params: g7.5,
+            adt_trait_bounds: g7.6,
+            adt_self_bounds: g7.7,
+            adt_signature_bounds: g8.0,
+            unsized_params: g8.1,
+            fn_sized_gens: g8.2,
+            fn_unsized_gens: g8.3,
+            impl_sized_gens: g8.4,
+            fn_maybe_unsized: g8.5,
+            probe_bounds: g8.6,
+            probe_mask: g8.7,
+            probe_siblings: g9.0,
+            probe_memo: g9.1,
+            tail_syn: g9.2,
+            nongeneric_struct_ids: g9.3,
+            has_mods: g9.4,
+            has_dyn: g9.5,
+            field_priv: g9.6,
+            private_dep_methods: g9.7,
+            tuple_field_priv: g10.0,
+            tuple_field_item_lines: g10.1,
+            hoisted_items: g10.2,
+            trait_clone_fns: g10.3,
+            multi_trait_methods: g10.4,
+            scalar_extension_methods: g10.5,
+            multi_blanket_methods: g10.6,
+            ambiguous_methods: g10.7,
+            ambiguous_consts: g11.0,
+            unbounded_blankets: g11.1,
+            use_names: g11.2,
+            float_mod_uses: g11.3,
+            std_fn_imports: g11.4,
+            std_fn_globs: g11.5,
+            io_module_imports: g11.6,
+            fmt_imports: g11.7,
+            fmt_write_scopes: g12.0,
+            fmt_scopes: g12.1,
+            op_assign_imports: g12.2,
+            op_imports: g12.3,
+            index_imports: g12.4,
+            borrow_imported: g12.5,
+            any_import_scopes: g12.6,
+            borrow_mut_scopes: g12.7,
+            borrow_scopes: g13.0,
+            std_trait_scopes: g13.1,
+            std_trait_scope_names: g13.2,
+            borrow_name_scopes: g13.3,
+            lower_consts: g13.4,
+            deny_must_use: g13.5,
+            edition: g13.6,
+            recursion_limit: g13.7,
+            target: g14.0,
+            item_editions: g14.1,
+            alias_editions: g14.2,
+            path_lts: g14.3,
+            deny_unused_alloc: g14.4,
+            capture_migration_lints: g14.5,
+            deny_unused_mut: g14.6,
+            deny_tail_expr_drop_order: g14.7,
+            allow_overflowing_literals: g15.0,
+            allow_arithmetic_overflow: g15.1,
+            use_prefixes: g15.2,
+            use_leaves: g15.3,
+            imported_variants: g15.4,
+            fn_traits: g15.5,
+            const_trait_impl: g15.6,
+            const_for: g15.7,
+            const_try: g16.0,
+            allow_implicit_autorefs: g16.1,
+            deny_trivial_casts: g16.2,
+            cast_lint_dependency_items: g16.3,
+            deny_late_bound_args: g16.4,
+            deny_deprecated_safe: g16.5,
+            deny_future_prelude_collision: g16.6,
+            future_collision_lints: g16.7,
+            const_transmute_lints: g17.0,
+            unnecessary_transmute_lints: g17.1,
+            unsafe_op_lints: g17.2,
+            unused_drop_lints: g17.3,
+            double_ref_lints: g17.4,
+            noop_method_lints: g17.5,
+            positional_format_lints: g17.6,
+            range_gap_lints: g17.7,
+            range_overlap_lints: g18.0,
+            future_imports: g18.1,
+            must_use_fns: g18.2,
+            must_use_type_items: g18.3,
+            allow_unused_must_use_items: g18.4,
+            must_use_traits: g18.5,
+            prim_mut_methods: g18.6,
+            primitive_binary_operators: g18.7,
+            opt: g19.0,
+            blanket: g19.1,
+            blanket_all: g19.2,
+            item_crate: g19.3,
+            blanket_item_crate: g19.4,
+            dep_visible: g19.5,
+            non_exhaustive: g19.6,
+            blanket_bounds: g19.7,
+            blanket_selfs: g20.0,
+            blanket_traits: g20.1,
+            ref_dispatch: g20.2,
+            num_trait_methods: g20.3,
+            bound_inherent_methods: g20.4,
+            clone_gen: g20.5,
+            self_consts: g20.6,
+            trait_const_types: g20.7,
+            param_trait_consts: g21.0,
+            ref_impls_of: g21.1,
+            user_methods: g21.2,
+            generic_methods: g21.3,
+            gat_drops: g21.4,
+            user_default_names: g21.5,
+            deref_types: g21.6,
+            ref_impl_defaults: g21.7,
+            deep_ref_methods: g22.0,
+            ref_self_methods: g22.1,
+            assoc_bound_traits: g22.2,
+            prim_picks: g22.3,
+            unions: g22.4,
+            unit_structs: g22.5,
+            reprs: g22.6,
+            explicit_payload_discr: g22.7,
+            packed: g23.0,
+            min_align: g23.1,
+            repr_c: g23.2,
+            const_fns: g23.3,
+            early_std_assert_unchecked: g23.4,
+            const_generic_fns: g23.5,
+            const_scalar_fns: g23.6,
+            const_unit_fns: g23.7,
+            early_trait_consts: g24.0,
+            early_record_consts: g24.1,
+            early_scalar_consts: g24.2,
+            early_record_constructors: g24.3,
+            scalar_const_bound_checks: g24.4,
+            const_fn_tys: g24.5,
+            const_fn_specializations: g24.6,
+            const_constructors: g24.7,
+            const_pointer_layouts: g25.0,
+            const_callable_fns: g25.1,
+            callable_impl_bounds: g25.2,
+            const_callable_obligations: g25.3,
+            collect_layout_projections: g25.4,
+            layout_projections: g25.5,
+            const_callable_traits_ready: g25.6,
+            early_opaque_results: g25.7,
+            early_const_fn_items: g26.0,
+            early_record_methods: g26.1,
+            early_generic_record_methods: g26.2,
+            overloads: g26.3,
+            self_ty_groups: g26.4,
+            self_ty_group_fns: g26.5,
+            fn_targs: g26.6,
+            trait_scopes: g26.7,
+            hoisted_traits: g27.0,
+            hoisted_trait_declarations: g27.1,
+            body_traits: g27.2,
+            own_src: g27.3,
+            own_last_line: g27.4,
+            own_root_module: g27.5,
+            disambiguate_numeric_from: g27.6,
+            trait_import_scopes: g27.7,
+            deferred_trait_imports: g28.0,
+            deferred_blanket_imports: g28.1,
+            trait_import_hoists: g28.2,
+            written_columns: g28.3,
+            trait_import_item_cols: g28.4,
+            prim_trait_scopes: g28.5,
+            method_trait_scopes: g28.6,
+            pin_trait_scopes: g28.7,
+            ref_trait_scopes: g29.0,
+            deref_trait_scopes: g29.1,
+            op_trait_scopes: g29.2,
+            op_rival_methods: g29.3,
+            struct_trait_scopes: g29.4,
+            expanded_struct_trait_source: g29.5,
+            trait_source_mentions: g29.6,
+            struct_trait_item_positions: g29.7,
+            dyn_blanket_trait_scopes: g30.0,
+            multi_method_trait_scopes: g30.1,
+            io_trait_scopes: g30.2,
+            unit_trait_scopes: g30.3,
+            unit_traits: g30.4,
+            item_lines: g30.5,
+            by_last: g30.6,
+            ref_method_groups: g30.7,
+            ref_groups: g31.0,
+            traits: g31.1,
+            ref_impls: g31.2,
+            dyn_ref_impls: g31.3,
+            any_dyn_ref_impl: g31.4,
+            scalar_ref_impls_cell: g31.5,
+            ref_impl_pats: g31.6,
+            slice_impl_pats: g31.7,
+            dyn_impls: g32.0,
+            dyn_impls_exact: g32.1,
+            dyn_impls_lt: g32.2,
+            fnptr_impls: g32.3,
+            trait_supers: g32.4,
+            trait_sized_supers: g32.5,
+            trait_marker_supers: g32.6,
+            impl_fn_targs: g32.7,
+            generic_impl_fn_targs: g33.0,
+            as_ref_text_targets: g33.1,
+            text_target_aliases_shadowed: g33.2,
+            trait_super_args: g33.3,
+            trait_super_binds: g33.4,
+            trait_lt_supers: g33.5,
+            trait_self_outlives: g33.6,
+            trait_object_defaults: g33.7,
+            any_immutable_static: g34.0,
+            alias_lts: g34.1,
+            alias_fixed_lt: g34.2,
+            alias_rcodes: g34.3,
+            trait_ngen: g34.4,
+            trait_params: g34.5,
+            trait_const_params: g34.6,
+            trait_type_defaults: g34.7,
+            impl_targs: g35.0,
+            impl_targs_lts: g35.1,
+            impl_targ_bounds: g35.2,
+            impls: g35.3,
+            impls_by_type: g35.4,
+            impl_selfs: g35.5,
+            user_traits: g35.6,
+            impld_traits: g35.7,
+            targ_traits: g36.0,
+            targ_traits_key: g36.1,
+            targ_assoc_names: g36.2,
+            ref_fns: g36.3,
+            tdb: g36.4,
+            deferred_projection_conflicts: g36.5,
+            trait_decls: g36.6,
+            deny_bare_trait: g36.7,
+            static_copy: g37.0,
+            static_self_consts: g37.1,
+            const_regions: g37.2,
+            blanket_consts: g37.3,
+            assoc_regions: g37.4,
+            assoc_ty_outlives: g37.5,
+            assoc_items: g37.6,
+            early_syn: g37.7,
+            const_generics: g38.0,
+            const_values: g38.1,
+            panic_handler: g38.2,
+            panic_source: g38.3,
+            type_name_crate: g38.4,
+            type_name_owners: g38.5,
+            type_name_wrappers: g38.6,
+            type_name_async: g38.7,
+            consts: g39.0,
+            anonymous_consts: g39.1,
+            const_index: g39.2,
+            const_by_last: g39.3,
+            const_group: g39.4,
+            const_groups: g39.5,
+            const_impls: g39.6,
+            prim_impls: g39.7,
+            prim_ref_only: g40.0,
+            ref_slice_traits: g40.1,
+            slice_impls: g40.2,
+            closures: g40.3,
+            closure_by: g40.4,
+            closure_of_struct: g40.5,
+            inst_keys: g40.6,
+            drop_impls: g40.7,
+            nonregular_drop: g41.0,
+            deref_to_seq: g41.1,
+            deref_mut_of: g41.2,
+            has_drop: g41.3,
+            assocs: g41.4,
+            wide_array_assocs: g41.5,
+            assoc_bounds: g41.6,
+            nested_assoc_bounds: g41.7,
+            assoc_where_unread: g42.0,
+            gat_declared: g42.1,
+            opaque_generic: g42.2,
+            opaque_binds: g42.3,
+            opaque_return_bounds: g42.4,
+            opaque_static: g42.5,
+            opaque_ref_captures: g42.6,
+            opaque_shown: g42.7,
+            fn_where_hr: g43.0,
+            fn_ref_eq_hr: g43.1,
+            peq: g43.2,
+            aliases: g43.3,
+            alias_defaults: g43.4,
+            alias_const_param_tys: g43.5,
+            pord: g43.6,
+            struct_item: g43.7,
+            adt_regions: g44.0,
+            member_parts: g44.1,
+            direct_ref_fields: g44.2,
+            const_table: g44.3,
+            iterator_item_from_self: g44.4,
+            prim_trait_names: g44.5,
+            reexported_trait_methods: g44.6,
+        })
     }
 }
 
@@ -812,6 +1244,18 @@ impl PEnc for RefImplFn {
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
         Some(RefImplFn { tr: PEnc::pdec(r)?, mutable: PEnc::pdec(r)?, f: PEnc::pdec(r)?, recv: PEnc::pdec(r)?, bounds: PEnc::pdec(r)?, blanket: PEnc::pdec(r)? })
+    }
+}
+
+impl PEnc for RefSelfTrait {
+    fn penc(&self, w: &mut Vec<u8>) {
+        let RefSelfTrait { name, by_ref, own } = self;
+        PEnc::penc(name, w);
+        PEnc::penc(by_ref, w);
+        PEnc::penc(own, w);
+    }
+    fn pdec(r: &mut PRd) -> Option<Self> {
+        Some(RefSelfTrait { name: PEnc::pdec(r)?, by_ref: PEnc::pdec(r)?, own: PEnc::pdec(r)? })
     }
 }
 

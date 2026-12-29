@@ -2,6 +2,50 @@
 use zustc::{Options, Session};
 
 #[test]
+fn borrowed_slice_result_allows_argument_coercion_but_a_cast_keeps_the_source_element_type() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = include_str!("acg/borrowed_slice_result.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let cast = source.replace("show(single(&x));", "show(single(&x) as &[Node]);");
+    let ds = check(&cast);
+    assert!(ds.iter().any(|d| d.msg.contains("&[Node]") && d.msg.contains("&[Wrap]")), "{ds:?}");
+}
+
+#[test]
+fn peeked_shared_item_outlives_the_iterator_slot() {
+    let check = |iter: &str, body: &str| {
+        let src = format!(r#"
+            enum Token {{ Punct(u8), End }}
+            impl Token {{ fn is_punct(&self) -> bool {{ matches!(self, Self::Punct(_)) }} }}
+            fn main() {{
+                let mut tokens = vec![Token::Punct(42), Token::End];
+                let mut it = tokens.{iter}().peekable();
+                {body}
+            }}
+        "#);
+        Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(&src)
+    };
+    let matched = "match it.peek() { Some(Token::Punct(p)) => { it.next(); println!(\"{}\", p); }, _ => {} }";
+    for body in [
+        matched,
+        "if let Some(Token::Punct(p)) = it.peek() { it.next(); println!(\"{}\", p); }",
+        "let Some(Token::Punct(p)) = it.peek() else { return }; it.next(); println!(\"{}\", p);",
+    ] {
+        let ds = check("iter", body);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for iter in ["into_iter", "iter_mut"] {
+        let ds = check(iter, matched);
+        assert!(ds.iter().any(|d| d.msg.contains("borrow")), "{ds:?}");
+    }
+    let ds = check("iter", "if let Some(all) = it.peek() { it.next(); println!(\"{}\", all.is_punct()); }");
+    assert!(ds.iter().any(|d| d.msg.contains("borrow")), "{ds:?}");
+    let ds = check("iter", &matched.replace("it.next();", "tokens.clear();"));
+    assert!(ds.iter().any(|d| d.msg.contains("borrow")), "{ds:?}");
+}
+
+#[test]
 fn iterator_borrow_bounds_preserve_distinct_query_types() {
     let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
     let source = include_str!("acg/borrowed_series.rs");
@@ -586,6 +630,25 @@ fn main() {
 "#;
     let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn callable_const_parameters_cannot_capture_late_bound_references() {
+    let source = r#"
+#![allow(coherence_leak_check)]
+trait Describe { const KIND: u32; }
+impl<A> Describe for dyn Fn(A) { const KIND: u32 = 1; }
+impl<A> Describe for dyn Fn(&A) { const KIND: u32 = 2; }
+fn kind<T: Describe + ?Sized>() -> u32 { T::KIND }
+fn main() { let _ = kind::<dyn Fn(&&'static i32)>(); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for arg in ["&&i32", "&'static &i32", "&mut i32"] {
+        let diagnostics = check(&source.replace("&&'static i32", arg));
+        assert!(!diagnostics.is_empty(), "{arg}");
+    }
 }
 
 #[test]
@@ -1604,6 +1667,24 @@ fn callable_object_arguments_preserve_the_whole_signature() {
 }
 
 #[test]
+fn iterator_callbacks_check_projected_object_signatures() {
+    let source = r#"
+struct Entry(u32);
+fn visit(items: &[Entry], f: &mut dyn FnMut(&Entry)) {
+    items.iter().for_each(f);
+}
+fn main() {}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for wrong in ["&dyn FnMut(&Entry)", "&mut dyn FnMut(&u8)", "&mut dyn FnMut(&Entry) -> bool"] {
+        let invalid = source.replace("&mut dyn FnMut(&Entry)", wrong);
+        assert!(!check(&invalid).is_empty(), "accepted {wrong}");
+    }
+}
+
+#[test]
 fn callable_blankets_require_unique_applicable_impl() {
     let source = include_str!("acg/callable_blanket_methods.rs")
         .replace("Fut: Future", "Fut: ToString");
@@ -1752,6 +1833,21 @@ fn main() {}
     }
     let diagnostics = check("fn main() { let p = Box::pin([1u8]); let mut it = p.iter(); drop(p); let _ = it.next(); }");
     assert!(format!("{diagnostics:?}").contains("cannot move out"), "{diagnostics:?}");
+}
+
+#[test]
+fn unchecked_string_ranges_require_unsafe_and_mutable_access() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(include_str!("acg/str_unchecked_index.rs"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for method in ["get_unchecked", "get_unchecked_mut"] {
+        let source = format!(r#"fn main() {{ let mut text = String::from("abc"); let _ = text.{method}(..); }}"#);
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0133")), "{diagnostics:?}");
+    }
+    let immutable = r#"fn main() { let text = String::from("abc"); let _ = unsafe { text.get_unchecked_mut(..) }; }"#;
+    let diagnostics = session.check(immutable);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot borrow `text` as mutable")), "{diagnostics:?}");
 }
 
 #[test]
@@ -2119,6 +2215,48 @@ fn main() {}
 }
 
 #[test]
+fn default_associated_function_can_use_a_unique_concrete_owner() {
+    let src = r#"
+trait ByteVec {
+    fn length(x: &[u8]) -> usize { x.len() }
+}
+impl ByteVec for Vec<u8> {}
+fn main() { assert_eq!(Vec::length(b"abc"), 3); }
+"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    for ok in [src.to_string(), src.replace("Vec::", "Vec::<u8>::"), src.replace("Vec::", "<Vec<u8> as ByteVec>::")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ok}\n{ds:?}");
+    }
+    for bad in [
+        src.replace("Vec::", "Vec::<i32>::"),
+        src.replace("fn main", "impl ByteVec for Vec<u16> {}\nfn main"),
+        src.replace("impl ByteVec for Vec<u8>", "impl<T> ByteVec for Vec<T>"),
+    ] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("length") || d.msg.contains("infer")), "{bad}\n{ds:?}");
+    }
+}
+
+#[test]
+fn placeholder_preserves_concrete_arguments_of_a_generic_impl() {
+    let source = r#"struct Register;
+struct Mark<T>(T);
+trait FromFn<F, Output> { fn new(f: F) -> Self; }
+impl<F: FnOnce() -> T, T> FromFn<F, Mark<T>> for Register {
+    fn new(_: F) -> Self { Register }
+}
+fn main() { let _ = <Register as FromFn<_, Mark<RETURN>>>::new(|| true); }"#;
+    let check = |ty| Session::new(Options::default()).check(&source.replace("RETURN", ty));
+    for ty in ["bool", "_"] {
+        let errors = check(ty);
+        assert!(errors.is_empty(), "{ty}: {errors:?}");
+    }
+    let errors = check("u16");
+    assert!(errors.iter().any(|e| e.msg.contains("expected `u16`, found `bool`")), "{errors:?}");
+}
+
+#[test]
 fn default_method_requires_an_impl_for_its_inferred_trait_arguments() {
     let source = r#"trait Choose<T> { fn choose<M>(&self, value: T, _marker: M) -> T { value } }
 struct Choice;
@@ -2275,6 +2413,28 @@ fn main() {}
     let erased = source.replace("struct Subject;", "type Ignore<'a> = (); struct Subject;")
         .replace("dyn std::fmt::Debug + 'a", "dyn Fn(Ignore<'a>)");
     let errors = check(&erased);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn repeated_trait_where_bounds_still_check_each_callers_requirements() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+trait Marker {}
+trait ViewWithReferenceBound where for<'a> &'a Self: Marker {}
+trait ViewWithReferenceBoundExtra {}
+fn unrelated<T: ViewWithReferenceBoundExtra>() {}
+fn first<T: ViewWithReferenceBound>() where for<'a> &'a T: Marker {}
+fn second<U: ViewWithReferenceBound>() {}
+fn main() {}
+"#;
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains("U: Marker")), "{errors:?}");
+    let complete = src.replace("fn second<U: ViewWithReferenceBound>()", "fn second<U: ViewWithReferenceBound>() where for<'a> &'a U: Marker");
+    let errors = check(&complete);
+    assert!(errors.is_empty(), "{errors:?}");
+    let generic = src.replace("trait Marker {}", "trait Marker {} impl<T: ?Sized> Marker for &T {}");
+    let errors = check(&generic);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -2933,6 +3093,21 @@ fn main() {
     for bad in [src.replace("use arena::Alloc;", ""), src.replace("Alloc for &B", "Alloc for &mut B")] {
         let ds = check(&bad);
         assert!(ds.iter().any(|d| d.msg.contains("E0624")), "{ds:?}");
+    }
+}
+
+#[test]
+fn index_operators_ignore_unrelated_method_names_in_other_modules() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = include_str!("acg/index_operator_scope.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for (expr, call) in [("rows[id] = 42", "*rows.index_mut(id) = 42"), ("rows[id], 42", "*rows.index(id), 42")] {
+        let method = source.replace(expr, call);
+        let ds = check(&method);
+        assert!(ds.iter().any(|d| d.msg.contains("E0599")), "{ds:?}");
+        let ds = check(&format!("use std::ops::{{Index, IndexMut}};\n{method}"));
+        assert!(ds.is_empty(), "{ds:?}");
     }
 }
 
@@ -3836,6 +4011,156 @@ fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
 }
 
 #[test]
+fn callbacks_can_copy_fields_but_keep_borrows_of_the_cursor() {
+    let source = include_str!("acg/copied_cursor_field.rs");
+    let pair = source.replace("Option<Row<'a>>", "Option<(&'a str, u8)>")
+        .replace("Row { name, code: entry.meta.code }", "(name, entry.meta.code)")
+        .replace("row.name, row.code", "row.0, row.1");
+    let borrowed = source.replace("name: &'a str, code: u8", "name: &'a str, code: u8, extra: &'a u8")
+        .replace("Option<Row<'a>>", "Option<Row<'_>>")
+        .replace("code: entry.meta.code", "code: entry.meta.code, extra: &entry.count");
+    let deferred = source.replace("let out = entry.name.take().map(|name| Row { name, code: entry.meta.code });",
+        "let read = |name| Row { name, code: entry.count };")
+        .replace("\n        out", "\n        Some(read(\"deferred\"))");
+    for edition in [2018, 2021] {
+        let check = |s: &str| Session::new(Options { jobs: 1, edition, ..Options::default() }).check(s);
+        for s in [source, &pair] {
+            let ds = check(s);
+            assert!(ds.is_empty(), "edition {edition}: {ds:?}");
+        }
+        // Before disjoint capture, borrowing a field from the callback
+        // can already fail because the entire cursor would escape.
+        let ds = check(&borrowed);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506") || edition == 2018 && d.msg.contains("E0373")),
+            "edition {edition}: {ds:?}");
+        let ds = check(&deferred);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506")), "edition {edition}: {ds:?}");
+    }
+}
+
+#[test]
+fn owned_generic_results_keep_loans_inside_the_argument() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/owned_generic_result.rs");
+    let shared = source.replace("&mut ", "&");
+    for src in [source, shared.as_str()] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for call in ["take(p)", "let out = take(p); out"] {
+        let leak = "struct Out<T>(T);
+            fn take<T: Clone>(p: &mut T) -> Out<T> { Out(p.clone()) }
+            fn bad<'a>() -> Out<&'a str> {
+                let owner = String::from(\"ok\");
+                let p = &mut owner.as_str();
+                CALL
+            }
+            fn main() { println!(\"{}\", bad().0); }".replace("CALL", call);
+        for src in [&leak, &leak.replace("&mut ", "&")] {
+            let ds = check(src);
+            assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("owner")), "{ds:?}");
+        }
+    }
+    let ds = check("struct View<'a, T>(&'a T);
+        fn view<T>(p: &mut T) -> View<'_, T> { View(p) }
+        fn main() { let mut x = 5; let p = &mut x; let v = view(p); x = 9; println!(\"{}\", v.0); }");
+    assert!(ds.iter().any(|d| d.msg.contains("E0506")), "{ds:?}");
+}
+
+#[test]
+fn owned_method_results_preserve_referent_borrows() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/owned_method_projection.rs");
+    let plain = source.replace("R: Reader, O = <R as Reader>::Offset>(R, O)", "R: Reader>(R)")
+        .replace("self.0.clone(), self.0.offset()", "self.0.clone()");
+    for src in [source, plain.as_str()] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{ds:?}");
+        let leak = src.replace("read<R: Clone + Reader>(mut cursor: Cursor<R>) -> Result<Option<R>, ()> {",
+            "read<'a>() -> Result<Option<&'a str>, ()> { let local = String::new(); let mut cursor = Cursor(local.as_str());")
+            .replace("read(Cursor(text.as_str()))", "read()");
+        let ds = check(&leak);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{ds:?}");
+    }
+    let ds = check("struct Holder<T>(T);
+        struct View<'a, T>(&'a T);
+        impl<T> Holder<T> { fn view(&self) -> View<'_, T> { View(&self.0) } }
+        fn leak<'a, T>(h: Holder<T>) -> View<'a, T> { let r = &h; r.view() }
+        fn main() { let _ = leak(Holder(42)); }");
+    assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{ds:?}");
+}
+
+#[test]
+fn rwlock_guards_keep_the_generic_receiver_borrowed() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let read = "use std::sync::{RwLock, RwLockReadGuard};
+    struct Holder<T>(RwLock<T>);
+    impl<T> Holder<T> {
+        fn view(&self) -> RwLockReadGuard<'_, T> { self.0.read().unwrap() }
+    }
+    fn main() {
+        let mut h = Holder(RwLock::new(12));
+        let guard = h.view();
+        h = Holder(RwLock::new(34));
+        assert_eq!(*guard, 12);
+        drop(h);
+    }";
+    let write = read.replace("ReadGuard", "WriteGuard").replace(".read()", ".write()");
+    for src in [read, write.as_str()] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506")), "{ds:?}");
+        let ok = src.replace("h = Holder(RwLock::new(34));", "drop(guard); h = Holder(RwLock::new(34));")
+            .replace("assert_eq!(*guard, 12);", "");
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn owned_generic_results_keep_loans_in_the_referent() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for result in ["parse(r)", "parse(&x)", "let u = parse(r); u", "let u = parse(&x); u"] {
+        for data in ["input", "s.as_str()"] {
+            let src = format!("struct Source<R> {{ data: R }}
+                struct Units<R> {{ field: R }}
+                fn parse<R: Copy>(s: &Source<R>) -> Units<R> {{ Units {{ field: s.data }} }}
+                fn read<'a>(input: &'a str, s: String) -> Units<&'a str> {{
+                    let x = Source {{ data: {data} }};
+                    let r = &x;
+                    {result}
+                }}
+                fn main() {{ let _ = read(\"safe\", String::from(\"local\")); }}");
+            let ds = check(&src);
+            if data == "input" {
+                assert!(ds.is_empty(), "{src}: {ds:?}");
+            } else {
+                assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+            }
+        }
+    }
+    // A lifetime on the output itself can still name the outer loan.
+    for ret in ["Units<'_, R>", "Units<R>"] {
+        let src = format!("struct Source<R> {{ data: R }}
+            struct Units<'a, R> {{ field: &'a R }}
+            fn parse<R>(s: &Source<R>) -> {ret} {{ Units {{ field: &s.data }} }}
+            fn leak<'a>(x: Source<u8>) -> Units<'a, u8> {{ let r = &x; parse(r) }}
+            fn main() {{ let _ = leak(Source {{ data: 3u8 }}); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+    }
+    // Ref has a loan even though the prelude does not write its lifetime.
+    for result in ["view(r)", "let v = view(r); v"] {
+        let src = format!("use std::cell::{{Ref, RefCell}};
+            struct Holder<T> {{ value: RefCell<T> }}
+            fn view<T>(s: &Holder<T>) -> Ref<T> {{ s.value.borrow() }}
+            fn leak<'a>(s: Holder<u8>) -> Ref<'a, u8> {{ let r = &s; {result} }}
+            fn main() {{ let _ = leak(Holder {{ value: RefCell::new(1) }}); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn and_then_copying_a_reference_field_keeps_the_underlying_loan() {
     for (binding, capture) in [("", ""), ("let holder = &holder;", ""), ("", "move ")] {
         for bytes in ["input", "&local"] {
@@ -4720,6 +5045,14 @@ fn expanded_standard_assertions_are_checked_during_const_evaluation() {
 }
 
 #[test]
+fn mixed_generic_const_fn_checks_selected_branch_assertions() {
+    let source = include_str!("acg/const_fn_mixed_bounds.rs");
+    let source = source.replace("assert!(P::LEVEL < P::Next::LEVEL)", "assert!(false)");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0080")), "{diagnostics:?}");
+}
+
+#[test]
 fn named_const_arguments_keep_their_declared_types() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = include_str!("acg/named_integer_const_arguments.rs");
@@ -5203,6 +5536,33 @@ fn constant_cycles() {
     assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![1, 2, 3], "{d:?}");
 }
 
+#[test]
+fn dyn_methods_follow_alias_arguments_and_defaults_after_an_edit() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let src = r#"
+        type Inner<T: Read, O = <T as Read>::Item> = (T::Item, O);
+        type View<'a, T: Read> = (&'a T::Item, Inner<T>);
+        trait Read {
+            type Item;
+            fn read(&self) -> Option<View<'_, Self>>;
+            fn put(&self, view: View<'_, Self>);
+        }
+        fn inspect(_: &dyn Read<Item = i32>) {}
+        fn main() {}
+    "#;
+    let bad_default = src.replace("O = <T as Read>::Item", "O = Box<T>");
+    let overridden = bad_default.replace("Inner<T>", "Inner<T, i32>");
+    let bad_input = src.replace("&'a T::Item", "&'a T");
+    for (text, ok) in [(src, true), (&bad_default, false), (&overridden, true), (&bad_input, false), (src, true)] {
+        let ds = session.check(text);
+        if ok {
+            assert!(ds.is_empty(), "{ds:?}");
+        } else {
+            assert!(ds.iter().any(|d| d.msg.contains("(E0038)")), "{ds:?}");
+        }
+    }
+}
+
 /// E0038 for `dyn Tr` in a signature when Tr is not dyn compatible (a method without `self` nor `where Self: Sized`),
 /// called or not; not when that method is `where Self: Sized`
 #[test]
@@ -5384,6 +5744,67 @@ fn review68_supertraits_equations_defaults() {
     assert_eq!(s.check(long).iter().map(|d| d.line).collect::<Vec<_>>(), vec![12], "{:?}", s.check(long));
     for ok in ["trait A8<U>: std::ops::Deref<Target = U> {}\ntrait A7<U>: A8<U> {}\ntrait A6<U>: A7<U> {}\ntrait A5<U>: A6<U> {}\ntrait A4<U>: A5<U> {}\ntrait A3<U>: A4<U> {}\ntrait A2<U>: A3<U> {}\ntrait A1<U>: A2<U> {}\ntrait A0<U>: A1<U> {}\nfn project<T: A0<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "trait View<U> where Self: std::ops::Deref<Target = U> {}\nfn project<T: View<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "trait Num where Self: Copy {}\nfn repeat<T: Num>(x: T) -> [T; 3] {\n    [x; 3]\n}\nfn main() {}\n", "trait View<U>: std::ops::Deref<Target = U> {}\nfn project<T: View<U>, U>(x: &T) -> &U {\n    x\n}\nfn main() {}\n", "enum E<T, U = ()> {\n    V(T, U),\n}\nfn main() {\n    let e = E::<u8, ()>::V(1, ());\n    match e {\n        E::<u8>::V(..) => {}\n    }\n}\n"] {
         assert!(s.check(ok).is_empty(), "{:?}", s.check(ok));
+    }
+}
+
+#[test]
+fn defaults_supertraits_and_statics_obey_later_trait_bounds() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (item, missing) in [
+        ("struct Wrapper<T: Marker = Good>(T);", None),
+        ("struct Wrapper<T: Marker = Bad>(T);", Some("Bad: Marker")),
+        ("trait Child: Parent<Good> {}", None),
+        ("trait Child: Parent<Bad> {}", Some("Bad: Marker")),
+        ("trait Child: CopyParent<String> {}", Some("String: Copy")),
+        ("static S: Wrap<Good> = Wrap(Good);", None),
+        ("static S: Wrap<Bad> = Wrap(Bad);", Some("Bad: Marker")),
+    ] {
+        let src = format!(r#"
+{item}
+struct Good;
+struct Bad;
+trait Marker {{}}
+impl Marker for Good {{}}
+trait Parent<T: Marker> {{}}
+trait CopyParent<T: Copy> {{}}
+struct Wrap<T: Marker>(T);
+fn main() {{}}
+"#);
+        let errors = session.check(&src);
+        if let Some(bound) = missing {
+            assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains(bound)), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn impl_arguments_obey_later_and_prelude_trait_bounds() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (implementation, missing) in [
+        ("Fit<Good>", None),
+        ("Fit<Bad>", Some("Bad: Marker")),
+        ("CopyFit<u8>", None),
+        ("CopyFit<String>", Some("String: Copy")),
+    ] {
+        let src = format!(r#"
+struct Good;
+struct Bad;
+struct Reader;
+impl {implementation} for Reader {{}}
+trait Fit<T: Marker> {{}}
+trait CopyFit<T: Copy> {{}}
+trait Marker {{}}
+impl Marker for Good {{}}
+fn main() {{}}
+"#);
+        let errors = session.check(&src);
+        if let Some(bound) = missing {
+            assert!(errors.iter().any(|e| e.msg.contains("E0277") && e.msg.contains(bound)), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
     }
 }
 
@@ -11888,6 +12309,23 @@ fn unused_lints_locate_initializers_and_safe_blocks_on_the_written_line() {
 /// `if (return 0) {}`, a lazy `let` scrutinee), not without a deny or under an allow, not around what a macro's
 /// expansion put in parentheses
 #[test]
+fn unused_parens_long_lines_and_offsets() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let padding = " ".repeat(16384);
+    for nl in ["", "\n", "\r\n"] {
+        let first = "#![deny(unused_parens)]\nfn side() {} ";
+        let line = format!("fn main() {{ let _ = \"あ\";{nl}{padding}let _ = (1); }}");
+        let src = format!("{first}{line}");
+        let at = src.find("(1)").unwrap();
+        let row = src[..at].matches('\n').count() + 1;
+        let col = src[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let ds = session.check(&src);
+        assert!(ds.iter().any(|d| d.line == row && d.col == col
+            && d.msg == "unnecessary parentheses around assigned value"), "{ds:?}");
+    }
+}
+
+#[test]
 fn unused_parens_under_deny() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
@@ -13188,6 +13626,18 @@ fn boxed_callable_forwarding_preserves_the_inner_signature() {
 }
 
 #[test]
+fn dyn_callable_result_uses_the_declaring_supertrait() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = include_str!("acg/dyn_callable_supertrait.rs");
+    let ok = session.check(source);
+    assert!(ok.is_empty(), "{ok:?}");
+    let wrong = source.replace("type Target = dyn Fn() -> u32;", "type Target = dyn Fn() -> i32;");
+    let errors = session.check(&wrong);
+    assert!(errors.iter().any(|d| d.msg.contains("mismatched types") &&
+        d.msg.contains("Fn() -> i32") && d.msg.contains("Fn() -> u32")), "{errors:?}");
+}
+
+#[test]
 fn dyn_callable_reference_requires_the_right_kind_and_signature() {
     let source = r#"
 fn require_fn<F: Fn(u8) -> u8>(_: F) {}
@@ -13231,6 +13681,19 @@ fn main() {
     assert!(ds.iter().any(|d| d.msg.contains("expected `u8`")), "{ds:?}");
     let ds = check("trait T { fn apply(&mut self) {} } impl<F: FnMut(u8)> T for F {} fn f(_: u32) {} fn main() { f.apply() }");
     assert!(!ds.is_empty(), "the argument of FnMut must match");
+}
+
+#[test]
+fn tuple_callback_inference_respects_explicit_input_types() {
+    let src = include_str!("acg/tuple_callback_hint.rs");
+    let run = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let ds = run(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let wrong = src.replace("AsChar::is_space, b'x'", "char::is_space, b'x'");
+    assert!(!run(&wrong).is_empty());
+    let wrong = src.replace("other, check((", "other, check::<_, &[u8]>((");
+    let ds = run(&wrong);
+    assert!(ds.iter().any(|d| d.msg.contains("mismatched types") || d.msg.contains("not satisfied")), "{ds:?}");
 }
 
 #[test]
@@ -16653,6 +17116,57 @@ fn recursive_box_assignments_point_to_unification() {
 }
 
 #[test]
+fn many_receiver_arguments_preserve_overlapping_impls() {
+    let header = "trait Fit {} struct Wrapper<T>(T); struct A;\n";
+    let mut many = String::new();
+    for i in 0..40 {
+        many.push_str(&format!("struct T{i}; impl Fit for Wrapper<T{i}> {{}}\n"));
+    }
+    let check = |body: String| Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{header}{body}\nfn main() {{}}"));
+    let generic = "trait Marker {} impl Marker for A {} impl<T: Marker> Fit for Wrapper<T> {}\n";
+    let concrete = "impl Fit for Wrapper<A> {}\n";
+    let valid = check(format!("{many}{generic}"));
+    assert!(valid.is_empty(), "{valid:?}");
+    for (body, line) in [
+        (format!("{many}impl Fit for Wrapper<T2> {{}}\nimpl Fit for Wrapper<T1> {{}}"), 42),
+        (format!("{many}type Alias = T1; impl Fit for Wrapper<Alias> {{}}"), 42),
+        (format!("{generic}{many}{concrete}"), 43),
+        (format!("{many}{generic}{concrete}"), 43),
+        (format!("{many}{concrete}{generic}"), 43),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains("conflicting implementations")), "{errors:?}");
+    }
+}
+
+#[test]
+fn many_trait_inputs_preserve_open_impls_and_the_first_conflict() {
+    let header = "trait Conv<T> {} struct Reader; struct A;\n";
+    let mut many = String::new();
+    for i in 0..40 {
+        many.push_str(&format!("struct In{i}; impl Conv<In{i}> for Reader {{}}\n"));
+    }
+    let concrete = "impl Conv<A> for Reader {}\n";
+    let blanket = "trait Marker {} impl Marker for A {} impl<T: Marker> Conv<T> for Reader {}\n";
+    let check = |body: String| Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{header}{body}\nfn main() {{}}"));
+    let valid = check(format!("{many}{blanket}"));
+    assert!(valid.is_empty(), "{valid:?}");
+    // An open impl remains visible when the index is created, added
+    // afterwards or itself being checked against a concrete input.
+    for (body, line) in [
+        (format!("{blanket}{many}{concrete}"), 43),
+        (format!("{many}{blanket}{concrete}"), 43),
+        (format!("{many}{concrete}{blanket}"), 43),
+        (format!("{many}impl<T> Conv<A> for T {{}}\n{concrete}"), 43),
+        (format!("{many}impl Conv<In3> for Reader {{}}\nimpl Conv<In2> for Reader {{}}"), 42),
+        (format!("{many}type Alias = In3; impl Conv<Alias> for Reader {{}}"), 42),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains("conflicting implementations")), "{errors:?}");
+    }
+}
+
+#[test]
 fn auto_object_sets_and_blanket_conversions_check_for_overlap() {
     let check = |src: &str| Session::new(Options::default()).check(src);
     for src in [
@@ -17364,6 +17878,7 @@ fn enum_layout_and_associated_item_checks() {
         ("#[repr(u16)] enum E { V = -1 } fn main() {}", "cannot apply unary"),
         ("struct W<T>(T); type A = W<S>; struct S(W<A>); fn main() {}", "infinite size"),
         ("#![deny(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) } fn main() {}", "three times larger"),
+        ("#[allow(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) }\n#[deny(variant_size_differences)]\nenum F { X(u8), Y([u8; 40]) }\nfn main() {}", "three times larger"),
         ("enum E { X } trait T { type X; fn f() -> Self::X; } impl T for E { type X=u8; fn f() -> Self::X { 1 } } fn main() {}", "ambiguous associated item"),
         ("fn f() -> Result<u32, !> { Ok(1) } fn main() { let Ok(x) = &f(); }", "refutable pattern"),
     ] {
@@ -17375,6 +17890,7 @@ fn enum_layout_and_associated_item_checks() {
         "enum E { X = (|_: u8| {}, 3).1 } fn main() {}",
         "struct W<T>(T); type A = W<Box<S>>; struct S(W<A>); fn main() {}",
         "#![deny(variant_size_differences)]\nenum E { A(u8), B([u8; 3]) } fn main() {}",
+        "#![deny(variant_size_differences)]\n#[allow(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) }\nenum F { X(u8), Y(u16) }\nfn main() {}",
         "enum E { X } trait T { type X; fn f() -> Self::X; } impl T for E { type X=u8; fn f() -> <Self as T>::X { 1 } } fn main() {}",
     ] {
         let ds = check(src);
@@ -21655,6 +22171,25 @@ fn main() { println!("{:?} {:?}", by_value(M(3)), by_ref(M(3))); }
 }
 
 #[test]
+fn aliases_infer_dependent_impl_arguments_and_keep_constraints() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let source = include_str!("acg/alias_dependent_owner.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&source.replace("Once::new(self)", "Rows::new(self)"));
+    assert!(ds.iter().any(|d| d.msg.contains("cannot infer type parameter `P`")), "{ds:?}");
+    let bad = source.replace("trait Program", "type Bad<R, O> = Rows<R, R, O>; trait Program")
+        .replace("Once::new(self)", "Bad::new(self)");
+    let ds = check(&bad);
+    assert!(ds.iter().any(|d| d.msg.contains("E0277") && d.msg.contains("Program")), "{ds:?}");
+    let ds = check("struct Pair<A, B>(A, B);
+        type Tagged<A> = Pair<A, Option<A>>;
+        impl<A, B> Pair<A, B> { fn new(a: A, b: B) -> Self { Pair(a, b) } }
+        fn main() { let _ = Tagged::new(1u8, Some(2u16)); }");
+    assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{ds:?}");
+}
+
+#[test]
 fn a_struct_literal_through_an_alias_converts_by_its_instance() {
     // (rsa's `SubjectPublicKeyInfoRef { .. }.try_into()` of `type SubjectPublicKeyInfoRef<'a> =
     // SubjectPublicKeyInfo<AnyRef<'a>, BitStringRef<'a>>`: the literal's type, which the target's conversions are
@@ -21885,6 +22420,17 @@ fn item_errors_match_in_check_and_build() {
     let errors = check(&unsized_impl);
     assert!(errors.iter().any(|d| (d.line, d.col) == (9, 15) && d.msg.contains("E0276")), "{errors:?}");
     assert!(errors.iter().any(|d| (d.line, d.col) == (9, 9) && d.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
+fn deref_fmt_uses_only_the_bounds_of_the_declared_target() {
+    let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+    let src = include_str!("acg/deref_fmt_bound.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let ambiguous = src.replace("?Sized + Display>", "?Sized + Display + Debug>");
+    let errors = check(&ambiguous);
+    assert!(errors.iter().any(|e| e.msg.contains("E0034")), "{errors:?}");
 }
 
 #[test]
@@ -23811,4 +24357,4517 @@ fn main() {
     assert!(other != source);
     let errors = check(&other);
     assert!(errors.iter().any(|e| e.line == 11), "{errors:?}");
+}
+
+/// The program's `From` impl for every Cow, `impl<'a, T: ?Sized + Marker + ToOwned> From<MCow<'a, T>> for Cow<'a, T>`
+/// (metrics' own Cow), into a `Cow<str>`: that impl at T = str, by `.into()` where a `Cow<str>` is expected (a let's
+/// type, a fn's result, `Self` of `impl From<Name> for std::borrow::Cow<'static, str>`). zustc took std's
+/// `From<&str>` of `Cow<str>`, a type of its own: "mismatched types: expected `&str`, found `MCow<str>`". std's
+/// `From<&str>` and `From<String>` stay std's. Where str does not implement the impl's bound, each is rustc's E0277
+#[test]
+fn into_a_cow_of_str_by_the_programs_impl_for_every_cow() {
+    let source = r#"use std::borrow::Cow;
+use std::ops::Deref;
+pub trait Marker {}
+impl Marker for str {}
+pub struct MCow<'a, T: ?Sized> { s: &'a T }
+impl<T: ?Sized> Deref for MCow<'_, T> { type Target = T; fn deref(&self) -> &T { self.s } }
+impl<'a, T: ?Sized + Marker + ToOwned> From<MCow<'a, T>> for Cow<'a, T> {
+    fn from(c: MCow<'a, T>) -> Self { Cow::Borrowed(c.s) }
+}
+pub struct Name(MCow<'static, str>);
+impl<T: Into<MCow<'static, str>>> From<T> for Name { fn from(t: T) -> Self { Name(t.into()) } }
+impl From<Name> for std::borrow::Cow<'static, str> { fn from(n: Name) -> Self { n.0.into() } }
+fn give(m: MCow<'static, str>) -> Cow<'static, str> { m.into() }
+fn main() {
+    let a: Cow<'static, str> = MCow { s: "abc" }.into();
+    let b: Cow<str> = Name(MCow { s: "name" }).into();
+    let c: Cow<str> = "lit".into();
+    let d: Cow<str> = String::from("own").into();
+    println!("{a} {b} {c} {d} {} {}", give(MCow { s: "given" }), Name::from(MCow { s: "n" }).0.len());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let other = source.replace("impl Marker for str {}", "impl Marker for [u8] {}");
+    assert!(other != source);
+    let errors = check(&other);
+    let lines: Vec<usize> = errors.iter().map(|e| e.line).collect();
+    assert!([12, 13, 15].iter().all(|l| lines.contains(l)), "{errors:?}");
+    assert!(errors.iter().all(|e| e.msg.contains("`str: Marker`")), "{errors:?}");
+}
+
+/// Of a program trait's impls for a slice, a tuple or an array that the trait's arguments tell apart, `impl Scale<i32>
+/// for [u8]` beside `impl Scale<f32> for [u8]`, a method call is the impl its arguments take, as of a number's or a
+/// struct's: `v[..].scale(1.5f32)` is `Scale<f32>`'s, whose `type Out = f32`. The type inference took the first impl
+/// (a tuple's impls are named `#tuple2::scale`, whose overloads' key was cut at its first `#`), "mismatched types:
+/// expected `i32`, found `f32`". A result written as the other impl's is an error, as rustc's E0308
+#[test]
+fn a_sequences_or_tuples_impls_told_apart_by_the_traits_arguments() {
+    let source = r#"pub trait Scale<Rhs = Self> { type Out; fn scale(&self, r: Rhs) -> Self::Out; }
+impl Scale<i32> for [u8] { type Out = i64; fn scale(&self, r: i32) -> i64 { self.len() as i64 * r as i64 } }
+impl Scale<f32> for [u8] { type Out = f32; fn scale(&self, r: f32) -> f32 { self.len() as f32 * r } }
+impl Scale<i32> for (u8, u8) { type Out = i64; fn scale(&self, r: i32) -> i64 { (self.0 + self.1) as i64 * r as i64 } }
+impl Scale<f32> for (u8, u8) { type Out = f32; fn scale(&self, r: f32) -> f32 { (self.0 + self.1) as f32 * r } }
+impl Scale<i32> for [u8; 2] { type Out = i64; fn scale(&self, r: i32) -> i64 { 2 * r as i64 } }
+impl Scale<f32> for [u8; 2] { type Out = f32; fn scale(&self, r: f32) -> f32 { 2.0 * r } }
+impl Scale<i32> for Vec<u8> { type Out = i64; fn scale(&self, r: i32) -> i64 { self.len() as i64 * r as i64 } }
+impl Scale<f32> for Vec<u8> { type Out = f32; fn scale(&self, r: f32) -> f32 { self.len() as f32 * r } }
+fn main() {
+    let v = vec![1u8, 2, 3];
+    let a = v[..].scale(2i32);
+    let b = v[..].scale(1.5f32);
+    let t = (1u8, 2u8);
+    let c = t.scale(2i32);
+    let d = t.scale(0.5f32);
+    let arr = [1u8, 2];
+    let e = arr.scale(3i32);
+    let f = arr.scale(0.25f32);
+    let g = v.scale(2i32);
+    let h = v.scale(0.5f32);
+    let x: f32 = b + d + f + h;
+    let y: i64 = a + c + e + g;
+    println!("{x} {y}");
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (from, to, line) in [("let b = v[..].scale(1.5f32);", "let b: i64 = v[..].scale(1.5f32);", 13),
+                             ("let d = t.scale(0.5f32);", "let d: i64 = t.scale(0.5f32);", 16),
+                             ("let f = arr.scale(0.25f32);", "let f: i64 = arr.scale(0.25f32);", 19)] {
+        let other = source.replace(from, to);
+        assert!(other != source);
+        let errors = check(&other);
+        assert!(errors.iter().any(|e| e.line == line), "{errors:?}");
+    }
+}
+
+/// A type parameter named as a trait is (`Error` of nom's `impl<Input, Error: ParseError<Input>, ..> Alt<..> for (A, B)`,
+/// beside std's `Error` trait): `Error::append(input, k, e)` is the parameter's, by its bound, not the trait path call
+/// `input.append(k, e)` (nom 7's alt, of cexpr, bindgen and x509-parser)
+#[test]
+fn a_type_parameters_path_call_named_as_a_trait_is() {
+    let source = r#"mod error {
+    pub trait ParseError<I>: Sized {
+        fn from_error_kind(input: I, kind: ErrorKind) -> Self;
+        fn append(input: I, kind: ErrorKind, other: Self) -> Self;
+        fn or(self, other: Self) -> Self { other }
+    }
+    #[derive(Debug)]
+    pub enum ErrorKind { Alt, Tag }
+    #[derive(Debug)]
+    pub struct Simple<I> { pub input: I, pub code: ErrorKind }
+    impl<I> ParseError<I> for Simple<I> {
+        fn from_error_kind(input: I, code: ErrorKind) -> Self { Simple { input, code } }
+        fn append(_: I, _: ErrorKind, other: Self) -> Self { other }
+    }
+}
+mod branch {
+    use crate::error::ErrorKind;
+    use crate::error::ParseError;
+    use crate::internal::{Err, IResult, Parser};
+    pub trait Alt<I, O, E> { fn choice(&mut self, input: I) -> IResult<I, O, E>; }
+    macro_rules! alt_trait_impl {
+        ($($id:ident)+) => {
+            impl<Input: Clone, Output, Error: ParseError<Input>, $($id: Parser<Input, Output, Error>),+> Alt<Input, Output, Error> for ($($id),+) {
+                fn choice(&mut self, input: Input) -> IResult<Input, Output, Error> {
+                    match self.0.parse(input.clone()) {
+                        Err(Err::Error(e)) => match self.1.parse(input.clone()) {
+                            Err(Err::Error(e2)) => {
+                                let err = e.or(e2);
+                                Err(Err::Error(Error::append(input, ErrorKind::Alt, err)))
+                            }
+                            res => res,
+                        },
+                        res => res,
+                    }
+                }
+            }
+        };
+    }
+    alt_trait_impl!(A B);
+}
+mod internal {
+    pub type IResult<I, O, E> = Result<(I, O), Err<E>>;
+    #[derive(Debug)]
+    pub enum Err<E> { Error(E) }
+    pub trait Parser<I, O, E> {
+        fn parse(&mut self, input: I) -> IResult<I, O, E>;
+        fn or<G>(self, g: G) -> Or<Self, G> where Self: Sized { Or { f: self, g } }
+    }
+    impl<I, O, E, F> Parser<I, O, E> for F where F: FnMut(I) -> IResult<I, O, E> {
+        fn parse(&mut self, i: I) -> IResult<I, O, E> { self(i) }
+    }
+    pub struct Or<F, G> { pub f: F, pub g: G }
+}
+use branch::Alt;
+use error::{ErrorKind, ParseError, Simple};
+use internal::{Err, IResult};
+fn tag(i: &str) -> IResult<&str, &str, Simple<&str>> {
+    if i.starts_with('a') { Ok((&i[1..], &i[..1])) } else { Err(Err::Error(Simple::from_error_kind(i, ErrorKind::Tag))) }
+}
+fn main() {
+    let mut p = (tag, tag);
+    println!("{:?} {:?}", p.choice("ab").is_ok(), p.choice("xb").is_err());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0599 where the parameter's bound does not give the methods)
+    let other = source.replace("Error: ParseError<Input>, $($id", "Error: Clone, $($id");
+    assert!(other != source);
+    assert!(!check(&other).is_empty());
+}
+
+/// A fn whose `impl Fn(Input) -> IResult<Input, Input, Error>` result is a closure over a local the syntax crate cannot
+/// type (`let c = count.to_usize();`), passed to a combinator or called at once: the result's Fn bound, by the
+/// types the call's use gives it, infers the fn's parameters (nom 7's `take(3usize)` in `map_res(take(3usize), f)(i)`,
+/// rusticata-macros' and x509-parser's; `take(2u8)(i)?`, where the error type is the `?`'s)
+#[test]
+fn an_impl_fn_results_parameters_inferred_by_its_callers_use() {
+    let source = r#"#[derive(Debug)]
+pub struct Error<I> { pub input: I, pub code: u8 }
+pub trait ParseError<I>: Sized { fn from_error_kind(input: I, kind: u8) -> Self; }
+impl<I> ParseError<I> for Error<I> { fn from_error_kind(input: I, code: u8) -> Self { Error { input, code } } }
+pub trait FromExternalError<I, E> { fn from_external_error(input: I, kind: u8, e: E) -> Self; }
+impl<I, E> FromExternalError<I, E> for Error<I> { fn from_external_error(input: I, code: u8, _e: E) -> Self { Error { input, code } } }
+pub type IResult<I, O, E = Error<I>> = Result<(I, O), E>;
+pub trait Parser<I, O, E> {
+    fn parse(&mut self, input: I) -> IResult<I, O, E>;
+}
+impl<I, O, E, F> Parser<I, O, E> for F where F: FnMut(I) -> IResult<I, O, E> {
+    fn parse(&mut self, i: I) -> IResult<I, O, E> { self(i) }
+}
+pub trait ToUsize { fn to_usize(&self) -> usize; }
+impl ToUsize for usize { fn to_usize(&self) -> usize { *self } }
+impl ToUsize for u8 { fn to_usize(&self) -> usize { *self as usize } }
+pub trait Take: Sized { fn len_of(&self) -> usize; fn take_split(self, n: usize) -> (Self, Self); }
+impl<'a> Take for &'a [u8] {
+    fn len_of(&self) -> usize { self.len() }
+    fn take_split(self, n: usize) -> (Self, Self) { let (a, b) = self.split_at(n); (b, a) }
+}
+impl<'a> Take for &'a str {
+    fn len_of(&self) -> usize { self.len() }
+    fn take_split(self, n: usize) -> (Self, Self) { let (a, b) = self.split_at(n); (b, a) }
+}
+pub fn take<C, Input, Error: ParseError<Input>>(count: C) -> impl Fn(Input) -> IResult<Input, Input, Error>
+where Input: Take, C: ToUsize {
+    let c = count.to_usize();
+    move |i: Input| if i.len_of() < c { Err(Error::from_error_kind(i, 1)) } else { Ok(i.take_split(c)) }
+}
+pub fn map_res<I: Clone, O1, O2, E: FromExternalError<I, E2>, E2, F, G>(mut parser: F, mut f: G) -> impl FnMut(I) -> IResult<I, O2, E>
+where F: Parser<I, O1, E>, G: FnMut(O1) -> Result<O2, E2> {
+    move |input: I| {
+        let i = input.clone();
+        let (input, o1) = parser.parse(input)?;
+        match f(o1) { Ok(o2) => Ok((input, o2)), Err(e) => Err(E::from_external_error(i, 2, e)) }
+    }
+}
+fn to_u64(s: &[u8]) -> Result<u64, &'static str> { if s.is_empty() { Err("empty") } else { Ok(s.iter().fold(0u64, |a, &b| a * 256 + b as u64)) } }
+pub fn parse_uint24(i: &[u8]) -> IResult<&[u8], u64> {
+    map_res(take(3usize), to_u64)(i)
+}
+pub fn head(i: &[u8]) -> IResult<&[u8], &[u8]> {
+    take(2usize)(i)
+}
+pub fn head_len(i: &str) -> IResult<&str, usize> {
+    let (i, a) = take(2u8)(i)?;
+    Ok((i, a.len()))
+}
+fn main() {
+    println!("{:?}", parse_uint24(&[0, 1, 2, 3]).map(|(r, v)| (r.len(), v)));
+    println!("{:?}", parse_uint24(&[0, 1]).map(|(r, v)| (r.len(), v)).map_err(|e| e.code));
+    println!("{:?}", head(&[7, 8, 9]));
+    println!("{:?}", head_len("abc"));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let line_of = |s: &str, text: &str| s.lines().position(|l| l.contains(text)).unwrap() + 1;
+    // (rustc's E0308 and E0277: the result is not the fn's, the input has no Take impl, the `?`'s input is the str)
+    for (from, to, at) in [
+        ("pub fn parse_uint24(i: &[u8]) -> IResult<&[u8], u64> {", "pub fn parse_uint24(i: &[u8]) -> IResult<&[u8], u32> {", "map_res(take(3usize), to_u64)(i)"),
+        ("    take(2usize)(i)\n", "    let _ = take::<usize, u32, Error<u32>>(2usize)(5u32);\n    take(2usize)(i)\n", "5u32"),
+        ("let (i, a) = take(2u8)(i)?;", "let (i, a) = take(2u8)(i.as_bytes())?;", "i.as_bytes()"),
+    ] {
+        let other = source.replace(from, to);
+        assert!(other != source, "{from}");
+        let errors = check(&other);
+        let line = line_of(&other, at);
+        assert!(errors.iter().any(|e| e.line == line), "{from}: {line} {errors:?}");
+    }
+}
+
+/// `n.div(8)` of a number where the program names a NonZero type, which brings the prelude's `impl Div<NonZero<usize>>
+/// for usize` (Rem, DivAssign, RemAssign) in: std's `Div<usize>`, the operator, beside it (nom 7's bits::complete::take,
+/// `(count + bit_offset).div(8)`, with its `Needed::Size(NonZeroUsize)`); a NonZero argument is that impl's
+#[test]
+fn a_numbers_operator_method_beside_the_nonzero_impls() {
+    let source = r#"use std::ops::{Div, DivAssign, Rem, RemAssign};
+use std::num::NonZeroUsize;
+pub fn f(a: usize, b: usize) -> usize { (a + b).div(8) }
+pub fn g(a: usize) -> usize { a.rem(8usize) }
+pub fn h(mut a: u32) -> u32 { a.div_assign(2); a.rem_assign(5); a }
+pub fn k(a: usize, z: NonZeroUsize) -> usize { a.div(z) }
+pub enum Needed { Size(NonZeroUsize), Other(std::num::NonZeroU32) }
+fn main() {
+    let z = NonZeroUsize::new(2).unwrap();
+    println!("{} {} {} {}", f(8, 8), g(9), h(8), k(9, z));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0277: no `Div<u32>` for usize)
+    let other = source.replace("(a + b).div(8)", "(a + b).div(8u32)");
+    assert!(other != source);
+    let errors = check(&other);
+    assert!(errors.iter().any(|e| e.line == 3), "{errors:?}");
+}
+
+/// Part 318: a qualified path's fn on a self type of any kind (a tuple, an array, a number, a struct) and a trait's
+/// provided fn through it, `<(SectionKind, Vec<u8>)>::pem_slice_iter(pem)` of ureq 3.6.0, whose type the type inference
+/// gives: an `impl Trait` result of it and a closure over its result are typed
+#[test]
+fn a_qualified_paths_fn_on_a_tuple_an_array_or_a_number() {
+    let source = r#"use std::marker::PhantomData;
+pub trait Obj: Sized {
+    fn make(b: u8) -> Self;
+    fn one() -> Option<Self> { Some(Self::make(1)) }
+    fn pair(a: u8, b: u8) -> (Self, Self) { (Self::make(a), Self::make(b)) }
+    fn items(s: &[u8]) -> It<'_, Self> { It { cur: s, _t: PhantomData } }
+}
+pub struct It<'a, T> { cur: &'a [u8], _t: PhantomData<T> }
+impl<'a, T: Obj> Iterator for It<'a, T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let (a, b) = self.cur.split_first()?;
+        self.cur = b;
+        Some(T::make(*a))
+    }
+}
+#[derive(Debug)]
+pub struct S(u8);
+impl Obj for S { fn make(b: u8) -> Self { S(b) } }
+impl Obj for (u8, u32) { fn make(b: u8) -> Self { (b, b as u32 * 2) } }
+impl Obj for [u8; 2] { fn make(b: u8) -> Self { [b, b + 1] } }
+impl Obj for u16 { fn make(b: u8) -> Self { b as u16 * 3 } }
+impl Obj for char { fn make(b: u8) -> Self { b as char } }
+fn tuples(s: &[u8]) -> impl Iterator<Item = u32> + '_ { <(u8, u32)>::items(s).map(|(a, b)| a as u32 + b) }
+fn arrays(s: &[u8]) -> impl Iterator<Item = u8> + '_ { <[u8; 2] as Obj>::items(s).flat_map(|a| a.into_iter()) }
+fn structs() -> impl std::fmt::Debug { <S>::pair(4, 5) }
+fn numbers() -> impl Iterator<Item = u32> { u16::one().into_iter().chain(<u16 as Obj>::one()).map(|x| x.count_ones()) }
+fn main() {
+    let a = <S as Obj>::one().map(|s| s.0 + 1);
+    let b = <(u8, u32)>::one().map(|(x, y)| x as u32 + y);
+    let c = <[u8; 2]>::make(3).iter().map(|x| x + 1).collect::<Vec<_>>();
+    let d = u16::one().map(|x| x.count_ones());
+    let e = <(u8, u32) as Obj>::one().into_iter().map(|t| t.1).sum::<u32>();
+    let f = <char>::pair(97, 98);
+    println!("{:?} {:?} {:?} {:?} {} {:?}", a, b, c, d, e, f);
+    println!("{:?}", tuples(b"ab").collect::<Vec<_>>());
+    println!("{:?}", arrays(b"ab").collect::<Vec<_>>());
+    println!("{:?}", structs());
+    println!("{:?}", numbers().collect::<Vec<_>>());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0308: the struct's field is a u8, the tuple's first a u8; E0277: no impl of Obj for (u8, u8))
+    for (from, to, line) in [
+        ("<S as Obj>::one().map(|s| s.0 + 1)", "<S as Obj>::one().map(|s| s.0 + 1u32)", 29),
+        ("<(u8, u32)>::one().map(|(x, y)| x as u32 + y)", "<(u8, u32)>::one().map(|(x, y)| x + y)", 30),
+        ("let f = <char>::pair(97, 98);", "let f = <char>::pair(97, 98); let _ = <(u8, u8) as Obj>::one();", 34),
+    ] {
+        let other = source.replace(from, to);
+        assert!(other != source);
+        let errors = check(&other);
+        assert!(errors.iter().any(|e| e.line == line), "{to}: {errors:?}");
+    }
+}
+
+/// Part 318: of the fns of one name in impls for instances of a type, a qualified path's is the one whose impl is for
+/// the type written (`<(u16, u16)>::make()` beside `impl Make for (u8, u8)`), and the parameters of a generic impl's
+/// self type are the written type's (`<(u16, u8)>::mk(1)` of `impl<T: From<u8>> Mk for (T, u8)` gives T = u16)
+#[test]
+fn a_qualified_paths_fn_is_of_the_impl_for_the_type_written() {
+    let source = r#"trait Make: Sized { fn make() -> Self; fn one() -> Option<Self> { Some(Self::make()) } }
+impl Make for (u8, u8) { fn make() -> Self { (1, 2) } }
+impl Make for (u16, u16) { fn make() -> Self { (300, 400) } }
+trait Mk: Sized { fn mk(v: u8) -> Self; }
+impl<T: From<u8>> Mk for (T, u8) { fn mk(v: u8) -> Self { (T::from(v), v) } }
+fn wide() -> impl std::fmt::Debug { <(u16, u16)>::make() }
+fn generic() -> impl std::fmt::Debug { <(u16, u8)>::mk(7) }
+fn main() {
+    let a = <(u8, u8)>::make();
+    let b = <(u16, u16)>::make();
+    let c = Some(<(u16, u16)>::make()).map(|t| t.0 + 300);
+    let d = <(u16, u16) as Make>::one().map(|t| t.1 + 1000);
+    let e = <(u8, u8)>::one().map(|t| t.0 + 1);
+    let f = Some(<(u16, u8)>::mk(1)).map(|t| t.0 + 60000);
+    let g: u16 = b.0 + 300;
+    println!("{:?} {:?} {:?} {:?} {:?} {:?} {}", a, b, c, d, e, f, g);
+    println!("{:?} {:?}", wide(), generic());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0308: `b` is a (u16, u16); E0599: no impl of Mk for (u16, u16))
+    for (from, to, line) in [
+        ("let g: u16 = b.0 + 300;", "let g: u8 = b.0;", 15),
+        ("Some(<(u16, u8)>::mk(1))", "Some(<(u16, u16)>::mk(1))", 14),
+        ("<(u16, u8)>::mk(7)", "<(u16, u16)>::mk(7)", 7),
+    ] {
+        let other = source.replace(from, to);
+        assert!(other != source);
+        let errors = check(&other);
+        assert!(errors.iter().any(|e| e.line == line), "{to}: {errors:?}");
+    }
+    // (the impl for the type written is the one called: an `impl Trait` result of it too)
+    let dir = std::env::temp_dir().join(format!("zust-qualified-impl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "(1, 2) (300, 400) Some(600) Some(1400) Some(2) Some(60001) 600\n(300, 400) (7, 7)\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn scalar_formatting_and_unsized_keys_use_only_applicable_candidates() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let flag = include_str!("acg/scalar_fmt_scope.rs");
+    let lookup = include_str!("acg/unsized_key_deref.rs");
+    for source in [flag, lookup, include_str!("acg/emit_owned_callback.rs")] {
+        let ds = check(source);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    let visible = flag.replace("use std::fmt::Display;", "use std::fmt::Display; use extension::Fragment;");
+    let ds = check(&visible);
+    assert!(ds.iter().any(|d| d.msg.contains("E0034")), "{ds:?}");
+    let explicit = visible.replace("self.value().fmt(f)", "Display::fmt(&self.value(), f)");
+    let ds = check(&explicit);
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let explicit = lookup.replace("contains(&key)", "contains::<String>(&key)");
+    let ds = check(&explicit);
+    assert!(ds.iter().any(|d| d.msg.contains("E0277")), "{ds:?}");
+}
+
+#[test]
+fn a_callback_can_still_store_a_capture_borrow_in_a_reference_sink() {
+    let source = r#"
+trait Remember: Sized {
+    fn save<'a>(&'a self, dst: &mut Option<&'a Self>) {
+        *dst = Some(self);
+    }
+}
+impl Remember for String {}
+fn bad<'x>() -> Option<&'x String> {
+    let local = String::new();
+    Some(0).map(|_| {
+        let mut saved = None;
+        Remember::save(&local, &mut saved);
+        saved
+    }).unwrap()
+}
+fn main() {}
+"#;
+    let ds = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
+}
+
+
+/// Part 320: `b.hash(state)` of a `Box<T>`, an `Rc<T>` or an `Arc<T>` hashes the target, as std's `impl<T: ?Sized + Hash>
+/// Hash for Box<T>` (Rc's, Arc's) does, for a target of any kind: a tuple, an array, a number, a reference, another
+/// pointer (ureq 3.6.0's derived Hash of `ClientCert(Arc<(Vec<Certificate<'static>>, PrivateKey<'static>)>)`)
+#[test]
+fn a_hash_through_a_box_an_rc_or_an_arc_hashes_the_target_of_any_kind() {
+    let source = r#"use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
+fn h<T: Hash + ?Sized>(t: &T) -> u64 { let mut s = DefaultHasher::new(); t.hash(&mut s); s.finish() }
+#[derive(Hash, Clone)] struct P(u8);
+#[derive(Hash, Clone)] struct ClientCert(Arc<(Vec<P>, P)>);
+#[derive(Hash)]
+struct Many { a: Box<[u8; 3]>, b: Rc<u32>, c: Arc<&'static str>, d: Option<Arc<(u8, u8)>>, e: Vec<Box<(u8, char)>>, f: Arc<Arc<(bool, u8)>>, r: Box<std::ops::Range<u8>> }
+fn main() {
+    let a = Arc::new((1u8, 2u8));
+    let mut s = DefaultHasher::new();
+    a.hash(&mut s);
+    let x = s.finish();
+    let b: Box<(u8, String)> = Box::new((3, "x".into()));
+    let mut s = DefaultHasher::new();
+    Hash::hash(&b, &mut s);
+    let y = s.finish();
+    let c = ClientCert(Arc::new((vec![P(1)], P(2))));
+    let m = Many { a: Box::new([1, 2, 3]), b: Rc::new(7), c: Arc::new("s"), d: Some(Arc::new((4, 5))), e: vec![Box::new((6, 'c'))], f: Arc::new(Arc::new((true, 8))), r: Box::new(1..3) };
+    let r: &Arc<(u8, u8)> = &a;
+    let mut s = DefaultHasher::new();
+    r.hash(&mut s);
+    let z = s.finish();
+    let n = Rc::new(5u64);
+    let mut s = DefaultHasher::new();
+    n.hash(&mut s);
+    let w = s.finish();
+    println!("{} {} {} {}", x == h(&(1u8, 2u8)), y == h(&(3u8, String::from("x"))), z == x, w == h(&5u64));
+    println!("{} {}", h(&c) == h(&(vec![P(1)], P(2))), h(&m) == h(&([1u8, 2, 3], 7u32, "s", Some((4u8, 5u8)), vec![(6u8, 'c')], (true, 8u8), 1u8..3)));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0599 at the call: no Hash for f32, or for a struct with none; E0277 at the derive)
+    for (bad, line) in [(r#"use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+fn f(a: Arc<(f32, u8)>) -> u64 {
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    a.hash(&mut s);
+    s.finish()
+}
+fn main() {}
+"#, 5), (r#"use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+struct NoHash;
+fn f(a: Box<(NoHash, u8)>) -> u64 {
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    a.hash(&mut s);
+    s.finish()
+}
+fn main() {}
+"#, 6), (r#"use std::sync::Arc;
+#[derive(Hash)]
+struct C(Arc<(f32, u8)>);
+fn main() {}
+"#, 3)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    // (a method `hash` of a program's trait implemented for the pointer is that impl's)
+    let errors = check(r#"use std::hash::Hasher;
+use std::sync::Arc;
+trait Mine { fn hash(&self, k: u8) -> u8; }
+impl Mine for Arc<(u8, u8)> { fn hash(&self, k: u8) -> u8 { self.0 + k } }
+fn main() { let a = Arc::new((1u8, 2u8)); println!("{}", a.hash(3)); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (the target's hash: the pointer's hash is the target's, as std's)
+    let dir = std::env::temp_dir().join(format!("zust-pointer-hash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "true true true true\ntrue true\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 320: a `dyn` type that writes its trait's defaults, `dyn Connector<(), Out = T>` of a `trait Connector<In: Transport =
+/// ()>`, is the one that leaves them out, `dyn Connector<Out = T>`, as rustc names it (ureq 3.6.0's agent.rs passes a
+/// `Box<dyn Connector<(), Out = Box<dyn Transport>>>` for a field of the other); and an object of the trait whose
+/// arguments are the defaults is the impl's for them: `dyn Tw<u16>` of `impl Tw for S` beside `impl Tw<u16> for S` is the
+/// second's (the first impl of the trait for S took every object before)
+#[test]
+fn a_dyn_type_that_writes_its_traits_defaults_is_the_one_that_leaves_them_out() {
+    let source = r#"use std::fmt::Debug;
+pub trait Transport: Debug {}
+impl Transport for () {}
+#[derive(Debug)] struct T1;
+impl Transport for T1 {}
+pub trait Connector<In: Transport = ()>: Debug {
+    type Out: Transport;
+    fn connect(&self, chained: Option<In>) -> Option<Self::Out>;
+}
+#[derive(Debug)] struct C1;
+impl Connector for C1 { type Out = T1; fn connect(&self, _: Option<()>) -> Option<T1> { Some(T1) } }
+struct Pool { c: Box<dyn Connector<(), Out = T1>> }
+fn pool(c: Box<dyn Connector<Out = T1>>) -> Pool { Pool { c } }
+fn back(p: Pool) -> Box<dyn Connector<Out = T1>> { p.c }
+trait Tw<A = u8, B = A> { fn n(&self) -> usize; }
+struct S;
+struct W<T>(T);
+impl Tw for S { fn n(&self) -> usize { 1 } }
+impl Tw<u16> for S { fn n(&self) -> usize { 2 } }
+impl Tw<u16, u8> for S { fn n(&self) -> usize { 3 } }
+impl<T> Tw for W<T> { fn n(&self) -> usize { 10 } }
+impl<T> Tw<u16> for W<T> { fn n(&self) -> usize { 20 } }
+fn a(x: &dyn Tw<u8, u8>) -> &dyn Tw { x }
+fn b(x: &dyn Tw<u8>) -> &dyn Tw<u8, u8> { x }
+fn c(x: &dyn Tw<u16, u16>) -> &dyn Tw<u16> { x }
+fn d(x: &dyn Tw<u16, u8>) -> &dyn Tw<u16, u8> { x }
+mod m { pub trait C<I = ()> { fn k(&self) -> u8 { 5 } } impl C for u8 {} }
+fn e(x: Box<dyn m::C<()>>) -> Box<dyn m::C> { x }
+fn main() {
+    let c1 = back(pool(Box::new(C1)));
+    println!("{:?}", c1.connect(None));
+    let s = S;
+    println!("{} {} {} {} {}", a(&s).n(), b(&s).n(), c(&s).n(), d(&s).n(), e(Box::new(1u8)).k());
+    let v: Vec<Box<dyn Tw<u16>>> = vec![Box::new(S), Box::new(W(2))];
+    let u: Vec<Box<dyn Tw>> = vec![Box::new(S), Box::new(W(2))];
+    println!("{:?} {:?} {} {}", v.iter().map(|x| x.n()).collect::<Vec<_>>(), u.iter().map(|x| x.n()).collect::<Vec<_>>(), Tw::<u16, u16>::n(&W(3)), <S as Tw<u16>>::n(&s));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (arguments other than the defaults are kept, and the types are named as rustc names them)
+    for (from, to, line, msg) in [
+        ("fn d(x: &dyn Tw<u16, u8>) -> &dyn Tw<u16, u8> { x }", "fn d(x: &dyn Tw<u16, u16>) -> &dyn Tw<u16, u8> { x }", 26, "expected `&dyn Tw<u16, u8>`, found `&dyn Tw<u16>`"),
+        ("fn d(x: &dyn Tw<u16, u8>) -> &dyn Tw<u16, u8> { x }", "fn d(x: &dyn Tw<u16, u8>) -> i32 { x }", 26, "expected `i32`, found `&dyn Tw<u16, u8>`"),
+        ("fn back(p: Pool) -> Box<dyn Connector<Out = T1>> { p.c }", "fn back(p: Pool) -> Box<dyn Connector<T1, Out = T1>> { p.c }", 14, "expected `Box<dyn Connector<T1, Out = T1>>`, found `Box<dyn Connector<Out = T1>>`"),
+        ("fn back(p: Pool) -> Box<dyn Connector<Out = T1>> { p.c }", "fn back(p: Pool) -> i32 { p.c }", 14, "expected `i32`, found `Box<dyn Connector<Out = T1>>`"),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        let bad = source.replace(from, to);
+        let errors = check(&bad);
+        // (the first: a use of the value after it may add its own)
+        assert!(errors.first().is_some_and(|e| e.line == line && e.msg.contains(msg)), "{to}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-dyn-defaults-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Some(T1)\n1 1 2 3 5\n[2, 20] [1, 10] 20 2\n");
+    // (and an object a generic fn returns, `Box<dyn Connector<In, Out = T1>>` with In = (), as ureq's `boxed_connector`,
+    // for a field that writes the default and for one that leaves it out; with In = T1, of a generic impl)
+    let generic = r#"use std::fmt::Debug;
+pub trait Transport: Debug {}
+impl Transport for () {}
+#[derive(Debug)] struct T1;
+impl Transport for T1 {}
+pub trait Connector<In: Transport = ()>: Debug {
+    type Out: Transport;
+    fn connect(&self, chained: Option<In>) -> Option<Self::Out>;
+}
+#[derive(Debug)] struct C1;
+impl<In: Transport> Connector<In> for C1 { type Out = T1; fn connect(&self, _: Option<In>) -> Option<T1> { Some(T1) } }
+fn boxed<In: Transport, C: Connector<In, Out = T1> + 'static>(c: C) -> Box<dyn Connector<In, Out = T1>> { Box::new(c) }
+struct D { inner: Box<dyn Connector<(), Out = T1>> }
+struct E { inner: Box<dyn Connector<Out = T1>> }
+fn main() {
+    let d = D { inner: boxed(C1) };
+    let e = E { inner: boxed(C1) };
+    let f: Box<dyn Connector<T1, Out = T1>> = boxed(C1);
+    println!("{:?} {:?} {:?}", d.inner.connect(None), e.inner.connect(None), f.connect(None));
+}
+"#;
+    let errors = check(generic);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::write(dir.join("main.rs"), generic).unwrap();
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Some(T1) Some(T1) Some(T1)\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 321: `s.try_into().map_err(..)?` and `.map_err(..).unwrap()` where the binding's struct is written (ureq 3.6.0's
+/// `let name: ServerName<'_> = host.try_into().map_err(..)?` of rustls-pki-types): the impl of `TryFrom<&str>` for it;
+/// `<[u8]>::len(s)` / `str::trim(s)` of an `s: &mut &[u8]` / `&mut &str` is no mutable borrow of what s points to
+/// (rustc's call coerces it to `&[u8]`, E0596 before); and `self.send(&[])` of a `data: impl AsSendBody`, whose one impl
+/// for arrays is `&[u8; N]`'s, is a `&[u8; 0]` (ureq's `send_empty`)
+#[test]
+fn a_try_into_with_map_err_a_slice_method_by_its_path_and_an_empty_array_for_a_bound() {
+    let source = r#"use std::convert::TryFrom;
+use std::fmt;
+#[derive(Debug)]
+pub enum ServerName<'a> { Dns(&'a str), Owned(String), Bytes(usize) }
+#[derive(Debug)] pub struct Invalid;
+impl fmt::Display for Invalid { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "invalid") } }
+impl<'a> TryFrom<&'a str> for ServerName<'a> {
+    type Error = Invalid;
+    fn try_from(s: &'a str) -> Result<Self, Invalid> { if s.is_empty() { Err(Invalid) } else { Ok(ServerName::Dns(s)) } }
+}
+impl TryFrom<String> for ServerName<'static> {
+    type Error = Invalid;
+    fn try_from(s: String) -> Result<Self, Invalid> { Ok(ServerName::Owned(s)) }
+}
+impl<'a> TryFrom<&'a [u8]> for ServerName<'a> {
+    type Error = Invalid;
+    fn try_from(s: &'a [u8]) -> Result<Self, Invalid> { Ok(ServerName::Bytes(s.len())) }
+}
+#[derive(Debug)] enum Error { Tls(&'static str) }
+struct Auth(String);
+impl Auth { fn host_bare(&self) -> &str { &self.0 } }
+fn conn(a: &Auth) -> Result<String, Error> {
+    let name: ServerName<'_> = a.host_bare().try_into().map_err(|e| {
+        println!("invalid dns name: {}", e);
+        Error::Tls("invalid")
+    })?;
+    Ok(format!("{:?}", name))
+}
+fn conn2(s: String) -> Result<String, Error> {
+    let name: ServerName<'static> = s.try_into().map_err(|_| Error::Tls("x"))?;
+    Ok(format!("{:?}", name))
+}
+fn conn3(b: &[u8]) -> Result<String, Error> {
+    let name: ServerName = b.try_into().map_err(|_| Error::Tls("x"))?;
+    Ok(format!("{:?}", name))
+}
+fn a(s: &mut &[u8]) -> usize { <[u8]>::len(s) }
+fn b<'a>(s: &mut &'a [u8]) -> Option<&'a u8> { <[u8]>::first(s) }
+fn c<'a>(s: &mut &'a str) -> &'a str { str::trim(s) }
+fn d(s: &mut &str) -> bool { str::is_empty(s) }
+trait AsBody { fn len(&mut self) -> usize; }
+impl AsBody for &[u8] { fn len(&mut self) -> usize { <[u8]>::len(self) } }
+impl AsBody for &str { fn len(&mut self) -> usize { str::len(self) } }
+impl AsBody for String { fn len(&mut self) -> usize { String::len(self) } }
+impl<const N: usize> AsBody for &[u8; N] { fn len(&mut self) -> usize { N + 100 } }
+impl AsBody for () { fn len(&mut self) -> usize { 7 } }
+struct Req;
+impl Req {
+    fn send(self, mut data: impl AsBody) -> usize { data.len() }
+    fn send_empty(self) -> usize { self.send(&[]) }
+}
+fn send2<B: AsBody>(mut b: B) -> usize { b.len() }
+trait ByValue { fn n(&mut self) -> usize; }
+impl<const N: usize> ByValue for [u8; N] { fn n(&mut self) -> usize { N + 10 } }
+impl<const N: usize> ByValue for &mut [i64; N] { fn n(&mut self) -> usize { N + 20 } }
+impl ByValue for &[u8] { fn n(&mut self) -> usize { 30 } }
+fn by_value<T: ByValue>(mut x: T) -> usize { x.n() }
+fn main() {
+    println!("{:?} {:?}", conn(&Auth("h".into())), conn(&Auth("".into())));
+    println!("{:?} {:?}", conn2("o".into()), conn3(&[1, 2]));
+    let n: ServerName = "q".try_into().map_err(|e: Invalid| e.to_string()).unwrap();
+    let m: u8 = 300u16.try_into().map_err(|_| 0u8).unwrap_or(7);
+    println!("{:?} {}", n, m);
+    let mut x: &[u8] = &[1, 2];
+    let mut y = " abc";
+    println!("{} {:?} {} {}", a(&mut x), b(&mut x), c(&mut y), d(&mut y));
+    println!("{} {} {} {} {}", Req.send_empty(), Req.send(&[1u8, 2]), send2(&[]), by_value([]), by_value(&mut []));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0283 for two impls for arrays, E0282 for one of any element, E0277 for none: still errors)
+    for (bad, line) in [(r#"trait Tr { fn n(&self) -> usize; }
+impl<const N: usize> Tr for &[u8; N] { fn n(&self) -> usize { N + 1 } }
+impl<const N: usize> Tr for &[u16; N] { fn n(&self) -> usize { N + 2 } }
+fn f(x: impl Tr) -> usize { x.n() }
+fn main() { println!("{}", f(&[])); }
+"#, 5), (r#"trait Tr { fn n(&self) -> usize; }
+impl<T, const N: usize> Tr for &[T; N] { fn n(&self) -> usize { N + 1 } }
+fn f(x: impl Tr) -> usize { x.n() }
+fn main() { println!("{}", f(&[])); }
+"#, 4), (r#"trait Tr { fn n(&self) -> usize; }
+impl Tr for &[u8] { fn n(&self) -> usize { self.len() } }
+fn f(x: impl Tr) -> usize { x.n() }
+fn main() { println!("{}", f(&[])); }
+"#, 4), (r#"fn f(s: &mut &[u8]) { <[u8]>::sort(s) }
+fn main() {}
+"#, 1)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-try-into-map-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "invalid dns name: invalid\nOk(\"Dns(\\\"h\\\")\") Err(Tls(\"invalid\"))\nOk(\"Owned(\\\"o\\\")\") Ok(\"Bytes(2)\")\nDns(\"q\") 7\n2 Some(1) abc false\n100 102 100 10 20\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 321: `Arc::downgrade(&s) as Weak<dyn Sh>`, `make(3) as Rc<dyn Sh>` and other casts of a call's `Rc<T>` /
+/// `Arc<T>` / `Weak<T>` to the unsized pointer (ureq's `Arc::downgrade(&tls) as Weak<dyn ..>`); and `T::shut(t, 1)` /
+/// `R::read(t, b)` of a `T: Tr + ?Sized` instantiated at `dyn Tr` (the prelude's `impl<R: Read + ?Sized> Read for &mut R`
+/// calls `R::read(&mut **self, ..)`, which `rd(&mut r, ..)` of an `r: &mut dyn Read` reaches)
+#[test]
+fn a_call_cast_to_an_unsized_pointer_and_a_param_path_call_at_a_dyn_instance() {
+    let source = r#"use std::cell::RefCell;
+use std::io::{BufRead, Read, Write};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+trait Sh { fn shut(&self, k: i32) -> i32; fn name(&self) -> String { "sh".into() } }
+struct T(i32);
+impl Sh for T { fn shut(&self, k: i32) -> i32 { self.0 + k } }
+impl Drop for T { fn drop(&mut self) { println!("drop {}", self.0); } }
+fn make(n: i32) -> Rc<T> { Rc::new(T(n)) }
+fn g<X: Sh + ?Sized>(t: &X) -> (i32, String) { (X::shut(t, 1), X::name(t)) }
+fn w<W: Write + ?Sized>(x: &mut W) { W::write_all(x, b"hi").unwrap(); W::flush(x).unwrap(); }
+fn b<B: BufRead + ?Sized>(x: &mut B) -> usize { let r = B::fill_buf(x).unwrap(); let n = r.len(); B::consume(x, n); n }
+fn it<I: Iterator<Item = u8> + ?Sized>(i: &mut I) -> Option<u8> { I::next(i) }
+fn rd<R: Read + ?Sized>(t: &mut R, b: &mut [u8]) -> usize { R::read(t, b).unwrap() }
+fn casts() {
+    let a = Rc::new(T(1)) as Rc<dyn Sh>;
+    let r = make(2);
+    let b = Rc::clone(&r) as Rc<dyn Sh>;
+    let c = make(3) as Rc<dyn Sh>;
+    let d = Arc::new([1u8, 2, 3]) as Arc<[u8]>;
+    let e = Rc::new(RefCell::new(T(4))) as Rc<RefCell<dyn Sh>>;
+    let s = Arc::new(T(5));
+    let w = Arc::downgrade(&s) as Weak<dyn Sh>;
+    let f = Some(make(6)).unwrap() as Rc<dyn Sh>;
+    let g = vec![make(7)].pop().unwrap() as Rc<dyn Sh>;
+    println!("{} {} {} {:?} {} {} {} {}", a.shut(0), b.shut(0), c.shut(0), d, e.borrow().shut(0), w.upgrade().unwrap().shut(0), f.shut(0), g.shut(0));
+    drop(s);
+    println!("{}", w.upgrade().is_none());
+}
+fn main() {
+    casts();
+    let a = T(4);
+    let d: &dyn Sh = &a;
+    let mut out: Vec<u8> = Vec::new();
+    w(&mut out as &mut dyn Write);
+    let mut src: &[u8] = b"xyz";
+    let n = b(&mut src as &mut dyn BufRead);
+    let mut v = vec![7u8, 8].into_iter();
+    let x = it(&mut v as &mut dyn Iterator<Item = u8>);
+    let mut bw: Box<dyn Write> = Box::new(Vec::<u8>::new());
+    w(&mut *bw);
+    w(&mut bw);
+    println!("{:?} {:?} {} {:?} {:?}", g(d), out, n, x, g(&a));
+    let mut s: &[u8] = &[1, 2, 3];
+    let mut r: &mut dyn Read = &mut s;
+    let mut buf = [0u8; 1];
+    let n = <&mut dyn Read as Read>::read(&mut r, &mut buf).unwrap();
+    let m = rd(r, &mut buf);
+    let k = rd(&mut r, &mut buf);
+    println!("{} {} {} {:?}", n, m, k, buf);
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0277: `U: Sh` is not satisfied for the cast)
+    let errors = check(r#"use std::sync::{Arc, Weak};
+trait Sh { fn shut(&self) -> i32; }
+struct T(i32);
+struct U;
+impl Sh for T { fn shut(&self) -> i32 { self.0 } }
+fn main() {
+    let s = Arc::new(U);
+    let w = Arc::downgrade(&s) as Weak<dyn Sh>;
+    println!("{}", w.upgrade().is_none());
+}
+"#);
+    assert!(errors.len() == 1 && errors[0].line == 8, "{errors:?}");
+    let dir = std::env::temp_dir().join(format!("zust-call-cast-dyn-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "1 2 3 [1, 2, 3] 4 5 6 7\ndrop 5\ntrue\ndrop 7\ndrop 6\ndrop 4\ndrop 3\ndrop 2\ndrop 1\n(5, \"sh\") [104, 105] 3 Some(7) (5, \"sh\")\n1 1 1 [3]\ndrop 4\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 321: dropck of a struct / enum with a `&'a mut` field and a `Box<dyn Read>` / `Box<dyn Fn() -> i32>` /
+/// `Rc<dyn Fn()>` / `String` field: the trait object's default `'static` bound and the owned fields hold no `'a`, so
+/// the drop at the scope's end uses no borrow (ureq's `BodyInner<'a>`, whose `OwnedReader(Box<dyn Read>)` sits beside
+/// `Reader(&'a mut dyn Read)`; E0502 before). A `dyn Fn() + 'a`, a Drop impl, or a `Box<D<'a>>` of a Drop type still
+/// keeps the borrow live
+#[test]
+fn dropck_skips_owned_and_static_trait_object_fields_beside_a_borrow() {
+    let source = r#"use std::io::Read;
+struct S<'a> { r: &'a mut Vec<u8>, b: Box<dyn Read> }
+enum E<'a> { R(&'a mut Vec<u8>), B(Box<dyn Read>) }
+struct T<'a> { r: &'a mut Vec<u8>, name: String, b: Box<i32> }
+struct U<'a> { r: &'a mut Vec<u8>, b: Vec<Box<dyn Fn() -> i32>>, c: std::rc::Rc<dyn Fn()> }
+enum F<'a> { A(&'a mut Vec<u8>), B(Box<dyn Fn()>), C(String) }
+fn main() {
+    let mut out: Vec<u8> = Vec::new();
+    let s = S { r: &mut out, b: Box::new(&[1u8][..]) };
+    s.r.push(1);
+    let mut o2: Vec<u8> = Vec::new();
+    let e = E::R(&mut o2);
+    if let E::R(v) = e { v.push(2); }
+    let mut o3: Vec<u8> = Vec::new();
+    let e3 = E::R(&mut o3);
+    match &e3 { E::R(_) => {}, E::B(_) => {} }
+    println!("{:?} {:?} {:?}", out, o2, o3);
+    let mut o4: Vec<u8> = Vec::new();
+    let t = T { r: &mut o4, name: String::from("x"), b: Box::new(4) };
+    t.r.push(*t.b as u8 + t.name.len() as u8);
+    let mut o5: Vec<u8> = Vec::new();
+    let u = U { r: &mut o5, b: vec![Box::new(|| 3)], c: std::rc::Rc::new(|| ()) };
+    u.r.push((u.b[0])() as u8);
+    (u.c)();
+    let mut o6: Vec<u8> = Vec::new();
+    let f = F::A(&mut o6);
+    if let F::A(v) = &f { let _ = v.len(); }
+    println!("{:?} {:?} {:?}", o4, o5, o6);
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0502 for each)
+    for (bad, line) in [(r#"struct U<'a> { r: &'a mut Vec<u8>, b: Box<dyn Fn() -> i32 + 'a> }
+fn main() {
+    let mut o3: Vec<u8> = Vec::new();
+    let u = U { r: &mut o3, b: Box::new(|| 3) };
+    u.r.push(1);
+    println!("{:?}", o3);
+}
+"#, 6), (r#"struct U<'a> { r: &'a mut Vec<u8>, b: Box<dyn Fn() -> i32> }
+impl Drop for U<'_> { fn drop(&mut self) { self.r.push(9); } }
+fn main() {
+    let mut o3: Vec<u8> = Vec::new();
+    let u = U { r: &mut o3, b: Box::new(|| 3) };
+    u.r.push(1);
+    println!("{:?}", o3);
+}
+"#, 7), (r#"struct D<'a>(&'a mut Vec<u8>);
+impl Drop for D<'_> { fn drop(&mut self) { self.0.push(1); } }
+struct U<'a> { r: &'a mut Vec<u8>, d: Box<dyn std::any::Any> }
+struct W<'a> { b: Box<D<'a>> }
+fn main() {
+    let mut o3: Vec<u8> = Vec::new();
+    let w = W { b: Box::new(D(&mut o3)) };
+    let _ = &w;
+    println!("{:?}", o3);
+}
+"#, 9)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-dropck-static-fields-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "[1] [2] []\n[5] [3] []\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 322: a static of a const fn whose parameter is a range, `*r.start()` / `*r.end()` of a `RangeInclusive` and
+/// `r.start` of a `Range` (aws-lc-rs's `RsaParameters::new(&digest::SHA256, .., 2048..=8192)`, which rustls's
+/// `SUPPORTED_SIG_ALGS` reaches); and `b"..".len()` of a byte string a const fn's slice parameter was given, as the
+/// slice's (bytes' `Bytes::from_static(bytes)` of http's `HeaderValue::from_static("******")`, ureq's
+/// `REDACTED_LOCATION`). A panic of the const fn's loop, and a `len` of the program's for the array, still fail
+#[test]
+fn a_range_and_a_byte_string_through_a_const_fn_in_a_static() {
+    let source = r#"use std::ops::{Range, RangeInclusive};
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+#[derive(Debug)]
+struct P { min: u32, max: u32, d: &'static u8 }
+static D: u8 = 7;
+impl P {
+    const fn new(d: &'static u8, r: RangeInclusive<u32>) -> Self { Self { min: *r.start(), max: *r.end(), d } }
+    const fn half(r: Range<u32>) -> Self { P { min: r.start, max: r.end, d: &D } }
+}
+static A: P = P::new(&D, 2048..=8192);
+const B: P = P::new(&D, 3072..=(4096 * 2));
+static C: P = P::half(1..5);
+pub struct Vtable { pub clone: unsafe fn(&AtomicPtr<()>, *const u8, usize) -> usize }
+pub struct Bytes { ptr: *const u8, len: usize, data: AtomicPtr<()>, vtable: &'static Vtable }
+unsafe impl Sync for Bytes {}
+unsafe fn static_clone(_: &AtomicPtr<()>, _ptr: *const u8, len: usize) -> usize { len }
+const STATIC_VTABLE: Vtable = Vtable { clone: static_clone };
+impl Bytes {
+    pub const fn from_static(bytes: &'static [u8]) -> Self {
+        Bytes { ptr: bytes.as_ptr(), len: bytes.len(), data: AtomicPtr::new(ptr::null_mut()), vtable: &STATIC_VTABLE }
+    }
+    pub fn as_slice(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.ptr, self.len) } }
+}
+const fn is_valid_ascii(b: u8) -> bool { b >= 32 && b < 127 || b == b'\t' }
+pub struct HeaderValue { inner: Bytes, is_sensitive: bool }
+impl HeaderValue {
+    pub const fn from_static(src: &'static str) -> HeaderValue {
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !is_valid_ascii(bytes[i]) { panic!("HeaderValue::from_static with invalid bytes") }
+            i += 1;
+        }
+        HeaderValue { inner: Bytes::from_static(bytes), is_sensitive: false }
+    }
+}
+fn redacted() -> &'static HeaderValue {
+    static REDACTED: HeaderValue = HeaderValue::from_static("******");
+    &REDACTED
+}
+static E: Bytes = Bytes::from_static(b"abcd");
+static F: (usize, usize) = (b"abcde".len(), "xyz".len());
+fn main() {
+    println!("{:?} {:?} {:?}", A, B, C);
+    let h = redacted();
+    println!("{:?} {} {}", std::str::from_utf8(h.inner.as_slice()), h.is_sensitive, unsafe { (h.inner.vtable.clone)(&h.inner.data, h.inner.ptr, h.inner.len) });
+    println!("{} {:?} {:?}", h.inner.data.load(Ordering::Relaxed).is_null(), E.as_slice(), F);
+}
+"#;
+    let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let dir = std::env::temp_dir().join(format!("zust-const-range-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |src: &str| {
+        std::fs::write(dir.join("main.rs"), src).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(dir.join("main")).output().unwrap()
+    };
+    let b = build(source);
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    let run = std::process::Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "P { min: 2048, max: 8192, d: 7 } P { min: 3072, max: 8192, d: 7 } P { min: 1, max: 5, d: 7 }\nOk(\"******\") false 6\ntrue [97, 98, 99, 100] (5, 3)\n");
+    // (rustc's E0080 of the panic, and E0015 of the trait's `len`, which is no const fn)
+    for (bad, message) in [(r#"use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+pub struct Vtable { pub clone: unsafe fn(&AtomicPtr<()>, *const u8, usize) -> usize, pub drop: unsafe fn(*mut (), *const u8, usize) }
+pub struct Bytes { ptr: *const u8, len: usize, data: AtomicPtr<()>, vtable: &'static Vtable }
+unsafe impl Sync for Bytes {}
+unsafe fn static_clone(_: &AtomicPtr<()>, _ptr: *const u8, len: usize) -> usize { len }
+unsafe fn static_drop(_: *mut (), _: *const u8, _: usize) {}
+const STATIC_VTABLE: Vtable = Vtable { clone: static_clone, drop: static_drop };
+impl Bytes {
+    pub const fn from_static(bytes: &'static [u8]) -> Self {
+        Bytes { ptr: bytes.as_ptr(), len: bytes.len(), data: AtomicPtr::new(ptr::null_mut()), vtable: &STATIC_VTABLE }
+    }
+    pub fn as_slice(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.ptr, self.len) } }
+}
+const fn is_valid_ascii(b: u8) -> bool { b >= 32 && b < 127 || b == b'\t' }
+pub struct HeaderValue { inner: Bytes, is_sensitive: bool }
+impl HeaderValue {
+    pub const fn from_static(src: &'static str) -> HeaderValue {
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !is_valid_ascii(bytes[i]) { panic!("HeaderValue::from_static with invalid bytes") }
+            i += 1;
+        }
+        HeaderValue { inner: Bytes::from_static(bytes), is_sensitive: false }
+    }
+}
+fn f() -> &'static HeaderValue {
+    static REDACTED: HeaderValue = HeaderValue::from_static("**\n**");
+    &REDACTED
+}
+fn main() {
+    let h = f();
+    println!("{:?} {} {}", std::str::from_utf8(h.inner.as_slice()), h.is_sensitive, unsafe { (h.inner.vtable.clone)(&h.inner.data, h.inner.ptr, h.inner.len) });
+    println!("{}", h.inner.data.load(Ordering::Relaxed).is_null());
+}
+"#, "panicked (E0080)"), (r#"trait L { fn len(&self) -> usize; }
+impl L for [u8; 4] { fn len(&self) -> usize { 40 } }
+struct S { n: usize }
+static D: S = S { n: b"abcd".len() };
+fn main() { println!("{}", D.n); }
+"#, "in static `D`")] {
+        let b = build(bad);
+        assert!(!b.status.success() && String::from_utf8_lossy(&b.stderr).contains(message), "{}", String::from_utf8_lossy(&b.stderr));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 323: std's `impl Hash for ()`, which writes nothing: `().hash(&mut s)`, an `Arc<()>`'s, a `(u8, ())`'s and a
+/// derived Hash of a `()` field, and `()` as a HashSet's or a HashMap's key; and `vec![(); n]`, whose length is n
+/// (before, the Vec was empty)
+#[test]
+fn the_hash_of_a_unit_and_a_vec_of_units() {
+    let source = r#"use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::Arc;
+#[derive(Hash, PartialEq, Eq)]
+struct Tag(u8, ());
+#[derive(Hash)]
+struct Wrap<T> { v: T, p: PhantomData<T> }
+fn h<T: Hash + ?Sized>(t: &T) -> u64 {
+    let mut s = DefaultHasher::new();
+    t.hash(&mut s);
+    s.finish()
+}
+thread_local! { static N: Cell<u32> = Cell::new(0); }
+fn f() { N.with(|n| n.set(n.get() + 1)); }
+fn main() {
+    let mut s = DefaultHasher::new();
+    ().hash(&mut s);
+    let a: Arc<()> = Arc::new(());
+    a.hash(&mut s);
+    let r: Rc<()> = Rc::new(());
+    r.hash(&mut s);
+    let b: Box<()> = Box::new(());
+    b.hash(&mut s);
+    (&()).hash(&mut s);
+    (1u8, ()).hash(&mut s);
+    Some(()).hash(&mut s);
+    Hash::hash(&(), &mut s);
+    <() as Hash>::hash(&(), &mut s);
+    println!("{} {}", s.finish(), h(&1u8) == h(&(1u8, ())));
+    println!("{} {} {}", h(&()), h(&Tag(3, ())), h(&Wrap { v: (), p: PhantomData }));
+    let mut set = HashSet::new();
+    set.insert(());
+    set.insert(());
+    let mut m: HashMap<(), u8> = HashMap::new();
+    m.insert((), 1);
+    *m.entry(()).or_insert(0) += 2;
+    println!("{} {:?}", set.len(), m.get(&()));
+    let v = vec![f(); 3];
+    let k = 0;
+    let e: Vec<()> = vec![(); k];
+    let big = vec![(); 1 << 40];
+    let mut d = vec![(); 2];
+    d.push(());
+    d.extend(vec![(); 4]);
+    println!("{} {} {} {} {} {}", v.len(), e.len(), big.len(), d.len(), N.with(|n| n.get()), h(&v) == h(&[(), (), ()][..]));
+    println!("{:?}", vec![(); 2]);
+}
+"#;
+    let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let dir = std::env::temp_dir().join(format!("zust-unit-hash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(dir.join("main")).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "8412808445172076253 true\n15130871412783076140 5218271218080536521 15130871412783076140\n1 Some(3)\n3 0 1099511627776 7 1 true\n[(), ()]\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 323: a value of a generic struct whose arguments nothing else gives, coerced to a trait object, takes them
+/// from the one impl of the object's trait for the struct, as rustc's selection does: `Box::new(Vec::new())` to a
+/// `Box<dyn Write>`, `&mut Vec::new()` to a `&mut dyn Write`, a `&mut v` of a `let mut v = Vec::new()` passed to a
+/// `&mut dyn Write`, and a program's `&W::new()` to a `&dyn Sink` with `impl Sink for W<u16>`. A trait with no such
+/// impl, or with two, still gives the error (rustc's E0282, E0283 and E0277)
+#[test]
+fn a_new_vec_coerced_to_a_trait_object_takes_the_one_impl() {
+    let source = r#"use std::collections::VecDeque;
+use std::io::Write;
+trait Sink { fn n(&self) -> usize; }
+struct W<T>(Vec<T>);
+impl<T> W<T> { fn new() -> Self { W(Vec::new()) } }
+impl Sink for W<u16> { fn n(&self) -> usize { 16 } }
+fn put(w: &mut dyn Write) { w.write_all(b"hi").unwrap(); }
+fn out(stdout: bool) -> Box<dyn Write> {
+    if stdout { Box::new(std::io::stdout()) } else { Box::new(Vec::new()) }
+}
+fn main() {
+    let mut b: Box<dyn Write> = Box::new(Vec::new());
+    b.write_all(b"x").unwrap();
+    let mut v = Vec::new();
+    put(&mut v);
+    let w: &mut dyn Write = &mut Vec::new();
+    w.write_all(b"y").unwrap();
+    let mut d: Box<dyn Write + Send> = Box::new(VecDeque::new());
+    d.write_all(b"zz").unwrap();
+    let mut o = out(false);
+    o.write_all(b"x").unwrap();
+    let mut ws: Vec<Box<dyn Write>> = Vec::new();
+    ws.push(Box::new(Vec::new()));
+    let s: Box<dyn Sink> = Box::new(W::new());
+    let r: &dyn Sink = &W::new();
+    println!("{:?} {} {} {}", v, ws.len(), s.n(), r.n());
+}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (bad, line) in [(r#"use std::fmt::Debug;
+fn main() {
+    let b: Box<dyn Debug> = Box::new(Vec::new());
+    println!("{:?}", b);
+}
+"#, 3), (r#"trait Sink { fn n(&self) -> usize; }
+struct W<T>(Vec<T>);
+impl<T> W<T> { fn new() -> Self { W(Vec::new()) } }
+impl Sink for W<u16> { fn n(&self) -> usize { 16 } }
+impl Sink for W<u8> { fn n(&self) -> usize { 8 } }
+fn main() {
+    let r: &dyn Sink = &W::new();
+    println!("{}", r.n());
+}
+"#, 7), (r#"use std::io::Read;
+fn main() {
+    let mut b: Box<dyn Read> = Box::new(Vec::new());
+    let mut s = String::new();
+    b.read_to_string(&mut s).unwrap();
+}
+"#, 3)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-object-one-impl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(dir.join("main")).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "[104, 105] 1 16 16\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 324: an integer literal whose type only the one impl that fits decides takes it, as rustc selects that impl
+/// and not the i32 default: the elements of an array literal passed for a bound (`f([1, 2])` with `impl<const N: usize>
+/// AsSendBody for [u8; N]`, `g(&a)` of a `let a = [1, 2]` with `impl Num for &[u8; 2]`), and a literal among the
+/// arguments of a struct coerced to a trait object or passed for a bound (`&q` of a `let q = W(3)` to a `&dyn Sink`
+/// with `impl Sink for W<u16>` beside `impl Sink for W<String>`, `&W(Some(6))` with `impl Sink for W<Option<u8>>`), of
+/// a std trait too (a Vec and a `Cursor<Vec<_>>` of literals to a `dyn Write`). Two impls that fit, a length no impl
+/// has, or a literal out of the impl's range still give the error (rustc's E0277 and the overflowing literal lint)
+#[test]
+fn an_integer_literal_takes_the_type_of_the_one_impl_that_fits() {
+    let source = r#"use std::io::Write;
+trait AsSendBody { fn n(&self) -> usize; }
+impl<const N: usize> AsSendBody for [u8; N] { fn n(&self) -> usize { N } }
+impl<const N: usize> AsSendBody for &[u8; N] { fn n(&self) -> usize { N + 100 } }
+fn f(x: impl AsSendBody) -> usize { x.n() }
+trait Num { fn n(&self) -> u32; }
+impl Num for &[u8; 2] { fn n(&self) -> u32 { self[0] as u32 + self[1] as u32 } }
+fn g<T: Num>(t: T) -> u32 { t.n() }
+trait Sink { fn n(&self) -> usize; }
+struct W<T>(T);
+impl Sink for W<u16> { fn n(&self) -> usize { std::mem::size_of::<Self>() } }
+impl Sink for W<String> { fn n(&self) -> usize { 99 } }
+impl Sink for W<Option<u8>> { fn n(&self) -> usize { std::mem::size_of::<Self>() + 10 } }
+fn total<T: Sink>(x: &T) -> usize { x.n() }
+fn put(w: &mut dyn Write) { w.write_all(b"ab").unwrap(); }
+fn main() {
+    let a = [1, 2];
+    let q = W(3);
+    let rq: &dyn Sink = &q;
+    let b: Box<dyn Sink> = Box::new(W(4));
+    let mut o: Box<dyn Write> = Box::new(vec![1, 2]);
+    o.write_all(b"x").unwrap();
+    let mut v = vec![0];
+    put(&mut v);
+    let mut c = std::io::Cursor::new(vec![9]);
+    put(&mut c);
+    let o: &dyn Sink = &W(Some(6));
+    println!("{} {} {} {} {} {} {} {:?} {:?} {}", f([1, 2]), f(&[1, 2, 3]), g(&a), rq.n(), b.n(), total(&W(5)), a.len(), v, c.into_inner(), o.n());
+}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (bad, line) in [(r#"trait Num { fn n(&self) -> u32; }
+impl Num for [u8; 3] { fn n(&self) -> u32 { 8 } }
+fn g<T: Num>(t: T) -> u32 { t.n() }
+fn main() {
+    println!("{}", g([1, 2]));
+}
+"#, 5), (r#"trait Num { fn n(&self) -> u32; }
+impl Num for [u8; 2] { fn n(&self) -> u32 { 8 } }
+fn g<T: Num>(t: T) -> u32 { t.n() }
+fn main() {
+    println!("{}", g([1, 300]));
+}
+"#, 5), (r#"trait Sink { fn n(&self) -> usize; }
+struct W<T>(T);
+impl Sink for W<u16> { fn n(&self) -> usize { 16 } }
+impl Sink for W<u32> { fn n(&self) -> usize { 32 } }
+fn main() {
+    let q = W(3);
+    let rq: &dyn Sink = &q;
+    println!("{}", rq.n());
+}
+"#, 7), (r#"use std::io::Write;
+fn main() {
+    let mut v = Vec::new();
+    v.push(300);
+    let w: &mut dyn Write = &mut v;
+    w.write_all(b"x").unwrap();
+}
+"#, 4)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-literal-one-impl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(dir.join("main")).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "2 103 3 2 2 2 2 [0, 97, 98] [97, 98] 12\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A range's iterator methods called on a variable a `let` binds it to (`let r = 0..5; r.collect()`, `r.next()`), the
+/// `len()` of a range in parentheses and of the adapters and slice iterators std gives ExactSizeIterator
+/// (`v.iter().skip(1).len()`, `v.chunks(2).len()`), in a program with no other iterator to bring the impls: each is
+/// checked alone, as the prelude is selected for it. A trait's method of other instances only (`(0..5i64).len()`, of
+/// the integer ranges' ExactSizeIterator; `impl L for W<u8>` on a `W<i64>`) is rustc's E0599, not a mismatch
+#[test]
+fn range_and_adapter_methods_without_other_iterators() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-range-methods-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (body, out)) in [
+        ("let r = 0..5; let v: Vec<i32> = r.collect(); println!(\"{:?}\", v);", "[0, 1, 2, 3, 4]"),
+        ("let mut r = 2..9usize; r.next(); println!(\"{} {}\", r.len(), r.sum::<usize>());", "6 33"),
+        ("let r = 1..=4; println!(\"{}\", r.product::<i32>());", "24"),
+        ("let r = 0..4; let mut s = 0; for (i, x) in r.enumerate() { s += i as i32 * x; } println!(\"{}\", s);", "14"),
+        ("println!(\"{} {}\", (0..5).len(), (0..5isize).step_by(2).len());", "5 3"),
+        ("let v = vec![1, 2, 3]; println!(\"{} {} {} {}\", v.iter().skip(1).len(), v.iter().map(|x| x + 1).len(), v.chunks(2).len(), v.iter().take(2).len());", "2 3 2 2"),
+        ("let s = \"abc\"; println!(\"{}\", s.bytes().skip(1).len());", "2"),
+        ("let r = (0..4); println!(\"{}\", r.len());", "4"),
+    ].into_iter().enumerate() {
+        let source = format!("fn main() {{\n    {body}\n}}\n");
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("m{i}.rs")), dir.join(format!("m{i}")));
+        std::fs::write(&src, &source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), format!("{out}\n"), "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, line, method) in [("fn main() {\n    let n = (0..5i64).len();\n    println!(\"{}\", n);\n}\n", 2, "len"), (r#"struct W<T>(T);
+trait L { fn l(&self) -> usize; }
+impl L for W<u8> { fn l(&self) -> usize { 1 } }
+impl L for W<u16> { fn l(&self) -> usize { 2 } }
+fn main() {
+    let w = W(5i64);
+    let n = w.l();
+    println!("{}", n);
+}
+"#, 7, "l")] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(&format!("no method named `{method}`")), "{bad}\n{errors:?}");
+    }
+}
+
+/// A loop over a range that is no literal of the `for` (`let r = 0..3; for i in r`, `for i in &mut r`, `for i in
+/// r.clone()`, a parameter's `r: Range<i32>`, a field's, a function's result, `'a'..='e'`, `(0..n).rev()` bound
+/// first) and `r.clone().count()`: the loop goes by the range's next, std's Iterator, which the prelude has only with
+/// the iterators; so do a clone of a map or a VecDeque, `for (k, v) in m.clone()`. A loop over `&r` is rustc's E0277
+#[test]
+fn loops_over_range_values() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-range-loops-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"fn main() {
+    let r = 0..3;
+    for i in r { print!("{} ", i); }
+    println!();
+}
+"#, "0 1 2 \n"),
+        (r#"fn main() {
+    let r = 0..3; let n = r.clone().count(); for i in r { print!("{}", i); } println!(" {}", n);
+}
+"#, "012 3\n"),
+        (r#"fn main() {
+    let mut r = 0..6;
+    for i in &mut r { if i == 2 { break; } print!("{} ", i); }
+    println!("{:?}", r);
+}
+"#, "0 1 3..6\n"),
+        (r#"fn main() {
+    let r = 1..=4;
+    let mut s = 0;
+    for i in r.clone() { s += i; }
+    println!("{} {:?}", s, r);
+}
+"#, "10 1..=4\n"),
+        (r#"fn main() {
+    let r = 2..5u8;
+    let c = r.clone().count();
+    let m = r.clone().max();
+    for (k, i) in r.enumerate() { print!("{}:{} ", k, i); }
+    println!("{} {:?}", c, m);
+}
+"#, "0:2 1:3 2:4 3 Some(4)\n"),
+        (r#"use std::ops::Range;
+fn sum(r: Range<i32>) -> i32 { let mut s = 0; for i in r { s += i; } s }
+fn main() { println!("{}", sum(1..4)); }
+"#, "6\n"),
+        (r#"struct S { r: std::ops::Range<usize> }
+fn main() { let s = S { r: 0..3 }; for i in s.r { print!("{}", i); } println!(); }
+"#, "012\n"),
+        (r#"fn main() { let n = 5; let r = (0..n).rev(); for i in r { print!("{}", i); } println!(); }
+"#, "43210\n"),
+        (r#"fn main() { let r = 'a'..='e'; for c in r { print!("{}", c); } println!(); }
+"#, "abcde\n"),
+        (r#"fn main() { let r = 0..3; let t = r.clone(); for i in t { print!("{}", i); } println!(" {:?}", r); }
+"#, "012 0..3\n"),
+        (r#"use std::collections::HashMap;
+fn main() { let mut m = HashMap::new(); m.insert(1, 2); let mut s = 0; for (k, v) in m.clone() { s += k + v; } println!("{} {}", s, m.len()); }
+"#, "3 1\n"),
+        (r#"use std::collections::VecDeque;
+fn main() { let mut d = VecDeque::new(); d.push_back(3); for x in d.clone() { print!("{}", x); } println!(" {}", d.len()); }
+"#, "3 1\n"),
+        (r#"struct S { r: std::ops::RangeInclusive<u8> }
+fn main() { let s = S { r: 1..=3 }; for i in s.r.clone() { print!("{}", i); } println!(" {:?}", s.r); }
+"#, "123 1..=3\n"),
+        (r#"use std::ops::Range;
+fn f(r: &mut Range<usize>) -> usize { let mut s = 0; for i in r { if i > 2 { break; } s += i; } s }
+fn main() { let mut r = 0..10; println!("{} {:?}", f(&mut r), r); }
+"#, "3 4..10\n"),
+        (r#"use std::ops::Range;
+fn rng() -> Range<usize> { 0..3 }
+fn main() { for i in rng() { print!("{}", i); } println!(); }
+"#, "012\n"),
+        (r#"use std::ops::RangeInclusive;
+fn total(r: RangeInclusive<u32>) -> u32 { r.sum() }
+fn main() { println!("{}", total(1..=4)); }
+"#, "10\n"),
+        (r#"fn main() { let r = 0..3; let s = r; for i in s { print!("{}", i); } println!(); }
+"#, "012\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("l{i}.rs")), dir.join(format!("l{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, line, msg) in [
+        ("fn main() {\n    let r = 0..3;\n    for i in &r { print!(\"{}\", i); }\n}\n", 3, "`&Range<i32>` is not an iterator"),
+        ("fn main() {\n    let r = 0..3;\n    for i in r { print!(\"{}\", i); }\n    for i in r { print!(\"{}\", i); }\n}\n", 4, "use of moved value: `r`"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(msg), "{bad}\n{errors:?}");
+    }
+}
+
+/// A range that is a value of a list or a branch, looped over later by its next (std's Iterator, which the prelude has
+/// only with the iterators): an element of an array, a `vec!` or a tuple (`[0..2, 3..5]`, `[(0..2), (5..7)]`,
+/// `(0..2, 3..5)`), or the value of an `if`'s block or a match arm (`if a { 0..3 } else { 5..7 }`)
+#[test]
+fn loops_over_ranges_of_lists_and_branches() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-range-values-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"fn main() {
+    let rs = [0..2, 3..5]; for r in rs { for i in r { print!("{}", i); } } println!();
+}
+"#, "0134\n"),
+        (r#"fn main() { let a = true; let r = if a { 0..3 } else { 5..7 }; for i in r { print!("{}", i); } println!(); }
+"#, "012\n"),
+        (r#"fn main() { let ranges = [(0..2), (5..7)]; for r in ranges.iter() { for i in r.clone() { print!("{}", i); } } println!(); }
+"#, "0156\n"),
+        (r#"fn main() {
+    let spans = vec![(0..2), (5..7)];
+    let mut n = 0;
+    for s in &spans { for i in s.clone() { n += i; } }
+    println!("{}", n);
+}
+"#, "12\n"),
+        (r#"fn main() {
+    let cs = ['a'..='c', 'x'..='z'];
+    let mut out = String::new();
+    for r in cs { for c in r { out.push(c); } }
+    println!("{}", out);
+}
+"#, "abcxyz\n"),
+        (r#"fn main() {
+    let (a, b) = (0..2, 3..5);
+    let mut v = vec![];
+    for i in a { v.push(i); }
+    for i in b { v.push(i); }
+    println!("{:?}", v);
+}
+"#, "[0, 1, 3, 4]\n"),
+        (r#"fn main() {
+    let k = 1;
+    let r = match k { 0 => 0..3, 1 => 3..5, _ => 5..9 };
+    for i in r { print!("{}", i); }
+    println!();
+}
+"#, "34\n"),
+        (r#"fn main() {
+    let s = "hello world";
+    let a = true;
+    let span = if a { 0..5 } else { 6..11 };
+    println!("{}", &s[span]);
+}
+"#, "hello\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("v{i}.rs")), dir.join(format!("v{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The `len()` of an iterator a `let` holds (std's ExactSizeIterator, which the prelude has only for a program that
+/// asks one's len): of an adapter a slice's or a Vec's iterator makes (`let it = v.iter().skip(1); it.len()`, a map,
+/// an enumerate, a take, the chunks, a zip of a skip), of one of a range (`let r = (0..5isize).step_by(2); r.len()`,
+/// also of a range a `let` binds before), and of a str's bytes (`s.bytes().len()`, and one held in a variable)
+#[test]
+fn len_of_adapters_held_in_variables() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-adapter-len-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        ("fn main() {\n    let v = vec![1, 2, 3]; let it = v.iter().skip(1); println!(\"{}\", it.len());\n}\n", "2\n"),
+        ("fn main() {\n    let v = vec![1, 2, 3]; let it = v.iter().map(|x| x * 2); println!(\"{}\", it.len());\n}\n", "3\n"),
+        ("fn main() {\n    let v = vec![1, 2, 3, 4]; let it = v.chunks(2); println!(\"{}\", it.len());\n}\n", "2\n"),
+        ("fn main() {\n    let v = vec![1, 2, 3]; let mut it = v.iter().skip(1); it.next(); println!(\"{}\", it.len());\n}\n", "1\n"),
+        ("fn main() {\n    let v = vec![1, 2, 3]; let it = v.into_iter().take(2); println!(\"{}\", it.len());\n}\n", "2\n"),
+        ("fn main() {\n    let a = [1, 2, 3]; let it = a.iter().zip(a.iter().skip(1)); println!(\"{}\", it.len());\n}\n", "2\n"),
+        ("fn main() {\n    let a = [1, 2, 3];\n    println!(\"{}\", a.iter().zip(a.iter().skip(1)).len());\n}\n", "2\n"),
+        ("fn main() {\n    let r = (0..5isize).step_by(2); println!(\"{}\", r.len());\n}\n", "3\n"),
+        ("fn main() {\n    let r = 0..10u32;\n    let s = r.step_by(3);\n    println!(\"{}\", s.len());\n}\n", "4\n"),
+        ("fn main() {\n    let w = (0..3usize).enumerate();\n    let v: Vec<u32> = (0..5).map(|x| x + 1).collect();\n    println!(\"{} {}\", v.len(), w.len());\n}\n", "5 3\n"),
+        ("fn main() {\n    let s = \"h\u{e9}llo\";\n    let b = s.bytes();\n    println!(\"{} {}\", b.len(), s.bytes().len());\n}\n", "6 6\n"),
+        ("fn main() {\n    let s = String::from(\"abcdef\");\n    let mut it = s.bytes().skip(2);\n    it.next();\n    println!(\"{}\", it.len());\n}\n", "3\n"),
+        ("fn main() {\n    let (a, b) = (\"hello\", \"world\");\n    let z = a.bytes().zip(b.bytes());\n    println!(\"{}\", z.len());\n}\n", "5\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("l{i}.rs")), dir.join(format!("l{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    // (an i64's range has no exact length, nor has a str's chars: rustc's E0599)
+    for bad in [
+        "fn main() {\n    let r = 0..5i64;\n    let it = r.step_by(2);\n    println!(\"{}\", it.len());\n}\n",
+        "fn main() {\n    let s = \"abc\";\n    let it = s.chars();\n    println!(\"{}\", it.len());\n}\n",
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == 4, "{bad}\n{errors:?}");
+    }
+}
+
+/// A `for` loop over a range value in a function that names nothing of the prelude (std's Iterator of the ranges, which
+/// the selection looks for in an item only when it has a `for` and a `..`): `let r = 0..self.n; for i in r`,
+/// `let r = match k { 0 => 0..3, .. }; for _ in r`, the range of a pair's fields, a loop over `&mut r` and then `r`, and
+/// over an `if`'s range; and of a range of byte or char literals or of one and a variable (`b'a'..=n`, `'a'..=c`,
+/// `b'0'..=b'9'`)
+#[test]
+fn loops_over_ranges_in_items_naming_nothing() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-nameless-loops-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"fn pick(k: u8) -> usize {
+    let r = match k { 0 => 0..3, 1 => 3..5, _ => 5..9 };
+    let mut c = 0;
+    for _ in r { c += 1; }
+    c
+}
+fn main() { println!("{} {} {}", pick(0), pick(1), pick(2)); }
+"#, "3 2 4\n"),
+        (r#"struct S { n: u32 }
+impl S {
+    fn total(&self) -> u32 {
+        let r = 0..self.n;
+        let mut c = 0;
+        for i in r { c += i; }
+        c
+    }
+}
+fn main() { let s = S { n: 5 }; println!("{}", s.total()); }
+"#, "10\n"),
+        (r#"fn f(rs: &[(u8, u8)]) -> u32 {
+    let mut c = 0;
+    for &(a, b) in rs { let r = a..b; for _ in r { c += 1; } }
+    c
+}
+fn main() { println!("{}", f(&[(0, 3), (5, 6)])); }
+"#, "4\n"),
+        (r#"fn f(n: u32) -> u32 { let mut s = 0; let mut r = 0..n; for i in &mut r { s += i; if i > 1 { break; } } for i in r { s += i * 10; } s }
+fn main() {
+    println!("{}", f(5));
+}
+"#, "73\n"),
+        (r#"fn f(n: usize) -> usize { let r = 0..n; let s = r; let mut c = 0; for _ in s { c += 1; } c }
+fn main() {
+    println!("{}", f(3));
+}
+"#, "3\n"),
+        (r#"fn f(n: i64) -> i64 { let (a, b) = (0..n, n..n + 2); let mut s = 0; for i in a { s += i; } for i in b { s += i; } s }
+fn main() {
+    println!("{}", f(3));
+}
+"#, "10\n"),
+        (r#"fn f(k: bool) -> u32 { let mut c = 0; for i in if k { 0..2 } else { 3..9 } { c += i; } c }
+fn main() {
+    println!("{}", f(false));
+}
+"#, "33\n"),
+        (r#"fn f(n: u8) -> u32 { let r = b'a'..=n; let mut c = 0; for _ in r { c += 1; } c }
+fn main() {
+    println!("{}", f(b'e'));
+}
+"#, "5\n"),
+        (r#"fn f(c: char) -> u32 { let r = 'a'..=c; let mut n = 0; for _ in r { n += 1; } n }
+fn main() {
+    println!("{}", f('d'));
+}
+"#, "4\n"),
+        (r#"fn f() -> u32 { let r = b'0'..=b'9'; let mut n = 0; for _ in r { n += 1; } n }
+fn main() {
+    println!("{}", f());
+}
+"#, "10\n"),
+        (r#"fn f(b: u8) -> u32 { let r = b'0'..b; let mut n = 0; for _ in r { n += 1; } n }
+fn main() {
+    println!("{}", f(b'5'));
+}
+"#, "5\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("n{i}.rs")), dir.join(format!("n{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// std's Default of an array: core's is for each length up to 32, by the element's, and for `[T; 0]`, none for a
+/// const parameter's length. A derived Default of a struct with a `[u8; N]` field (or one in a tuple, a Box or an
+/// array) is rustc's E0277 unless a where clause asks it, and so is `Default::default()` or `unwrap_or_default()` of
+/// a `[u8; 40]`, of a `[X; 2]` of an X with no Default, or of a tuple or a Box of one; an Option or a Vec of one
+/// defaults
+#[test]
+fn default_of_arrays_beyond_core_impls() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-array-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        ("#[derive(Default, Debug)]\nstruct F<const N: usize> where [u8; N]: Default { d: [u8; N] }\nfn main() { println!(\"{:?}\", F::<3>::default()); }\n", "F { d: [0, 0, 0] }\n"),
+        ("#[derive(Default, Debug)]\nstruct G<const N: usize> { d: Option<[u8; N]>, v: Vec<[u8; N]>, e: [u8; 0] }\nfn main() { println!(\"{:?}\", G::<3>::default()); }\n", "G { d: None, v: [], e: [] }\n"),
+        ("#[derive(Default, Debug)]\nenum I<const N: usize> { #[default] A, B([u8; N]) }\nfn main() { println!(\"{:?}\", I::<3>::default()); }\n", "A\n"),
+        ("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]\nstruct J<const N: usize> { d: [u8; N] }\nfn main() { println!(\"{:?}\", J::<3> { d: [1; 3] }); }\n", "J { d: [1, 1, 1] }\n"),
+        ("struct X;\nfn main() { let _a: [X; 0] = Default::default(); let _b: [u8; 32] = Default::default(); let _c: [[u8; 4]; 32] = Default::default(); println!(\"ok\"); }\n", "ok\n"),
+        ("#[derive(Default)]\nstruct W { a: u8 }\nfn main() { let _a: [W; 3] = Default::default(); let _b: (W, [W; 2]) = Default::default(); let _c: Box<[u8; 8]> = Default::default(); println!(\"ok\"); }\n", "ok\n"),
+        ("#[derive(Default, Debug)] struct W(u8);\nfn main() { let a: (W, u8, [W; 2], Box<W>) = Default::default(); let b: (String, Vec<u8>, Option<[u8; 40]>) = Default::default(); println!(\"{:?} {:?}\", a, b); }\n", "(W(0), 0, [W(0), W(0)], W(0)) (\"\", [], None)\n"),
+        ("fn mk<T: Default, const N: usize>() -> [T; N] { std::array::from_fn(|_| T::default()) }\nfn main() { let a: [u8; 40] = mk(); let b: [u8; 32] = Default::default(); let c = <[u8; 4]>::default(); println!(\"{} {} {:?}\", a.len(), b.len(), c); }\n", "40 32 [0, 0, 0, 0]\n"),
+        ("fn main() { let v: Vec<[u8; 40]> = Vec::default(); let m: std::collections::HashMap<u8, [u8; 40]> = Default::default(); println!(\"{} {}\", v.len(), m.len()); }\n", "0 0\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("d{i}.rs")), dir.join(format!("d{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, line, col, ty) in [
+        ("#[derive(Default)]\nstruct A<const N: usize> { x: u8, d: [u8; N] }\nfn main() { let _ = A::<2> { x: 0, d: [0; 2] }; }\n", 2, 35, "[u8; N]"),
+        ("#[derive(Default)]\nstruct B<T, const N: usize> { d: [T; N] }\nfn main() { let _ = B::<u8, 2> { d: [0; 2] }; }\n", 2, 31, "[T; N]"),
+        ("#[derive(Default)]\nstruct C<const N: usize> { d: ([u8; N], u8) }\nfn main() { let _ = C::<2> { d: ([0; 2], 0) }; }\n", 2, 28, "[u8; N]"),
+        ("#[derive(Default)]\nstruct D<const N: usize> { d: Box<[u8; N]> }\nfn main() { let _ = D::<2> { d: Box::new([0; 2]) }; }\n", 2, 28, "[u8; N]"),
+        ("#[derive(Default)]\nstruct E<const N: usize> { d: [[u8; N]; 2] }\nfn main() { let _ = E::<2> { d: [[0; 2]; 2] }; }\n", 2, 28, "[u8; N]"),
+        ("#[derive(Default, Debug)]\nstruct H<const N: usize>([u8; N]);\nfn main() { println!(\"{:?}\", H::<3>([0; 3])); }\n", 2, 26, "[u8; N]"),
+        ("fn main() { let b: [u8; 40] = Default::default(); println!(\"{}\", b.len()); }\n", 1, 31, "[u8; 40]"),
+        ("fn main() { let o: Option<[u8; 40]> = None; let a = o.unwrap_or_default(); println!(\"{}\", a.len()); }\n", 1, 55, "[u8; 40]"),
+        ("struct X;\nfn main() { let _a: [X; 2] = Default::default(); }\n", 2, 30, "X"),
+        ("fn main() { let _a: ([u8; 40], u8) = Default::default(); }\n", 1, 38, "[u8; 40]"),
+        ("fn main() { let _a: [[u8; 40]; 2] = Default::default(); }\n", 1, 37, "[u8; 40]"),
+        ("fn main() { let o: Option<[u8; 33]> = Some([1; 33]); println!(\"{}\", o.unwrap_or_default().len()); }\n", 1, 71, "[u8; 33]"),
+        ("fn main() { let r: Result<[u8; 64], ()> = Err(()); println!(\"{}\", r.unwrap_or_default().len()); }\n", 1, 69, "[u8; 64]"),
+        ("fn main() { let _c: Box<[u8; 40]> = Default::default(); }\n", 1, 37, "[u8; 40]"),
+        ("struct X;\nfn main() { let _a: (X, u8) = Default::default(); }\n", 2, 31, "X"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (line, col), "{bad}\n{errors:?}");
+        assert!(errors[0].msg.contains(&format!("the trait bound `{ty}: Default` is not satisfied (E0277)")), "{bad}\n{errors:?}");
+    }
+}
+
+/// std's derivable traits of a trait object of the program's (`dyn Shape`): a derive (Debug, Clone, Default, PartialEq,
+/// Eq, PartialOrd, Ord, Hash) of a struct with a field holding one (in a Box, a Vec, an Option, an Rc, an Arc, a
+/// reference or a tuple) is rustc's E0277 or E0369 unless the trait's supertraits or the program's impls for the object
+/// or its Box give it, and no object is Clone or Default (`dyn Fn()` neither). The program's `impl Debug for dyn
+/// Shape`, `impl PartialEq for dyn Shape` or `for Box<dyn Shape>`, `impl Hash for dyn Shape` and `impl Default for
+/// Box<dyn Shape>` are called by the derives, by `==` and by a HashSet. A struct's derived PartialEq of a field that
+/// is directly a `Box<dyn Shape>` or an `Rc<dyn Shape>` of an object that compares is rustc's E0507. An empty Box of a
+/// struct with an unsized tail at `Box<[u8]>`'s dangling address (bstr's `Box<BStr>`) is dropped without a free
+#[test]
+fn trait_objects_and_std_derivable_traits() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-dyn-derives-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"use std::fmt;
+trait T { fn name(&self) -> String; }
+impl fmt::Debug for dyn T { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "<{}>", self.name()) } }
+struct A;
+impl T for A { fn name(&self) -> String { "a".into() } }
+#[derive(Debug)]
+struct S { t: Box<dyn T>, v: Vec<Box<dyn T>> }
+fn main() { println!("{:?}", S { t: Box::new(A), v: vec![Box::new(A)] }); }
+"#, r#"S { t: <a>, v: [<a>] }
+"#),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+struct A(u32);
+impl T for A { fn id(&self) -> u32 { self.0 } }
+#[derive(PartialEq)]
+struct S { v: Vec<Box<dyn T>>, o: Option<Box<dyn T>> }
+fn main() { let a = S { v: vec![Box::new(A(1))], o: None }; let b = S { v: vec![Box::new(A(1))], o: None }; println!("{}", a == b); }
+"#, r#"true
+"#),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for Box<dyn T> { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+struct A(u32);
+impl T for A { fn id(&self) -> u32 { self.0 } }
+#[derive(PartialEq)]
+struct S { v: Vec<Box<dyn T>>, o: Option<Box<dyn T>> }
+fn main() { let a = S { v: vec![Box::new(A(1))], o: None }; let b = S { v: vec![Box::new(A(2))], o: None }; println!("{}", a == b); }
+"#, r#"false
+"#),
+        (r#"use std::hash::{Hash, Hasher};
+trait T { fn key(&self) -> u64; }
+impl Hash for dyn T { fn hash<H: Hasher>(&self, h: &mut H) { self.key().hash(h) } }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.key() == o.key() } }
+impl Eq for dyn T {}
+impl T for u64 { fn key(&self) -> u64 { *self } }
+#[derive(Hash, PartialEq, Eq)]
+struct S { v: Vec<Box<dyn T>> }
+fn main() { let mut set = std::collections::HashSet::new(); set.insert(S { v: vec![Box::new(1u64)] }); set.insert(S { v: vec![Box::new(1u64)] }); println!("{}", set.len()); }
+"#, r#"1
+"#),
+        (r#"trait T { fn go(&self) -> u8; }
+struct Z;
+impl T for Z { fn go(&self) -> u8 { 0 } }
+impl Default for Box<dyn T> { fn default() -> Self { Box::new(Z) } }
+#[derive(Default)]
+struct S { t: Box<dyn T>, o: Option<Box<dyn T>>, v: Vec<Box<dyn T>> }
+fn main() { let s = S::default(); println!("{} {} {}", s.t.go(), s.o.is_none(), s.v.len()); }
+"#, r#"0 true 0
+"#),
+        (r#"use std::fmt;
+trait T { fn n(&self) -> u8; }
+impl fmt::Debug for dyn T + Send { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "T({})", self.n()) } }
+impl T for u8 { fn n(&self) -> u8 { *self } }
+#[derive(Debug)]
+struct S { t: Box<dyn T + Send> }
+fn main() { println!("{:?}", S { t: Box::new(9u8) }); }
+"#, r#"S { t: T(9) }
+"#),
+        (r#"use std::fmt;
+trait Conv<X> { fn conv(&self, x: X) -> X; }
+impl fmt::Debug for dyn Conv<u8> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "conv {}", self.conv(1)) } }
+struct D;
+impl Conv<u8> for D { fn conv(&self, x: u8) -> u8 { x * 2 } }
+#[derive(Debug)]
+struct S { c: Box<dyn Conv<u8>> }
+fn main() { println!("{:?}", S { c: Box::new(D) }); }
+"#, r#"S { c: conv 2 }
+"#),
+        (r#"use std::hash::{Hash, Hasher};
+use std::collections::{HashMap, HashSet};
+trait T { fn key(&self) -> u64; }
+impl Hash for Box<dyn T> { fn hash<H: Hasher>(&self, h: &mut H) { self.key().hash(h) } }
+impl PartialEq for Box<dyn T> { fn eq(&self, o: &Self) -> bool { self.key() == o.key() } }
+impl Eq for Box<dyn T> {}
+impl T for u64 { fn key(&self) -> u64 { *self } }
+fn main() {
+    let mut s: HashSet<Box<dyn T>> = HashSet::new(); s.insert(Box::new(1u64)); s.insert(Box::new(1u64)); s.insert(Box::new(2u64));
+    let mut m: HashMap<Box<dyn T>, &str> = HashMap::new(); m.insert(Box::new(5u64), "five");
+    println!("{} {:?}", s.len(), m.get(&(Box::new(5u64) as Box<dyn T>)));
+}
+"#, r#"2 Some("five")
+"#),
+        (r#"use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
+trait T { fn key(&self) -> u64; }
+impl Hash for dyn T { fn hash<H: Hasher>(&self, h: &mut H) { self.key().hash(h) } }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.key() == o.key() } }
+impl Eq for dyn T {}
+impl T for u64 { fn key(&self) -> u64 { *self } }
+fn main() {
+    let a = 1u64; let b = 1u64; let c = 3u64;
+    let mut s: HashSet<&dyn T> = HashSet::new(); s.insert(&a); s.insert(&b); s.insert(&c);
+    let mut t: HashSet<Box<dyn T>> = HashSet::new(); t.insert(Box::new(4u64)); t.insert(Box::new(4u64));
+    println!("{} {}", s.len(), t.len());
+}
+"#, r#"2 1
+"#),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+struct A(u32);
+impl T for A { fn id(&self) -> u32 { self.0 } }
+fn main() {
+    let a: Box<dyn T> = Box::new(A(1)); let b: Box<dyn T> = Box::new(A(1));
+    println!("{}", a == b);
+    let x: &dyn T = &A(2); let y: &dyn T = &A(3); println!("{}", x == y);
+    let v: Vec<Box<dyn T>> = vec![Box::new(A(1))]; let w: Vec<Box<dyn T>> = vec![Box::new(A(1))]; println!("{}", v == w);
+}
+"#, r#"true
+false
+true
+"#),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for Box<dyn T> { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+struct A(u32);
+impl T for A { fn id(&self) -> u32 { self.0 } }
+fn main() {
+    let a: Box<dyn T> = Box::new(A(1)); let b: Box<dyn T> = Box::new(A(1));
+    println!("{}", a == b);
+    let v: Vec<Box<dyn T>> = vec![Box::new(A(1))]; let w: Vec<Box<dyn T>> = vec![Box::new(A(2))]; println!("{}", v == w);
+    let o: Option<Box<dyn T>> = Some(Box::new(A(3))); println!("{}", o == None);
+}
+"#, r#"true
+false
+false
+"#),
+        (r#"use std::fmt::Debug;
+trait T: Debug { fn go(&self) -> u8; }
+#[derive(Debug)] struct A(u8);
+impl T for A { fn go(&self) -> u8 { self.0 } }
+#[derive(Debug)]
+struct S { t: Box<dyn T>, v: Vec<Box<dyn T>>, r: std::rc::Rc<dyn T>, o: Option<Box<dyn T>> }
+fn main() { let s = S { t: Box::new(A(1)), v: vec![Box::new(A(2))], r: std::rc::Rc::new(A(3)), o: None }; println!("{:?} {}", s, s.t.go() + s.v[0].go() + s.r.go()); }
+"#, r#"S { t: A(1), v: [A(2)], r: A(3), o: None } 6
+"#),
+        (r#"trait Shape { fn area(&self) -> f64; fn box_clone(&self) -> Box<dyn Shape>; }
+impl Clone for Box<dyn Shape> { fn clone(&self) -> Self { self.box_clone() } }
+#[derive(Clone)] struct Sq(f64);
+impl Shape for Sq { fn area(&self) -> f64 { self.0 * self.0 } fn box_clone(&self) -> Box<dyn Shape> { Box::new(self.clone()) } }
+#[derive(Clone)]
+struct Scene { shapes: Vec<Box<dyn Shape>>, main: Box<dyn Shape>, opt: Option<Box<dyn Shape>> }
+fn main() { let s = Scene { shapes: vec![Box::new(Sq(2.0))], main: Box::new(Sq(1.0)), opt: None }; let c = s.clone(); println!("{} {}", c.shapes[0].area(), c.main.area()); }
+"#, r#"4 1
+"#),
+        (r#"use std::fmt;
+trait T { fn go(&self); }
+impl fmt::Debug for Box<Box<dyn T>> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "bb") } }
+struct A;
+impl T for A { fn go(&self) {} }
+#[derive(Debug)]
+struct S { field: Box<Box<dyn T>> }
+fn main() { let s = S { field: Box::new(Box::new(A)) }; s.field.go(); println!("{:?}", s); }
+"#, "S { field: bb }\n"),
+        (r#"trait T { fn go(&self) -> u8; }
+trait Other { fn default() -> Self; }
+struct A(u8);
+impl T for A { fn go(&self) -> u8 { self.0 } }
+impl Other for Box<dyn T> { fn default() -> Self { Box::new(A(1)) } }
+impl Default for Box<dyn T> { fn default() -> Self { Box::new(A(2)) } }
+#[derive(Default)]
+struct S { t: Box<dyn T> }
+fn main() { println!("{}", S::default().t.go()); }
+"#, "2\n"),
+        (r#"use std::fmt;
+trait Shape { fn area(&self) -> f64; }
+impl fmt::Debug for Box<dyn Shape> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "Shape({})", self.area()) } }
+impl fmt::Display for Box<dyn Shape> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "area {}", self.area()) } }
+struct Sq(f64);
+impl Shape for Sq { fn area(&self) -> f64 { self.0 * self.0 } }
+#[derive(Debug)]
+struct Scene { main: Box<dyn Shape>, all: Vec<Box<dyn Shape>>, opt: Option<Box<dyn Shape>>, deep: Box<Box<dyn Shape>> }
+fn main() {
+    let s = Scene { main: Box::new(Sq(2.0)), all: vec![Box::new(Sq(1.0)), Box::new(Sq(3.0))], opt: None, deep: Box::new(Box::new(Sq(5.0))) };
+    println!("{:?}", s);
+    println!("{} {:?} {:?}", s.main, s.all, Some(&s.main));
+    let b: Box<i32> = Box::new(5); println!("{:?} {}", b, b);
+}
+"#, "Scene { main: Shape(4), all: [Shape(1), Shape(9)], opt: None, deep: Shape(25) }\narea 4 [Shape(1), Shape(9)] Some(Shape(4))\n5 5\n"),
+        (r#"use std::fmt;
+struct Q(u8);
+impl fmt::Debug for Box<Q> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "bq{}", self.0) } }
+impl fmt::Display for Box<Q> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "dq{}", self.0) } }
+#[derive(Debug)]
+struct S { a: Box<Q>, b: Vec<Box<Q>>, c: Box<Box<Q>> }
+fn main() { let s = S { a: Box::new(Q(1)), b: vec![Box::new(Q(2))], c: Box::new(Box::new(Q(3))) }; println!("{:?} {:?} {}", s, s.a, s.a); }
+"#, "S { a: bq1, b: [bq2], c: bq3 } bq1 dq1\n"),
+        (r#"#[repr(transparent)]
+pub struct BStr { bytes: [u8] }
+impl BStr {
+    fn from_boxed_bytes(slice: Box<[u8]>) -> Box<BStr> { unsafe { Box::from_raw(Box::into_raw(slice) as _) } }
+    fn len(&self) -> usize { self.bytes.len() }
+}
+fn main() {
+    let b: Box<BStr> = BStr::from_boxed_bytes(Box::default());
+    println!("{}", b.len());
+    let e: Box<BStr> = BStr::from_boxed_bytes(vec![1u8, 2].into_boxed_slice());
+    println!("{}", e.len());
+}
+"#, "0\n2\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("o{i}.rs")), dir.join(format!("o{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    // (each derive of a struct with a field of each type: the error is at the field's type, 3:23, or none)
+    for (derive, ty, msg) in [
+        ("Debug", "Box<dyn T>", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "Vec<Box<dyn T>>", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "Option<Box<dyn T>>", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "std::rc::Rc<dyn T>", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "&'a dyn T", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "std::sync::Arc<dyn T + Send + Sync>", "`dyn T + Send + Sync` doesn't implement `Debug` (E0277)"),
+        ("Debug", "(u8, Box<dyn T>)", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "Box<dyn Fn()>", "`dyn Fn()` doesn't implement `Debug` (E0277)"),
+        ("Clone", "Box<dyn T>", "the trait bound `dyn T: Clone` is not satisfied (E0277)"),
+        ("Clone", "Vec<Box<dyn T>>", "the trait bound `dyn T: Clone` is not satisfied (E0277)"),
+        ("Clone", "Option<Box<dyn T>>", "the trait bound `dyn T: Clone` is not satisfied (E0277)"),
+        ("Clone", "std::rc::Rc<dyn T>", ""),
+        ("Clone", "&'a dyn T", ""),
+        ("Clone", "std::sync::Arc<dyn T + Send + Sync>", ""),
+        ("Clone", "(u8, Box<dyn T>)", "the trait bound `dyn T: Clone` is not satisfied (E0277)"),
+        ("Clone", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Clone` is not satisfied (E0277)"),
+        ("Default", "Box<dyn T>", "the trait bound `dyn T: Default` is not satisfied (E0277)"),
+        ("Default", "Vec<Box<dyn T>>", ""),
+        ("Default", "Option<Box<dyn T>>", ""),
+        ("Default", "std::rc::Rc<dyn T>", "the trait bound `dyn T: Default` is not satisfied (E0277)"),
+        ("Default", "&'a dyn T", "the trait bound `&dyn T: Default` is not satisfied (E0277)"),
+        ("Default", "std::sync::Arc<dyn T + Send + Sync>", "the trait bound `dyn T + Send + Sync: Default` is not satisfied (E0277)"),
+        ("Default", "(u8, Box<dyn T>)", "the trait bound `dyn T: Default` is not satisfied (E0277)"),
+        ("Default", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Default` is not satisfied (E0277)"),
+        ("PartialEq", "Box<dyn T>", "binary operation `==` cannot be applied to type `Box<dyn T>` (E0369)"),
+        ("PartialEq", "Vec<Box<dyn T>>", "binary operation `==` cannot be applied to type `Vec<Box<dyn T>>` (E0369)"),
+        ("PartialEq", "Option<Box<dyn T>>", "binary operation `==` cannot be applied to type `Option<Box<dyn T>>` (E0369)"),
+        ("PartialEq", "std::rc::Rc<dyn T>", "binary operation `==` cannot be applied to type `Rc<dyn T>` (E0369)"),
+        ("PartialEq", "&'a dyn T", "binary operation `==` cannot be applied to type `&dyn T` (E0369)"),
+        ("PartialEq", "std::sync::Arc<dyn T + Send + Sync>", "binary operation `==` cannot be applied to type `Arc<dyn T + Send + Sync>` (E0369)"),
+        ("PartialEq", "(u8, Box<dyn T>)", "binary operation `==` cannot be applied to type `(u8, Box<dyn T>)` (E0369)"),
+        ("PartialEq", "Box<dyn Fn()>", "binary operation `==` cannot be applied to type `Box<dyn Fn()>` (E0369)"),
+        ("Eq", "Box<dyn T>", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "Vec<Box<dyn T>>", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "Option<Box<dyn T>>", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "std::rc::Rc<dyn T>", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "&'a dyn T", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "std::sync::Arc<dyn T + Send + Sync>", "the trait bound `dyn T + Send + Sync: Eq` is not satisfied (E0277)"),
+        ("Eq", "(u8, Box<dyn T>)", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Eq` is not satisfied (E0277)"),
+        ("PartialOrd", "Box<dyn T>", "can't compare `Box<dyn T>` with `Box<dyn T>` (E0277)"),
+        ("PartialOrd", "Vec<Box<dyn T>>", "can't compare `Vec<Box<dyn T>>` with `Vec<Box<dyn T>>` (E0277)"),
+        ("PartialOrd", "Option<Box<dyn T>>", "can't compare `Option<Box<dyn T>>` with `Option<Box<dyn T>>` (E0277)"),
+        ("PartialOrd", "std::rc::Rc<dyn T>", "can't compare `Rc<dyn T>` with `Rc<dyn T>` (E0277)"),
+        ("PartialOrd", "&'a dyn T", "can't compare `&dyn T` with `&dyn T` (E0277)"),
+        ("PartialOrd", "std::sync::Arc<dyn T + Send + Sync>", "can't compare `Arc<dyn T + Send + Sync>` with `Arc<dyn T + Send + Sync>` (E0277)"),
+        ("PartialOrd", "(u8, Box<dyn T>)", "can't compare `(u8, Box<dyn T>)` with `(u8, Box<dyn T>)` (E0277)"),
+        ("PartialOrd", "Box<dyn Fn()>", "can't compare `Box<dyn Fn()>` with `Box<dyn Fn()>` (E0277)"),
+        ("Ord", "Box<dyn T>", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "Vec<Box<dyn T>>", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "Option<Box<dyn T>>", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "std::rc::Rc<dyn T>", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "&'a dyn T", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "std::sync::Arc<dyn T + Send + Sync>", "the trait bound `dyn T + Send + Sync: Ord` is not satisfied (E0277)"),
+        ("Ord", "(u8, Box<dyn T>)", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Ord` is not satisfied (E0277)"),
+        ("Hash", "Box<dyn T>", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "Vec<Box<dyn T>>", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "Option<Box<dyn T>>", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "std::rc::Rc<dyn T>", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "&'a dyn T", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "std::sync::Arc<dyn T + Send + Sync>", "the trait bound `dyn T + Send + Sync: Hash` is not satisfied (E0277)"),
+        ("Hash", "(u8, Box<dyn T>)", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Hash` is not satisfied (E0277)"),
+    ] {
+        let bad = format!("trait T {{ fn go(&self); }}\n#[derive({derive})]\nstruct S<'a> {{ x: u8, t: {ty}, p: std::marker::PhantomData<&'a ()> }}\n\nfn main() {{}}\n");
+        let errors = check(&bad);
+        if msg.is_empty() {
+            assert!(errors.is_empty(), "{bad}\n{errors:?}");
+        } else {
+            assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (3, 23), "{bad}\n{errors:?}");
+            assert!(errors[0].msg.contains(msg), "{bad}\n{errors:?}");
+        }
+    }
+    for (bad, line, col, ty) in [
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+#[derive(PartialEq)]
+struct S { t: Box<dyn T>, v: Vec<Box<dyn T>> }
+fn main() {}
+"#, 4, 12, "Box<dyn T>"),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for Box<dyn T> { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+#[derive(PartialEq)]
+struct S { n: u8, t: Box<dyn T> }
+fn main() {}
+"#, 4, 19, "Box<dyn T>"),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+impl PartialEq for dyn T + Send { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+#[derive(PartialEq)]
+struct S<'a> { t: std::rc::Rc<dyn T>, p: std::marker::PhantomData<&'a ()> }
+fn main() {}
+"#, 5, 16, "Rc<dyn T>"),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+impl PartialEq for dyn T + Send { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+#[derive(PartialEq)]
+struct S<'a> { t: Box<dyn T + Send>, p: std::marker::PhantomData<&'a ()> }
+fn main() {}
+"#, 5, 16, "Box<dyn T + Send>"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (line, col), "{bad}\n{errors:?}");
+        assert!(errors[0].msg.contains(&format!("cannot move out of a shared reference: `{ty}` does not implement `Copy` (E0507)")), "{bad}\n{errors:?}");
+    }
+    // (a field of a borrowed object, where the program's impl for the object is for the `'static` ones alone: rustc's
+    // borrow check of the derived impl, at the field, 5:23; none where the impl or the object is for any lifetime)
+    let debug = "impl fmt::Debug for dyn T { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"<{}>\", self.go()) } }";
+    let debug_any = "impl<'z> fmt::Debug for dyn T + 'z { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"<{}>\", self.go()) } }";
+    let peq = "impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.go() == o.go() } }";
+    let hash = "impl Hash for dyn T { fn hash<H: Hasher>(&self, h: &mut H) { self.go().hash(h) } }";
+    let ord = "impl PartialOrd for dyn T { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { self.go().partial_cmp(&o.go()) } }";
+    for (derive, imp, ty, msg) in [
+        ("Debug", debug.to_string(), "&'a dyn T", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "&'a mut dyn T", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "Option<&'a dyn T>", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "Vec<&'a dyn T>", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "Box<dyn T + 'a>", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "&'a &'a dyn T", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "&'a (dyn T + 'static)", ""),
+        ("Debug", debug_any.to_string(), "&'a dyn T", ""),
+        ("Debug", debug.replace("dyn T {", "dyn T + '_ {"), "&'a dyn T", ""),
+        ("PartialEq", peq.to_string(), "&'a dyn T", "lifetime may not live long enough"),
+        ("PartialEq, PartialOrd", format!("{peq} {ord}"), "&'a dyn T", "lifetime may not live long enough"),
+        ("Hash", hash.to_string(), "&'a dyn T", "borrowed data escapes outside of method (E0521)"),
+    ] {
+        let src = format!("use std::fmt; use std::hash::{{Hash, Hasher}}; use std::cmp::Ordering;\ntrait T {{ fn go(&self) -> u8; }}\n{imp}\n#[derive({derive})]\nstruct S<'a> {{ x: u8, t: {ty} }}\nimpl T for u8 {{ fn go(&self) -> u8 {{ *self }} }}\nfn main() {{}}\n");
+        let errors = check(&src);
+        if msg.is_empty() {
+            assert!(errors.is_empty(), "{src}\n{errors:?}");
+        } else {
+            assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (5, 23), "{src}\n{errors:?}");
+            assert!(errors[0].msg.contains(msg), "{src}\n{errors:?}");
+        }
+    }
+}
+
+/// A closure coerced to an object of one of the program's traits with a blanket impl for callables (`impl<F: Fn(u8) ->
+/// u8> Handler for F`): rustc infers its parameters from the coercion (`&|x| x + 1` as a `&dyn Handler` takes a u8),
+/// in a `&dyn`, a `Box<dyn>` (of a Vec, a HashMap, an Option, a struct's field, a fn's result), an `Rc<dyn>` and a
+/// `&mut dyn` of an `FnMut` bound, and for a generic trait's object (`dyn Handler<u16>`). Its result is checked at its
+/// body, as rustc's. One whose bound takes a reference (`F: FnMut(&u32)`) is left as it was
+#[test]
+fn closures_coerced_to_objects_of_a_trait_with_a_blanket_impl() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-dyn-blanket-closures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) } }
+#[derive(Default)]
+struct Router { routes: Vec<(String, Box<dyn Handler>)>, fallback: Option<Box<dyn Handler>> }
+impl std::fmt::Debug for Router { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Router({})", self.routes.len()) } }
+fn main() { let mut r = Router::default(); r.routes.push(("a".into(), Box::new(|x| x + 1))); println!("{:?} {} {}", r, r.routes[0].1.call(1), r.fallback.is_none()); }
+"#, "Router(1) 2 true\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn run(h: &dyn Handler) -> u8 { h.handle(4) }
+fn take<H: Handler>(h: H) -> u8 { h.handle(5) }
+fn main() { let h = |x| x * 2; println!("{} {} {}", h.handle(1), run(&|x| x + 1), take(|x| x + 3)); let b: Box<dyn Handler> = Box::new(|x| x - 1); println!("{}", b.handle(9)); }
+"#, "2 5 8\n8\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn run(h: &dyn Handler) -> u8 { h.handle(4) }
+fn take<H: Handler>(h: H) -> u8 { h.handle(5) }
+fn imp(h: impl Handler) -> u8 { h.handle(6) }
+fn main() { let b: &dyn Handler = &|x| x * 3; println!("{}", b.handle(2)); }
+"#, "6\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn main() { let mut v: Vec<Box<dyn Handler>> = Vec::new(); v.push(Box::new(|x| x + 1)); v.push(Box::new(move |x| x * 2)); println!("{}", v.iter().map(|h| h.handle(3) as u32).sum::<u32>()); }
+"#, "10\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+use std::collections::HashMap;
+fn main() { let mut m: HashMap<&str, Box<dyn Handler>> = HashMap::new(); m.insert("inc", Box::new(|x| x + 1)); println!("{}", m["inc"].handle(4)); }
+"#, "5\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn pick(b: bool) -> Box<dyn Handler> { if b { Box::new(|x| x + 1) } else { Box::new(|x| x - 1) } }
+fn main() { println!("{} {}", pick(true).handle(5), pick(false).handle(5)); }
+"#, "6 4\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn main() { let k = 10u8; let h: Box<dyn Handler> = Box::new(move |x| x + k); let r: &dyn Handler = &|x| x / 2; println!("{} {}", h.handle(1), r.handle(9)); }
+"#, "11 4\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+use std::rc::Rc;
+fn main() { let h: Rc<dyn Handler> = Rc::new(|x| x + 2); let g = h.clone(); println!("{}", g.handle(1)); }
+"#, "3\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn main() { let o: Option<Box<dyn Handler>> = Some(Box::new(|x| x << 1)); println!("{}", o.map(|h| h.handle(3)).unwrap_or(0)); }
+"#, "6\n"),
+        (r#"trait Callback { fn call_back(&mut self, n: i32); }
+impl<F: FnMut(i32)> Callback for F { fn call_back(&mut self, n: i32) { self(n) } }
+fn drive(cb: &mut dyn Callback) { for i in 0..3 { cb.call_back(i); } }
+fn drive_g<C: Callback>(mut cb: C) { cb.call_back(10); }
+fn main() { let mut acc = vec![]; drive(&mut |n| acc.push(n)); drive_g(|n| println!("g {}", n)); println!("{:?}", acc); }
+"#, "g 10\n[0, 1, 2]\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+struct Named { name: String, h: Box<dyn Handler> }
+fn main() { let ns = vec![Named { name: "inc".into(), h: Box::new(|x| x + 1) }, Named { name: "dbl".into(), h: Box::new(|x| x * 2) }]; for n in &ns { println!("{} {}", n.name, n.h.handle(5)); } }
+"#, "inc 6\ndbl 10\n"),
+        (r#"trait H { fn h(&self, x: (u8, u8)) -> u8; }
+impl<F: Fn((u8, u8)) -> u8> H for F { fn h(&self, x: (u8, u8)) -> u8 { self(x) } }
+fn main() { let p: Box<dyn H> = Box::new(|(a, b)| a + b); println!("{}", p.h((1, 2))); }
+"#, "3\n"),
+        (r#"trait Handler<T> { fn handle(&self, x: T) -> T; }
+impl<T, F: Fn(T) -> T> Handler<T> for F { fn handle(&self, x: T) -> T { self(x) } }
+fn main() { let h: Box<dyn Handler<u16>> = Box::new(|x| x * 300); println!("{}", h.handle(2)); }
+"#, "600\n"),
+        (r#"trait Job { fn run(&mut self, n: u64) -> u64; }
+impl<F: FnMut(u64) -> u64> Job for F { fn run(&mut self, n: u64) -> u64 { self(n) } }
+fn main() { let mut total = 0; let mut j: Box<dyn Job + Send> = Box::new(move |n| { total += n; total * 1000000000000 }); println!("{} {}", j.run(2), j.run(3)); }
+"#, "2000000000000 5000000000000\n"),
+        (r#"trait Pred { fn test(&self, x: i64, y: i64) -> bool; }
+impl<F: Fn(i64, i64) -> bool> Pred for F { fn test(&self, x: i64, y: i64) -> bool { self(x, y) } }
+fn main() { let ps: [Box<dyn Pred>; 2] = [Box::new(|a, b| a < b), Box::new(|a, b| a * 3000000000 == b)]; println!("{} {}", ps[0].test(1, 2), ps[1].test(1, 3000000000)); }
+"#, "true true\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+trait Other { fn o(&self) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+impl<F: Fn(u8) -> u8> Other for F { fn o(&self) -> u8 { self(1) } }
+fn main() { let b: Box<dyn Other> = Box::new(|x| x + 250); println!("{}", b.o()); }
+"#, "251\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("o{i}.rs")), dir.join(format!("o{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    // (a result of another type: rustc's error at the body's tail)
+    let bad = "trait Handler { fn handle(&self, x: u8) -> u8; }\nimpl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }\nfn main() { let b: Box<dyn Handler> = Box::new(|x| x as i32); println!(\"{}\", b.handle(9)); }\n";
+    let errors = check(bad);
+    assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (3, 52), "{bad}\n{errors:?}");
+    assert!(errors[0].msg.contains("mismatched types: expected `u8`, found `i32`"), "{bad}\n{errors:?}");
+    // (a bound that takes a reference is for every lifetime, which rustc's inference of the closure's signature does
+    // not give: "implementation of `FnOnce` is not general enough". Still an error)
+    let bad = "trait V { fn v(&mut self, x: &u32); }\nimpl<F: FnMut(&u32)> V for F { fn v(&mut self, x: &u32) { self(x) } }\nfn main() { let mut n = 0; { let p: &mut dyn V = &mut |x| n += 1; p.v(&3); } println!(\"{}\", n); }\n";
+    assert!(!check(bad).is_empty(), "{bad}");
+    // (a body that calls a method of the parameter, or reads its field: rustc needs its type there, before the
+    // coercion gives it, E0282. Still an error)
+    for main in [
+        "fn main() { let b: Box<dyn Handler> = Box::new(|x| x.wrapping_mul(3)); println!(\"{}\", b.handle(1)); }",
+        "fn main() { let h = |x| x.count_ones() as u8; let r: &dyn Handler = &h; println!(\"{}\", r.handle(7)); }",
+        "fn main() { let r: &dyn Handler = &|x| x.pow(2); println!(\"{}\", r.handle(3)); }",
+    ] {
+        let bad = format!("trait Handler {{ fn handle(&self, x: u8) -> u8; }}\nimpl<F: Fn(u8) -> u8> Handler for F {{ fn handle(&self, x: u8) -> u8 {{ self(x) }} }}\n{main}\n");
+        assert!(!check(&bad).is_empty(), "{bad}");
+    }
+}
+
+/// A method of a program's trait named like the Fn traits' (`h.call(1)` of `impl<F: Fn(u8) -> u8> Handler for F`
+/// with `fn call(&self, x: u8)`), on a closure, a fn item or pointer, a `dyn Fn` or a type parameter with an Fn bound
+/// that the trait's blanket impl for callables covers: rustc's probe takes that stable method before the unstable
+/// `Fn::call`, whatever its receiver. Not where the trait is out of scope or its bound's signature is another
+#[test]
+fn program_trait_methods_named_like_the_fn_traits_on_callables() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-callable-call-methods-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) } }
+fn main() { let h = |x: u8| x + 1; println!("{}", h.call(1)); }
+"#, "2\n"),
+        (r#"trait Handler { fn call(&mut self, x: u8) -> u8; }
+impl<F: FnMut(u8) -> u8> Handler for F { fn call(&mut self, x: u8) -> u8 { self(x) } }
+fn main() { let mut n = 0; let mut h = |x: u8| { n += 1; x + n }; println!("{}", h.call(1)); println!("{}", h.call(1)); }
+"#, "2\n3\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn run(f: &dyn Fn(u8) -> u8) -> u8 { f.call(1) }
+fn main() { let h = |x: u8| x * 2; println!("{} {}", h.call(3), run(&h)); let p: fn(u8) -> u8 = |x| x; println!("{}", p.call(5)); }
+"#, "16 12\n15\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn twice(x: u8) -> u8 { x * 2 }
+fn main() { let b: Box<dyn Fn(u8) -> u8> = Box::new(|x| x + 1); println!("{} {}", b.call(1), twice.call(4)); let r = &|x: u8| x; println!("{}", r.call(7)); }
+"#, "12 18\n17\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn run<F: Fn(u8) -> u8>(f: F) -> u8 { f.call(1) }
+fn main() { println!("{}", run(|x| x)); }
+"#, "11\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+struct W<F> { f: F }
+impl<F: Fn(u8) -> u8> W<F> { fn go(&self) -> u8 { self.f.call(2) } }
+fn main() { let w = W { f: |x: u8| x * 3 }; println!("{} {}", w.go(), (w.f).call(1)); }
+"#, "16 13\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn run<F: Handler>(f: F) -> u8 { f.call(1) }
+fn main() { let c = |x: u8| x; println!("{} {}", run(c), c.call(5)); }
+"#, "11 15\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn run(f: impl Fn(u8) -> u8) -> u8 { f.call(1) }
+fn main() { println!("{}", run(|x| x)); }
+"#, "11\n"),
+        (r#"trait Handler<T> { fn call(&self, x: T) -> T; }
+impl<T, F: Fn(T) -> T> Handler<T> for F { fn call(&self, x: T) -> T { self(x) } }
+fn main() { let h = |x: u8| x + 1; println!("{}", h.call(1)); }
+"#, "2\n"),
+        (r#"trait Run { fn call(self, x: u8) -> u8; }
+impl<G: FnOnce(u8) -> u8> Run for G { fn call(self, x: u8) -> u8 { self(x) + 10 } }
+fn run<F: Fn(u8) -> u8>(f: F) -> u8 { f.call(1) }
+fn main() { println!("{}", run(|x| x)); }
+"#, "11\n"),
+        (r#"trait Handler<T> { fn call(&self, x: T) -> T; }
+impl<T, G: Fn(T) -> T> Handler<T> for G { fn call(&self, x: T) -> T { self(x) } }
+fn run<T: Copy, F: Fn(T) -> T>(f: F, x: T) -> T { f.call(x) }
+fn main() { println!("{}", run(|x: u8| x + 1, 4)); }
+"#, "5\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("c{i}.rs")), dir.join(format!("c{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    // (the trait in a module the call's does not import, and a closure whose signature its blanket impl's bound does
+    // not give: `Fn::call`, E0658, at the method)
+    for (bad, at) in [
+        (r#"mod m { pub trait Handler { fn call(&self, x: u8) -> u8; } impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) } } }
+fn main() { let h = |x: u8| x + 1; println!("{}", h.call(1)); }
+"#, (2, 53)),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) } }
+fn main() { let h = |x: u16| x + 1; println!("{}", h.call(1)); }
+"#, (3, 54)),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at, "{bad}\n{errors:?}");
+        assert!(errors[0].msg.contains("use of unstable library feature `fn_traits` (E0658)"), "{bad}\n{errors:?}");
+    }
+}
+
+/// A method of the program's trait implemented for a number, a str, a slice or an array (or by a blanket impl) is the
+/// call's only where the trait is in scope: imported by name, renamed, `as _`, through a glob, in a block, as a bound,
+/// or in the trait's own impls and default methods (and those of a trait it is a supertrait of). Elsewhere rustc's
+/// probe passes over it: E0599 at the method (also through a String, a Vec or a Box), E0689 at an unsuffixed literal's
+#[test]
+fn program_trait_methods_on_numbers_strs_and_slices_out_of_scope() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-prim-trait-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+use m::Hello;
+fn main() { println!("{}", 3u8.hello()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+use m::*;
+fn main() { println!("{}", 3u8.hello()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+use m::Hello as _;
+fn main() { println!("{}", 3u8.hello()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { use m::Hello; println!("{}", 3u8.hello()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn f<T: m::Hello>(x: T) -> String { x.hello() }
+fn main() { println!("{}", f(3u8)); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+mod o { pub trait Other: crate::m::Hello { fn twice(&self) -> String { self.hello() + &self.hello() } } impl Other for u8 {} }
+fn main() { use o::Other; println!("{}", 3u8.twice()); }
+"#, "hihi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } }
+pub mod inner { use super::Hello; pub fn f() -> String { 3u8.hello() } } }
+fn main() { println!("{}", m::inner::f()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+macro_rules! hi { ($e:expr) => {{ use $crate::m::Hello; $e.hello() }} }
+fn main() { println!("{}", hi!(3u8)); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl Ext for str { fn shout(&self) -> String { self.to_uppercase() } } }
+use crate::m::Ext;
+fn main() { let s = String::from("ab"); println!("{} {}", "a".shout(), s.shout()); }
+"#, "A AB\n"),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+use self::m::Ext;
+fn main() { let v = vec![1u8, 2]; println!("{:?} {:?}", v[..].first2(), v.first2()); }
+"#, "Some(1) Some(1)\n"),
+        (r#"mod m { pub trait MyClone { fn clone(&self) -> u8; } impl MyClone for u8 { fn clone(&self) -> u8 { 9 } } }
+fn main() { println!("{}", 3u8.clone()); }
+"#, "3\n"),
+        (r#"mod a { pub trait X { fn go(&self) -> u8; } impl X for u8 { fn go(&self) -> u8 { 1 } } }
+mod b { pub trait Y { fn go(&self) -> u8; } impl Y for u8 { fn go(&self) -> u8 { 2 } } }
+use b::Y;
+fn main() { println!("{}", 3u8.go()); }
+"#, "2\n"),
+        (r#"mod m { pub trait Ext { fn ext(&self) -> String; } impl<T: std::fmt::Display> Ext for T { fn ext(&self) -> String { format!("<{}>", self) } } }
+use m::Ext;
+fn main() { println!("{} {}", 5.ext(), "a".ext()); }
+"#, "<5> <a>\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn f<T>(x: T) -> String where T: m::Hello { x.hello() }
+fn main() { println!("{}", f(3u8)); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl<T: Copy> Hello for T { fn hello(&self) -> String { "hi".into() } } }
+use m::Hello;
+#[derive(Clone, Copy)] struct S;
+fn main() { println!("{} {}", S.hello(), 1u8.hello()); }
+"#, "hi hi\n"),
+        (r#"mod m { pub trait Ext { fn ext(&self) -> usize; } impl<T: AsRef<str> + ?Sized> Ext for T { fn ext(&self) -> usize { self.as_ref().len() } } }
+use m::Ext;
+fn main() { println!("{} {}", "ab".ext(), String::from("xyz").ext()); }
+"#, "2 3\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; fn twice(&self) -> String { self.hello() + &self.hello() } } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { use m::Hello; println!("{}", 3u8.twice()); }
+"#, "hihi\n"),
+        (r#"mod m { pub trait Len2 { fn len2(&self) -> usize; } impl<T> Len2 for [T] { fn len2(&self) -> usize { self.len() * 2 } } }
+use m::Len2;
+fn main() { let v = vec![1, 2]; let a = [1u8; 3]; println!("{} {} {}", v.len2(), a[..].len2(), (&v[..]).len2()); }
+"#, "4 6 4\n"),
+        (r#"mod a { pub trait Ext { fn first2(&self) -> u8; } impl Ext for Vec<u8> { fn first2(&self) -> u8 { 7 } } }
+mod b { pub trait Ext2 { fn first2(&self) -> Option<u8>; } impl Ext2 for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+use a::Ext;
+fn main() { let v = vec![1u8, 2]; println!("{}", v.first2()); }
+"#, "7\n"),
+        (r#"mod a { pub trait Ext { fn shout(&self) -> String; } impl Ext for String { fn shout(&self) -> String { "S".into() } } }
+mod b { pub trait Ext2 { fn shout(&self) -> String; } impl Ext2 for str { fn shout(&self) -> String { self.to_uppercase() } } }
+use a::Ext;
+fn main() { let s = String::from("a"); println!("{}", s.shout()); }
+"#, "S\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+use m::Hello;
+fn main() { let b = Box::new(3u8); let a = [1u8, 2]; println!("{} {}", b.hello(), a[0].hello()); }
+"#, "hi hi\n"),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+use m::Ext;
+fn main() { let a = [1u8, 2]; let mut v = vec![3u8]; let r = &mut v; println!("{:?} {:?}", a.first2(), r.first2()); }
+"#, "Some(1) Some(3)\n"),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl Ext for str { fn shout(&self) -> String { self.to_uppercase() } } }
+use m::Ext;
+fn main() { let s = String::from("ab"); let r = &s; println!("{} {}", r.shout(), Box::new(String::from("c")).shout()); }
+"#, "AB C\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("p{i}.rs")), dir.join(format!("p{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, at, code) in [
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { println!("{}", 3u8.hello()); }
+"#, (2, 32), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String { "hi".into() } } impl Hello for u8 {} }
+fn main() { let x: u8 = 3; println!("{}", x.hello()); }
+"#, (2, 45), Some("E0599")),
+        (r#"trait Hello { fn hello(&self) -> String; }
+impl Hello for u8 { fn hello(&self) -> String { "hi".into() } }
+mod m { pub fn f() -> String { 3u8.hello() } }
+fn main() { println!("{}", m::f()); }
+"#, (3, 36), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl<T: Copy> Hello for T { fn hello(&self) -> String { "hi".into() } } }
+fn main() { println!("{}", 3u8.hello()); }
+"#, (2, 32), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl Ext for str { fn shout(&self) -> String { self.to_uppercase() } } }
+fn main() { println!("{}", "a".shout()); }
+"#, (2, 32), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+fn main() { let v = [1u8, 2]; println!("{:?}", v[..].first2()); }
+"#, (2, 54), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn neg2(self) -> Self; } impl Ext for i32 { fn neg2(self) -> i32 { -self } } }
+use m::Ext;
+mod n { pub fn f() -> i32 { 3.neg2() } }
+fn main() { println!("{} {}", 1.neg2(), n::f()); }
+"#, (3, 31), Some("E0689")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { println!("{}", (&3u8).hello()); }
+"#, (2, 35), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+mod n { use crate::m::Hello; pub mod k { pub fn f() -> String { 3u8.hello() } } }
+fn main() { println!("{}", n::k::f()); }
+"#, (2, 69), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl<T: Copy> Hello for T { fn hello(&self) -> String { "hi".into() } } }
+#[derive(Clone, Copy)] struct S;
+fn main() { println!("{}", S.hello()); }
+"#, (3, 30), None),
+        (r#"mod m { pub trait Ext<T> { fn ext(&self, t: T) -> T; } impl Ext<u8> for u8 { fn ext(&self, t: u8) -> u8 { self + t } } }
+fn main() { println!("{}", 3u8.ext(4)); }
+"#, (2, 32), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl<T: AsRef<str>> Ext for T { fn shout(&self) -> String { self.as_ref().to_uppercase() } } }
+fn main() { let s = String::from("ab"); println!("{}", s.shout()); }
+"#, (2, 58), None),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+fn main() { let a = [1u8, 2]; println!("{:?}", a.first2()); }
+"#, (2, 50), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+fn main() { let v = vec![1u8, 2]; println!("{:?}", v.first2()); }
+"#, (2, 54), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl Ext for str { fn shout(&self) -> String { self.to_uppercase() } } }
+fn main() { let s = String::from("a"); println!("{}", s.shout()); }
+"#, (2, 57), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { let v: Vec<u8> = vec![1]; println!("{}", v[0].hello()); }
+"#, (2, 59), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { let b = Box::new(3u8); println!("{}", b.hello()); }
+"#, (2, 53), Some("E0599")),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at, "{bad}\n{errors:?}");
+        match code {
+            Some(code) => assert!(errors[0].msg.ends_with(&format!("({code})")), "{bad}\n{errors:?}"),
+            None => assert!(errors[0].msg.starts_with("no method named `"), "{bad}\n{errors:?}"),
+        }
+    }
+}
+
+/// The bodies of generic fns whose parameters have std's bounds are checked with the bounds alone: one that formats a
+/// `T: Display` or `T: Debug`, or adds two values of a `T: Add`, and one that compares or clones its parameters and is
+/// only called with Copy types
+#[test]
+fn bodies_of_generic_fns_that_format_add_and_compare_their_parameters() {
+    let dir = std::env::temp_dir().join(format!("zustc-generic-std-bounds-{}", std::process::id()));
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"use std::fmt::{self, Debug, Display};
+use std::ops::{Add, Mul, Neg, Sub};
+mod g01 {
+use super::*;
+pub fn show<T: Display>(x: &T) -> String { format!("<{}>", x) }
+pub fn show2<T: Debug + Display>(x: T) -> String { let a = format!("{:?}", x); let b = format!("{}", x); a + &b }
+pub fn list<T: Debug>(xs: &[T]) { for x in xs { println!("{:?}", x); } }
+pub fn pair<A: Display, B: Debug>(a: A, b: B) -> String { format!("{a} {b:?}") }
+struct W<T>(T);
+impl<T: Display> Display for W<T> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "[{}]", self.0) } }
+pub fn wrap<T: Display>(t: T) -> String { W(t).to_string() }
+}
+mod g02 {
+use super::*;
+pub fn sum<T: Add<Output = T> + Default + Copy>(xs: &[T]) -> T { let mut s = T::default(); for &x in xs { s = s + x; } s }
+pub fn dot<T: Mul<Output = T> + Add<Output = T> + Copy>(a: (T, T), b: (T, T)) -> T { a.0 * b.0 + a.1 * b.1 }
+pub fn diff<T: Sub<Output = T>>(a: T, b: T) -> T { a - b }
+pub fn twice<T: Add<Output = T> + Clone>(a: T) -> T { a.clone() + a }
+pub fn acc<T: std::ops::AddAssign + Copy>(xs: &[T], mut s: T) -> T { for &x in xs { s += x; } s }
+}
+mod g03 {
+use super::*;
+pub fn join<T: Display>(xs: &[T], sep: &str) -> String { let mut s = String::new(); for (i, x) in xs.iter().enumerate() { if i > 0 { s.push_str(sep); } s += &x.to_string(); } s }
+pub fn maxs<T: PartialOrd + Display + Clone>(xs: &[T]) -> Option<String> { let mut m = xs.first()?.clone(); for x in xs { if *x > m { m = x.clone(); } } Some(format!("{m}")) }
+pub fn log<T: std::fmt::Debug>(t: &T) -> &T { eprintln!("{:?}", t); t }
+pub fn opt<T: Display>(o: Option<T>) -> String { match o { Some(v) => format!("{v}"), None => "-".into() } }
+pub fn res<T: Display, E: std::fmt::Debug>(r: Result<T, E>) -> String { match r { Ok(v) => v.to_string(), Err(e) => format!("{e:?}") } }
+}
+mod g04 {
+use super::*;
+struct Table<T> { rows: Vec<T> }
+impl<T: Display> Table<T> {
+    fn render(&self) -> String { self.rows.iter().map(|r| format!("|{:>5}|", r)).collect::<Vec<_>>().join("\n") }
+    fn first(&self) -> Option<&T> { self.rows.first() }
+    fn print(&self) { for r in &self.rows { println!("{}", r); } }
+}
+impl<T: Display + Clone> Table<T> { fn dup(&self) -> Self { Table { rows: self.rows.iter().cloned().chain(self.rows.iter().cloned()).collect() } } }
+}
+mod g08 {
+use super::*;
+pub fn neg<T: Neg<Output = T>>(a: T) -> T { -a }
+pub fn poly<T: Mul<Output = T> + Add<Output = T> + Copy>(x: T, a: T, b: T, c: T) -> T { a * x * x + b * x + c }
+pub fn lerp<T: Copy + Add<Output = T> + Sub<Output = T> + Mul<Output = T>>(a: T, b: T, t: T) -> T { a + (b - a) * t }
+pub fn sq<T>(x: T) -> T where T: Mul<Output = T> + Copy { x * x }
+}
+mod g09 {
+use super::*;
+pub fn shout<T: Display>(t: T) -> String { let s = t.to_string(); s.to_uppercase() }
+pub fn both<T: Display>(t: T) -> (String, String) { (t.to_string(), format!("{t}")) }
+pub fn keep<T: Display>(t: T) -> T { println!("{}", t); t }
+pub fn moved<T: Display>(t: T) -> Vec<T> { println!("{}", t); vec![t] }
+}
+mod g10 {
+use super::*;
+pub fn concat<T: Add<Output = T>>(a: T, b: T) -> T { a + b }
+pub fn fold<T: Add<Output = T> + Default>(v: Vec<T>) -> T { v.into_iter().fold(T::default(), |a, b| a + b) }
+pub fn chain<T: Add<Output = T>>(a: T, b: T, c: T) -> T { a + b + c }
+pub fn ref_add<T>(a: &T, b: &T) -> T where for<'x> &'x T: Add<&'x T, Output = T> { a + b }
+}
+fn main() {
+    println!("{} {} {}", g01::show(&1), g01::show2("a"), g01::wrap(2.5));
+    println!("{} {} {}", g02::sum(&[1, 2, 3]), g02::dot((1, 2), (3, 4)), g02::twice(4));
+    println!("{} {:?} {}", g03::join(&['a', 'b'], "-"), g03::maxs(&[1, 3, 2]), g03::res::<i32, i32>(Err(3)));
+    println!("{} {} {}", g08::neg(2), g08::lerp(1.0, 3.0, 0.5), g10::ref_add(&1, &2));
+}
+"#, "<1> \"a\"a [2.5]\n6 11 8\na-b Some(\"3\") 3\n-2 2 3\n"),
+        (r#"fn a<T: PartialEq + Clone>(v: &[T]) -> Vec<Vec<T>> { let mut r: Vec<Vec<T>> = vec![]; for x in v { match r.last_mut() { Some(g) if g[0] == *x => g.push(x.clone()), _ => r.push(vec![x.clone()]) } } r }
+fn b<T: PartialOrd>(mut v: Vec<T>) -> Option<T> { let mut m = v.pop()?; while let Some(x) = v.pop() { if x > m { m = x; } } Some(m) }
+fn c<T: PartialOrd>(v: Vec<T>) -> Option<T> { v.into_iter().reduce(|a, b| if a > b { a } else { b }) }
+fn d<T: PartialOrd>(v: Vec<T>) -> Option<T> { v.into_iter().fold(None, |m, x| match m { None => Some(x), Some(y) => Some(if x > y { x } else { y }) }) }
+fn e<T: PartialOrd + Clone>(v: &[T]) -> bool { v.windows(2).all(|w| w[0] <= w[1]) }
+fn f<T: Clone>(x: T, n: usize) -> Vec<T> { let mut v = Vec::new(); for _ in 0..n { v.push(x.clone()); } v.push(x); v }
+fn g<T: PartialEq>(x: Option<T>, y: T) -> bool { x == Some(y) }
+fn h<T: PartialEq>(x: Option<T>, y: T) -> T { match x { Some(z) if z != y => z, _ => y } }
+fn i<T: PartialEq + Clone>(x: &Option<T>, y: &T) -> T { if let Some(z) = x { if z == y { return z.clone(); } } y.clone() }
+fn j<T: Ord>(a: T, b: T, c: T) -> T { a.max(b).max(c) }
+fn k<T: Ord>(a: T, b: T) -> (T, T) { if a <= b { (a, b) } else { (b, a) } }
+fn l<T: PartialOrd>(a: &mut T, b: T) -> bool { if b > *a { *a = b; true } else { false } }
+fn m<T: Clone + PartialOrd>(v: &mut Vec<T>, x: T) { let p = v.iter().position(|y| *y > x).unwrap_or(v.len()); v.insert(p, x); }
+fn n<T: Clone>(v: &[T]) -> (T, Vec<T>) { let (h, t) = v.split_first().unwrap(); (h.clone(), t.to_vec()) }
+fn o<T: Default + PartialEq>(v: Vec<T>) -> Vec<T> { let z = T::default(); v.into_iter().filter(|x| *x != z).collect() }
+fn p<T: Default + Clone + PartialEq>(mut v: Vec<T>) -> Vec<T> { let x = std::mem::take(&mut v[0]); if x == T::default() { v.push(x); } else { v.push(x.clone()); v.push(x); } v }
+fn q<T: PartialEq, F: Fn(&T) -> T>(x: T, f: F) -> T { let mut c = x; for _ in 0..3 { let n = f(&c); if n == c { return n; } c = n; } c }
+fn r<T: PartialOrd, U: PartialOrd>(x: (T, U), y: (T, U)) -> (T, U) { if x < y { y } else { x } }
+fn s<T: PartialEq, const N: usize>(x: [T; N], y: T) -> usize { let mut c = 0; for z in x { if z == y { c += 1; } } c }
+fn t<T: Clone + Ord>(v: &[T]) -> Option<T> { v.iter().max().cloned() }
+fn u<T: Ord>(v: &[T]) -> Option<&T> { v.iter().max_by(|a, b| a.cmp(b)) }
+fn w<T: Ord + Clone>(v: &[T]) -> Vec<T> { let mut i: Vec<usize> = (0..v.len()).collect(); i.sort_by(|&a, &b| v[a].cmp(&v[b])); i.into_iter().map(|k| v[k].clone()).collect() }
+fn x<T: PartialOrd>(a: Box<T>, b: Box<T>) -> T { if *a > *b { *a } else { *b } }
+fn y<T: PartialEq>(v: &mut Vec<T>, x: T) -> Option<T> { let i = v.iter().position(|y| *y == x)?; Some(v.remove(i)) }
+fn z<T: PartialEq + Clone>(v: &[T], old: T, new: T) -> Vec<T> { v.iter().map(|x| if *x == old { new.clone() } else { x.clone() }).collect() }
+fn main() {
+    println!("{:?} {:?} {:?} {:?} {} {:?}", a(&[1, 1, 2]), b(vec![1, 3, 2]), c(vec![1, 3, 2]), d(vec![1, 3, 2]), e(&[1, 2]), f(7, 2));
+    println!("{} {} {} {} {:?}", g(Some(1), 1), h(Some(1), 2), i(&Some(1), &2), j(1, 2, 3), k(2, 1));
+    let mut m0 = 1; println!("{} {m0}", l(&mut m0, 4)); let mut v = vec![1, 3]; m(&mut v, 2); println!("{v:?} {:?} {:?} {:?}", n(&v), o(vec![0, 1]), p(vec![5, 6]));
+    println!("{} {:?} {} {:?} {:?} {:?}", q(9, |x| x / 2), r((1, 'a'), (1, 'b')), s([1, 2, 1], 1), t(&[1, 2]), u(&[1, 2]), w(&[2, 1]));
+    println!("{} {:?} {:?}", x(Box::new(1), Box::new(2)), y(&mut vec![1, 2], 2), z(&[1, 2], 1, 9));
+}
+"#, "[[1, 1], [2]] Some(3) Some(3) Some(3) true [7, 7, 7]\ntrue 1 2 3 (1, 2)\ntrue 4\n[1, 2, 3] (1, [2, 3]) [1] [0, 6, 5, 5]\n1 (1, 'b') 2 Some(2) Some(2) [1, 2]\n2 Some(2) [9, 2]\n"),
+        (r#"use std::ops::{Add, Mul, Sub, AddAssign};
+fn cap<T: Add<Output = T> + PartialOrd>(a: T, b: T, m: T) -> T { let s = a + b; if s > m { m } else { s } }
+fn total<T: AddAssign + Default + Clone + PartialOrd>(v: &[T], lim: &T) -> T { let mut s = T::default(); for x in v { if x < lim { s += x.clone(); } } s }
+fn absd<T: Sub<Output = T> + PartialOrd>(a: T, b: T) -> T { if a > b { a - b } else { b - a } }
+fn gcd<T: Copy + PartialEq + std::ops::Rem<Output = T> + Default>(a: T, b: T) -> T { if b == T::default() { a } else { gcd(b, a % b) } }
+fn norm<T: Mul<Output = T> + Add<Output = T> + Clone + PartialOrd>(v: Vec<T>) -> Option<T> { let mut it = v.into_iter().map(|x| x.clone() * x); let f = it.next()?; Some(it.fold(f, |a, b| a + b)) }
+fn pw<T: Mul<Output = T> + Clone + PartialEq>(b: T, n: u32) -> T { let mut r = b.clone(); for _ in 1..n { r = r * b.clone(); } r }
+struct M<T> { a: T, b: T }
+impl<T: Add<Output = T> + Clone + PartialEq> M<T> { fn tr(&self) -> T { self.a.clone() + self.b.clone() } fn sum(self) -> T { self.a + self.b } fn same(&self) -> bool { self.a == self.b } }
+struct Ref<'a, T> { t: &'a T }
+impl<'a, T: PartialOrd + 'a> Ref<'a, T> { fn max(self, o: Ref<'a, T>) -> &'a T { if self.t > o.t { self.t } else { o.t } } }
+fn st<T: Clone + 'static>(t: T) -> Box<dyn Fn() -> T> { Box::new(move || t.clone()) }
+fn main() { println!("{} {} {} {} {:?} {}", cap(1, 2, 2), total(&[1, 2, 9], &5), absd(3, 7), gcd(12, 18), norm(vec![3, 4]), pw(2, 5)); let m = M { a: 1, b: 2 }; println!("{} {} {}", m.tr(), m.same(), m.sum()); println!("{} {}", Ref { t: &1 }.max(Ref { t: &2 }), st(5)()); }
+"#, "2 3 4 6 Some(25) 32\n3 false 3\n2 5\n"),
+        (r#"use std::ops::{AddAssign, MulAssign, SubAssign, Add};
+fn total<T: AddAssign + Default + Clone>(v: &[T]) -> T { let mut s = T::default(); for x in v { s += x.clone(); } s }
+fn dbl<T: AddAssign + Clone>(mut s: T) -> T { s += s.clone(); s }
+fn inc<T: AddAssign>(s: &mut T, v: T) { *s += v; }
+struct Acc<T> { t: T, v: Vec<T> }
+impl<T: AddAssign + Copy> Acc<T> { fn add(&mut self, x: T) { self.t += x; self.v[0] += x; let i = 0; self.v[i] += self.t; } fn all(&mut self, xs: &[T]) { for x in xs { self.t += *x; } for y in self.v.iter_mut() { *y += self.t; } } }
+fn scale<T: MulAssign<u8>>(mut s: T, v: u8) -> T { s *= v; s *= 3; s }
+fn sc<T: MulAssign<U>, U: Copy>(xs: &mut [T], v: U) { for x in xs.iter_mut() { *x *= v; } for i in 0..xs.len() { xs[i] *= v; } }
+fn sub<T>(a: &mut T, b: T) where T: SubAssign { *a -= b }
+fn acc<I: Iterator<Item = T>, T: AddAssign + Default>(it: I) -> T { let mut s = T::default(); it.for_each(|x| s += x); s }
+fn mix<T: Add<Output = T> + AddAssign + Copy>(a: T, b: T) -> T { let mut c = a + b; c += a; c + c }
+fn opt<T: AddAssign>(a: &mut Option<T>, b: T) { if let Some(x) = a { *x += b; } else { *a = Some(b); } }
+#[derive(Clone, Copy, Debug)] struct V2<T>(T, T);
+impl<T: AddAssign> AddAssign for V2<T> { fn add_assign(&mut self, o: V2<T>) { self.0 += o.0; self.1 += o.1; } }
+fn main() { println!("{} {}", total(&[1, 2]), dbl(2)); let mut a = 1; inc(&mut a, 2); sub(&mut a, 1); println!("{a}"); let mut c = Acc { t: 1, v: vec![1, 2] }; c.add(3); c.all(&[1]); println!("{} {:?}", c.t, c.v); let mut x = [1, 2]; sc(&mut x, 2); println!("{x:?} {} {} {}", scale(2u8, 2), acc(vec![1, 2].into_iter()), mix(1, 2)); let mut o = None; opt(&mut o, 1); opt(&mut o, 2); let mut v = V2(1, 2); v += V2(1, 1); println!("{o:?} {v:?}"); }
+"#, "3 4\n2\n5 [13, 7]\n[4, 8] 12 3 8\nSome(3) V2(2, 3)\n"),
+        (r#"use std::ops::Mul;
+struct Zero;
+struct Wrap<U>(U);
+trait Pow<Y, N> { type Out; fn pow(self, y: Y, n: N) -> Self::Out; }
+impl<Y, X> Pow<Y, Zero> for X { type Out = Y; fn pow(self, y: Y, _: Zero) -> Y { y } }
+type Sq<A> = <A as Mul>::Output;
+fn f<X: Mul, Y, U>(x: X, z: X, y: Y, n: Wrap<Wrap<U>>) where Sq<X>: Pow<Y, Wrap<U>> { (x * z).pow(y, n.0); }
+fn main() { println!("{}", Pow::pow(3i32, 5i32, Zero)); }
+"#, "5\n"),
+        (r#"struct Zero;
+struct Wrap<U>(U);
+trait Get { type Output; fn get(self) -> Self::Output; }
+trait Pow<Y, N> { type Out; fn pow(self, y: Y, n: N) -> Self::Out; }
+impl<Y, X> Pow<Y, Zero> for X { type Out = Y; fn pow(self, y: Y, _: Zero) -> Y { y } }
+type Sq<A> = <A as Get>::Output;
+fn f<X: Get, Y, U>(x: X, y: Y, n: Wrap<Wrap<U>>) where Sq<X>: Pow<Y, Wrap<U>> { x.get().pow(y, n.0); }
+fn main() { println!("{}", Pow::pow(3i32, 5i32, Zero)); }
+"#, "5\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("p{i}.rs")), dir.join(format!("p{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, at, message) in [
+        (r#"fn take<T: std::fmt::Display>(x: T) { let y = x; println!("{}", x); }
+fn main() { }
+"#, (1, 65), "use of moved value: `x`"),
+        (r#"fn take<T: std::fmt::Debug>(x: T) { let y = x; println!("{:?}", x); }
+fn main() { }
+"#, (1, 65), "use of moved value: `x`"),
+        (r#"fn take<T>(x: T) where T: std::fmt::Display { let y = x; println!("{}", x); }
+fn main() { }
+"#, (1, 73), "use of moved value: `x`"),
+        (r#"fn take<T: std::fmt::Display>(x: T) { let y = x; let s = x.to_string(); }
+fn main() { }
+"#, (1, 58), "use of moved value: `x`"),
+        (r#"fn take<T: std::fmt::Display>(x: T) { println!("{}", x); let a: u32 = "s"; }
+fn main() { }
+"#, (1, 71), "mismatched types: expected `u32`, found `&str`"),
+        (r#"fn take<T: std::fmt::Display>(x: T) { let y = x; println!("{}", x); }
+fn main() { take(1); }
+"#, (1, 65), "use of moved value: `x`"),
+        (r#"fn take<T: std::ops::Add<Output = T>>(a: T, b: T) -> T { let c = a + b; c + a }
+fn main() { take(1, 2); }
+"#, (1, 77), "use of moved value: `a`"),
+        (r#"fn twice<T: std::fmt::Display>(x: T) { let y = x; println!("{} {}", x, y); }
+fn main() { twice(1); }
+"#, (1, 69), "use of moved value: `x`"),
+        (r#"use std::ops::Add;
+fn take<T: Add<Output = T>>(a: T, b: T) -> T { let c = a + b; let d: u32 = "x"; c }
+fn main() { }
+"#, (2, 76), "mismatched types: expected `u32`, found `&str`"),
+        (r#"use std::fmt::{Display, Debug};
+fn dbg<T: Debug>(t: T) { println!("{:?}", t); }
+fn show<T: Display>(t: T) { println!("{}", t); dbg(t); }
+fn main() {}
+"#, (3, 48), "`T` doesn't implement `Debug` (E0277)"),
+        (r#"use std::ops::Add;
+fn f<T: Add<Output = T>>(a: T, b: T) -> usize { let c = a + b; c.len() }
+fn main() {}
+"#, (2, 66), "no method named `len` found for type parameter `T` in the current scope (E0599)"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(t: T) -> String { let s = format!("{}", t); s.len() }
+fn main() {}
+"#, (2, 64), "mismatched types: expected `String`, found `usize`"),
+        (r#"use std::fmt::Display;
+struct W<T>(T);
+impl<T: Display> W<T> { fn f(self) { println!("{}", self.0); let a = self.0; let b = self.0; } }
+fn main() {}
+"#, (3, 91), "use of moved value: `self.0`"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(t: T) -> T { println!("{}", t); t.clone() }
+fn main() {}
+"#, (2, 52), "no method named `clone` found for type parameter `T` in the current scope (E0599)"),
+        (r#"use std::ops::Add;
+fn f<T: Add<Output = T>>(a: T, b: T) -> T { let c = a + b; let d = a + c; d }
+fn main() {}
+"#, (2, 68), "use of moved value: `a`"),
+        (r#"use std::ops::Mul;
+fn sq<T: Mul<Output = T>>(x: T) -> T { x * x }
+fn main() { println!("{}", sq(3)); }
+"#, (2, 44), "use of moved value: `x`"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(t: T) { let r; { let t2 = t; r = &t2; } println!("{}", r); }
+fn main() {}
+"#, (2, 51), "`t2` does not live long enough (dropped while still borrowed) (E0597)"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(a: T, b: T) -> T { println!("{}", a); a + b }
+fn main() {}
+"#, (2, 58), "cannot add `T` to `T` (E0369)"),
+        (r#"use std::fmt::Debug;
+fn f<T: Debug>(v: Vec<T>) { for x in v { println!("{:?}", x); } println!("{:?}", v); }
+fn main() {}
+"#, (2, 82), "use of moved value: `v`"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(v: &Vec<T>) -> T { println!("{}", v[0]); v[0] }
+fn main() {}
+"#, (2, 59), "cannot move out of `*v[..]`, which is behind a reference"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(t: &mut T, u: T) { println!("{}", t); let old = *t; *t = u; }
+fn main() {}
+"#, (2, 66), "cannot move out of `*t`, which is behind a reference"),
+        (r#"fn largest<T: PartialOrd>(xs: &[T]) -> T { let mut m = xs[0]; for x in xs { if *x > m { m = *x; } } m }
+fn main() { println!("{}", largest(&[1, 3, 2])); }
+"#, (1, 56), "cannot move out of `*xs[..]`, which is behind a reference"),
+        (r#"fn dup<T: PartialEq>(a: T, b: T) -> Vec<T> { if a == b { vec![a, a] } else { vec![a, b] } }
+fn main() { println!("{:?}", dup(1, 2)); }
+"#, (1, 66), "use of moved value: `a`"),
+        (r#"#[derive(Debug)] struct Stack<T> { v: Vec<T> }
+impl<T: PartialOrd> Stack<T> { fn max(&self) -> Option<T> { let mut it = self.v.iter(); let mut m = it.next()?; for x in it { if x > m { m = x; } } Some(*m) } }
+fn main() { println!("{:?}", Stack { v: vec![1, 5, 2] }.max()); }
+"#, (2, 154), "cannot move out of `*m`, which is behind a reference"),
+        (r#"fn f<T: Clone>(x: T) -> (T, T) { (x, x) }
+fn main() { println!("{:?}", f(1)); }
+"#, (1, 38), "use of moved value: `x`"),
+        (r#"struct P<T> { x: T, y: T }
+impl<T: PartialOrd> P<T> { fn big(&self) -> T { if self.x > self.y { self.x } else { self.y } } }
+fn main() { println!("{}", P { x: 1, y: 2 }.big()); }
+"#, (2, 75), "cannot move out of `self.x`, which is behind a reference"),
+        (r#"use std::fmt::Display;
+fn show<T: Display + PartialOrd>(a: T, b: T) -> T { let m = if a > b { a } else { b }; println!("{a} {b}"); m }
+fn main() { println!("{}", show(1, 2)); }
+"#, (2, 97), "use of moved value: `a`"),
+        (r#"fn f<T: Clone + PartialEq>(v: &Vec<T>) -> Vec<T> { let mut r = vec![]; for i in 0..v.len() { r.push(v[i]); } r }
+fn main() { println!("{:?}", f(&vec![1, 2])); }
+"#, (1, 101), "cannot move out of `*v[..]`, which is behind a reference"),
+        (r#"fn f<T: Ord>(a: Option<T>, b: T) -> T { if let Some(x) = a { if x > b { return x; } } a.unwrap_or(b) }
+fn main() { println!("{:?}", f(Some(1), 2)); }
+"#, (1, 87), "use of partially moved value: `a`"),
+        (r#"use std::collections::HashMap; use std::hash::Hash;
+fn count<T: Eq + Hash>(v: &[T]) -> HashMap<T, usize> { let mut m = HashMap::new(); for i in 0..v.len() { *m.entry(v[i]).or_insert(0) += 1; } m }
+fn main() { println!("{:?}", count(&[1, 1])); }
+"#, (2, 115), "cannot move out of `*v[..]`, which is behind a reference"),
+        (r#"use std::ops::Add;
+fn cap<T: Add<Output = T> + PartialOrd>(a: T, b: T, m: T) -> T { let s = a + b; if s > m { m } else { a } }
+fn main() { println!("{}", cap(1, 2, 2)); }
+"#, (2, 103), "use of moved value: `a`"),
+        (r#"fn st<T: Clone + 'static>(t: &T) -> T { let r = t.clone(); let _ = r.clone(); *t }
+fn main() { println!("{}", st(&2)); }
+"#, (1, 79), "cannot move out of `*t`, which is behind a reference"),
+        (r#"use std::ops::AddAssign;
+fn total<T: AddAssign + Default + PartialOrd>(v: &[T]) -> T { let mut s = T::default(); for x in v { if *x > s { s += *x; } } s }
+fn main() { println!("{}", total(&[2, 3])); }
+"#, (2, 119), "cannot move out of `*x`, which is behind a reference"),
+        (r#"use std::ops::AddAssign;
+fn total<T: AddAssign>(mut s: T, v: T) -> T { s += v; s += v; s }
+fn main() { }
+"#, (2, 60), "use of moved value: `v`"),
+        (r#"use std::ops::AddAssign;
+fn total<T: AddAssign>(s: &mut T, v: &T) { *s += *v; }
+fn main() { }
+"#, (2, 50), "cannot move out of `*v`, which is behind a reference"),
+        (r#"use std::ops::Add;
+fn total<T: Add<Output = T>>(s: &T, v: T) -> T { *s + v }
+fn main() { }
+"#, (2, 50), "cannot move out of `*s`, which is behind a reference"),
+        (r#"use std::ops::MulAssign;
+fn total<T: MulAssign<u8>>(mut s: T, v: u8) -> T { s *= v; let k = s; s }
+fn main() { }
+"#, (2, 71), "use of moved value: `s`"),
+        (r#"use std::ops::AddAssign;
+fn f<T: AddAssign>(s: T, v: T) -> T { s += v; s }
+fn main() { }
+"#, (2, 39), "cannot borrow `s` as mutable, as `s` is not declared as mutable"),
+        (r#"use std::ops::AddAssign;
+fn f<T: AddAssign>(s: &T, v: T) { *s += v; }
+fn main() { }
+"#, (2, 35), "cannot borrow `*s` as mutable, as `*s` is behind a `&` reference"),
+        (r#"use std::ops::AddAssign;
+fn f<T: AddAssign + Clone>(mut s: T) -> T { let r = &s; s += r.clone(); s }
+fn g<T: AddAssign + Clone + std::fmt::Debug>(mut s: T, v: T) -> T { let r = &s; s += v; println!("{:?}", r); s }
+fn main() { }
+"#, (3, 81), "cannot borrow `s` as mutable because it is also borrowed as immutable"),
+        (r#"use std::ops::AddAssign;
+struct A<T> { t: T, v: Vec<T> }
+impl<T: AddAssign> A<T> { fn all(&mut self) { for x in &self.v { self.t += *x; } } }
+fn main() { }
+"#, (3, 76), "cannot move out of `*x`, which is behind a reference"),
+        (r#"use std::ops::AddAssign;
+fn f<T: AddAssign>(v: Vec<T>, mut s: T) -> T { for x in v { s += x; s += x; } s }
+fn main() { }
+"#, (2, 74), "use of moved value: `x`"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at && errors[0].msg.starts_with(message), "{bad}\n{errors:?}");
+    }
+}
+
+/// A method a parameter's bound gives is the bound's trait's for a value of the parameter, of its associated types and
+/// of what a `for`, a closure or a pattern takes from them, over an inherent method of the name the concrete type has
+/// (`x.len()` of `T: Tag` with `impl Tag for &str { fn len(&self) -> char }`); a receiver the generic body writes with a
+/// concrete type keeps its own
+#[test]
+fn a_method_of_a_bound_is_called_over_the_types_inherent_one() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zustc-bound-methods-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"// closure parameters, for bindings, patterns, tuple parts of T::Assoc with inherent namesakes of several types
+use std::collections::{BTreeMap, HashMap, VecDeque};
+trait Item { fn len(&self) -> String; fn push(&mut self, n: u8); fn trim(&self) -> i32; fn first(&self) -> &'static str; fn abs(&self) -> &'static str; fn pow(&self, x: &str) -> String; }
+macro_rules! imp { ($($t:ty => $n:literal),*) => { $(impl Item for $t {
+    fn len(&self) -> String { concat!($n, ".len").into() }
+    fn push(&mut self, n: u8) { print!("{}.push{} ", $n, n); }
+    fn trim(&self) -> i32 { 1 }
+    fn first(&self) -> &'static str { $n }
+    fn abs(&self) -> &'static str { "abs" }
+    fn pow(&self, x: &str) -> String { format!("{}^{}", $n, x) }
+})* } }
+imp!(String => "String", Vec<u8> => "Vec", &'static str => "str", i64 => "i64", f32 => "f32", VecDeque<i8> => "deque", [u8; 2] => "arr");
+trait Src { type It: Item; fn all(&self) -> Vec<Self::It>; fn one(&self) -> Self::It; fn pair(&self) -> (Self::It, u8); fn opt(&self) -> Option<Self::It>; fn map(&self) -> BTreeMap<u8, Self::It>; }
+struct Of<T>(T);
+impl<T: Item + Clone> Src for Of<T> { type It = T; fn all(&self) -> Vec<T> { vec![self.0.clone(), self.0.clone()] } fn one(&self) -> T { self.0.clone() } fn pair(&self) -> (T, u8) { (self.0.clone(), 3) } fn opt(&self) -> Option<T> { Some(self.0.clone()) } fn map(&self) -> BTreeMap<u8, T> { BTreeMap::from([(1, self.0.clone())]) } }
+fn go<S: Src>(s: &S) {
+    for mut x in s.all() { x.push(1); print!("{} ", x.len()); }
+    for x in s.all().iter() { print!("{} ", x.first()); }
+    for x in s.all().iter_mut() { x.push(2); }
+    for (i, x) in s.all().iter().enumerate() { print!("{i}{} ", x.trim()); }
+    let (a, b) = s.pair(); print!("{} {} ", a.pow("p"), b.pow(2));
+    if let Some(mut o) = s.opt() { o.push(4); print!("{} ", o.abs()); }
+    match s.opt() { Some(ref o) => print!("{} ", o.len()), None => {} }
+    let v: Vec<String> = s.all().iter().map(|x| x.len()).collect(); print!("{v:?} ");
+    let n: i32 = s.all().into_iter().map(|x| x.trim()).sum(); print!("{n} ");
+    let m = s.map(); for (k, x) in &m { print!("{k}{} ", x.first()); }
+    print!("{} ", m[&1].len());
+    print!("{} ", s.all()[0].len());
+    print!("{} ", s.one().len());
+    print!("{:?} ", s.opt().map(|x| x.pow("q")));
+    print!("{:?} ", s.opt().as_ref().map(|x| x.first()));
+    let c = |x: &S::It| x.len(); println!("{}", c(&s.one()));
+}
+fn main() { go(&Of("a".to_string())); go(&Of(vec![1u8])); go(&Of("zz")); go(&Of(5i64)); go(&Of(1.5f32)); go(&Of(VecDeque::from([1i8]))); go(&Of([1u8, 2])); let _: HashMap<u8, u8> = HashMap::new(); }
+"#, "String.push1 String.len String.push1 String.len String String String.push2 String.push2 01 11 String^p 9 String.push4 abs String.len [\"String.len\", \"String.len\"] 2 1String String.len String.len String.len Some(\"String^q\") Some(\"String\") String.len\nVec.push1 Vec.len Vec.push1 Vec.len Vec Vec Vec.push2 Vec.push2 01 11 Vec^p 9 Vec.push4 abs Vec.len [\"Vec.len\", \"Vec.len\"] 2 1Vec Vec.len Vec.len Vec.len Some(\"Vec^q\") Some(\"Vec\") Vec.len\nstr.push1 str.len str.push1 str.len str str str.push2 str.push2 01 11 str^p 9 str.push4 abs str.len [\"str.len\", \"str.len\"] 2 1str str.len str.len str.len Some(\"str^q\") Some(\"str\") str.len\ni64.push1 i64.len i64.push1 i64.len i64 i64 i64.push2 i64.push2 01 11 i64^p 9 i64.push4 abs i64.len [\"i64.len\", \"i64.len\"] 2 1i64 i64.len i64.len i64.len Some(\"i64^q\") Some(\"i64\") i64.len\nf32.push1 f32.len f32.push1 f32.len f32 f32 f32.push2 f32.push2 01 11 f32^p 9 f32.push4 abs f32.len [\"f32.len\", \"f32.len\"] 2 1f32 f32.len f32.len f32.len Some(\"f32^q\") Some(\"f32\") f32.len\ndeque.push1 deque.len deque.push1 deque.len deque deque deque.push2 deque.push2 01 11 deque^p 9 deque.push4 abs deque.len [\"deque.len\", \"deque.len\"] 2 1deque deque.len deque.len deque.len Some(\"deque^q\") Some(\"deque\") deque.len\narr.push1 arr.len arr.push1 arr.len arr arr arr.push2 arr.push2 01 11 arr^p 9 arr.push4 abs arr.len [\"arr.len\", \"arr.len\"] 2 1arr arr.len arr.len arr.len Some(\"arr^q\") Some(\"arr\") arr.len\n"),
+        (r#"// two traits' methods of a name on one type
+trait A { fn name(&self) -> &'static str; fn id(&self) -> u8 { 1 } }
+trait B { fn name(&self) -> String; fn id(&self) -> u16 { 2 } }
+impl A for u8 { fn name(&self) -> &'static str { "A" } }
+impl B for u8 { fn name(&self) -> String { "B".into() } }
+struct S;
+impl A for S { fn name(&self) -> &'static str { "As" } }
+impl B for S { fn name(&self) -> String { "Bs".into() } }
+trait H { type T: B; fn t(&self) -> Vec<Self::T>; }
+impl H for u8 { type T = u8; fn t(&self) -> Vec<u8> { vec![1, 2] } }
+impl H for S { type T = S; fn t(&self) -> Vec<S> { vec![S] } }
+fn fa<T: A>(xs: &[T]) { for x in xs { print!("{} {} ", x.name().len(), x.id()); } println!("{:?}", xs.iter().map(|x| x.name()).collect::<Vec<_>>()); }
+fn fb<T: B>(xs: Vec<T>) { for x in &xs { print!("{} {} ", x.name() + "!", x.id()); } println!("{:?}", xs.iter().map(|x| x.name()).collect::<Vec<_>>()); if let Some(x) = xs.first() { println!("{}", x.name()); } }
+fn fh<T: H>(h: T) { for x in h.t() { println!("{} {}", x.name(), x.id()); } println!("{:?}", h.t().iter().map(|x| x.id()).collect::<Vec<u16>>()); }
+fn main() { fa(&[1u8, 2]); fa(&[S]); fb(vec![1u8]); fb(vec![S]); fh(3u8); fh(S); }
+"#, "1 1 1 1 [\"A\", \"A\"]\n2 1 [\"As\"]\nB! 2 [\"B\"]\nB\nBs! 2 [\"Bs\"]\nBs\nB 2\nB 2\n[2, 2]\nBs 2\n[2]\n"),
+        (r#"// operators' results and method chains
+use std::ops::{Add, Mul, Neg};
+trait Num: Copy { fn pow(self, n: f64) -> f64; fn abs(self) -> &'static str; fn max(self, o: Self) -> u8; }
+impl Num for i32 { fn pow(self, n: f64) -> f64 { n + self as f64 } fn abs(self) -> &'static str { "i32" } fn max(self, _: i32) -> u8 { 1 } }
+impl Num for f64 { fn pow(self, n: f64) -> f64 { n - self } fn abs(self) -> &'static str { "f64" } fn max(self, _: f64) -> u8 { 2 } }
+fn f<T: Copy + Mul>(x: T) -> f64 where T::Output: Num { (x * x).pow(1.5) }
+fn g<T: Num + Add<Output = T>>(x: T) -> (f64, &'static str, u8) { ((x + x).pow(0.5), (x + x).abs(), (x + x).max(x)) }
+fn h<T: Num + Neg<Output = T>>(x: T) -> &'static str { (-x).abs() }
+fn k<T: Copy + Neg>(x: T) -> &'static str where <T as Neg>::Output: Num { let y = -x; y.abs() }
+fn main() { println!("{:?} {:?} {:?} {:?} {} {} {} {}", f(3), f(2.0), g(3), g(2.0), h(1), h(1.0), k(1), k(1.0)); }
+"#, "10.5 -2.5 (6.5, \"i32\", 1) (-3.5, \"f64\", 2) i32 f64 i32 f64\n"),
+        (r#"// receivers that are concrete in the generic body keep their own methods
+trait Len { fn len(&self) -> String; fn pow(&self, x: u32) -> String { format!("t{x}") } }
+impl Len for String { fn len(&self) -> String { "bound".into() } }
+impl Len for i32 { fn len(&self) -> String { "i32".into() } }
+fn f<T: Len>(xs: &[T], s: String, ys: Vec<String>, n: i32) {
+    for x in xs { print!("{} {} ", x.len(), s.len()); }
+    for y in &ys { print!("{} ", y.len() + 1); }
+    print!("{:?} ", ys.iter().map(|y| y.len()).sum::<usize>());
+    let k = n; print!("{} {} ", k.pow(2) + 1, xs[0].pow(3));
+    let z = xs.iter().map(|x| (x.len(), ys.iter().map(|y| y.len() * 2).collect::<Vec<usize>>())).collect::<Vec<_>>(); println!("{z:?}");
+}
+fn main() { f(&["ab".to_string()], "abc".into(), vec!["d".into()], 3); f(&[4], "abc".into(), vec!["d".into()], 3); }
+"#, "bound 3 2 1 10 t3 [(\"bound\", [2])]\ni32 3 2 1 10 t3 [(\"i32\", [2])]\n"),
+        (r#"// smart pointers and references to them
+use std::rc::Rc; use std::cell::RefCell; use std::sync::Arc;
+trait Len { fn len(&self) -> String; fn clear(&mut self) -> u8; }
+impl Len for String { fn len(&self) -> String { "bound".into() } fn clear(&mut self) -> u8 { 9 } }
+fn f<T: Len>(x: Rc<T>) -> String { x.len() }
+fn g<T: Len>(x: Box<T>) -> String { x.len() }
+fn h<T: Len>(x: Rc<RefCell<T>>) -> (String, u8) { let a = x.borrow().len(); let b = x.borrow_mut().clear(); (a, b) }
+fn i<T: Len>(x: &Arc<T>) -> String { x.len() }
+fn j<T: Len>(x: &mut Box<T>) -> u8 { x.clear() }
+fn k<T: Len>(x: Vec<Rc<T>>) -> Vec<String> { x.iter().map(|y| y.len()).collect() }
+fn l<T: Len>(x: Vec<Box<T>>) -> String { let mut s = String::new(); for b in &x { s += &b.len(); } s }
+fn main() { let s = || "ab".to_string(); println!("{} {} {:?} {} {} {:?} {}", f(Rc::new(s())), g(Box::new(s())), h(Rc::new(RefCell::new(s()))), i(&Arc::new(s())), j(&mut Box::new(s())), k(vec![Rc::new(s())]), l(vec![Box::new(s())])); }
+"#, "bound bound (\"bound\", 9) bound 9 [\"bound\"] bound\n"),
+        (r#"// struct fields, generic methods with impl params, default methods of traits, Self
+trait Shape { type Side: Side; fn sides(&self) -> Vec<Self::Side>; fn total(&self) -> String { let mut s = String::new(); for x in self.sides() { s += &x.len(); } s + &self.sides().iter().map(|x| x.len()).collect::<String>() } }
+trait Side { fn len(&self) -> String; }
+impl Side for Vec<u8> { fn len(&self) -> String { format!("<{}>", self.as_slice().len()) } }
+struct Sq;
+impl Shape for Sq { type Side = Vec<u8>; fn sides(&self) -> Vec<Vec<u8>> { vec![vec![1], vec![2, 3]] } }
+struct Hold<T: Shape> { s: T, cache: Option<T::Side>, all: Vec<T::Side> }
+impl<T: Shape> Hold<T> {
+    fn new(s: T) -> Self { let all = s.sides(); Hold { s, cache: None, all } }
+    fn fill(&mut self) -> String { self.cache = self.s.sides().pop(); match &self.cache { Some(c) => c.len(), None => String::new() } }
+    fn each(&self) -> Vec<String> { let mut v = vec![]; for a in &self.all { v.push(a.len()); } v }
+    fn first(&self) -> String { self.all[0].len() }
+    fn cached(&self) -> Option<String> { self.cache.as_ref().map(|c| c.len()) }
+}
+impl<T: Shape> Iterator for Hold<T> { type Item = String; fn next(&mut self) -> Option<String> { self.all.pop().map(|x| x.len()) } }
+fn main() { println!("{}", Sq.total()); let mut h = Hold::new(Sq); println!("{} {:?} {} {:?}", h.fill(), h.each(), h.first(), h.cached()); println!("{:?}", h.next()); }
+"#, "<1><2><1><2>\n<2> [\"<1>\", \"<2>\"] <1> Some(\"<2>\")\nSome(\"<2>\")\n"),
+        (r#"// impl Trait parameters and dyn, blanket traits, iterator items
+trait Tag { fn len(&self) -> char; }
+impl Tag for &str { fn len(&self) -> char { 's' } }
+impl Tag for String { fn len(&self) -> char { 'S' } }
+impl Tag for [u8] { fn len(&self) -> char { 'b' } }
+fn a(xs: impl Iterator<Item = impl Tag>) -> String { let mut s = String::new(); for x in xs { s.push(x.len()); } s }
+fn b(xs: &[impl Tag]) -> String { xs.iter().map(|x| x.len()).collect() }
+fn c<I>(xs: I) -> String where I: IntoIterator, I::Item: Tag { xs.into_iter().map(|x| x.len()).collect() }
+fn d<T: Tag + ?Sized>(xs: &[&T]) -> String { let mut s = String::new(); for x in xs { s.push(x.len()); } s }
+fn e<I: IntoIterator>(xs: I) -> String where I::Item: Tag { let mut it = xs.into_iter(); let mut s = String::new(); while let Some(x) = it.next() { s.push(x.len()); } s }
+fn g<'a, T: Tag + 'a>(it: impl IntoIterator<Item = &'a T>) -> String { let mut s = String::new(); for x in it { s.push(x.len()); } s }
+fn main() { println!("{} {} {} {} {} {}", a(["a", "b"].into_iter()), b(&["x".to_string()]), c(vec!["a"]), d(&[&b"a"[..]]), e(vec!["q".to_string()]), g(&["q".to_string()])); }
+"#, "ss S s b S S\n"),
+        (r#"// by-value consumption and inference of the arguments by the bound's method
+trait Sink { type Out: Default + std::fmt::Debug; fn push(self, x: Vec<u64>) -> Self::Out; fn insert(&mut self, k: &str) -> Option<i8>; }
+impl Sink for Vec<u8> { type Out = usize; fn push(self, x: Vec<u64>) -> usize { self.len() + x.len() } fn insert(&mut self, _: &str) -> Option<i8> { None } }
+impl Sink for String { type Out = String; fn push(self, x: Vec<u64>) -> String { self + &format!("{x:?}") } fn insert(&mut self, _: &str) -> Option<i8> { Some(1) } }
+trait Mk { type S: Sink; fn mk(&self) -> Self::S; fn many(&self) -> Vec<Self::S> { vec![self.mk(), self.mk()] } }
+struct V; struct T;
+impl Mk for V { type S = Vec<u8>; fn mk(&self) -> Vec<u8> { vec![1, 2] } }
+impl Mk for T { type S = String; fn mk(&self) -> String { "t".into() } }
+fn f<M: Mk>(m: M) { let a = m.mk().push(vec![1, 2]); println!("{a:?}"); for mut s in m.many() { println!("{:?}", s.insert("k")); println!("{:?}", s.push(Default::default())); } let r: Vec<_> = m.many().into_iter().map(|s| s.push(vec![7])).collect(); println!("{r:?}"); }
+fn main() { f(V); f(T); }
+"#, "4\nNone\n2\nNone\n2\n[3, 3]\n\"t[1, 2]\"\nSome(1)\n\"t[]\"\nSome(1)\n\"t[]\"\n[\"t[7]\", \"t[7]\"]\n"),
+        (r#"trait Node { type Key: Key; fn key(&self) -> Self::Key; fn keys(&self) -> Vec<Self::Key>; }
+trait Key { fn len(&self) -> String; fn trim(&self) -> usize; }
+impl Key for String { fn len(&self) -> String { format!("len {}", self.as_str().len()) } fn trim(&self) -> usize { 7 } }
+struct N;
+impl Node for N { type Key = String; fn key(&self) -> String { "ab".into() } fn keys(&self) -> Vec<String> { vec!["a".into(), "bcd".into()] } }
+fn show<T: Node>(n: &T) { println!("{} {}", n.key().len(), n.key().trim()); for k in n.keys() { println!("{}", k.len()); } let k = n.key(); println!("{}", k.trim()); let o = Some(n.key()); if let Some(k) = &o { println!("{}", k.len()); } }
+fn main() { show(&N); }
+"#, "len 2 7\nlen 1\nlen 3\n7\nlen 2\n"),
+        (r#"trait Item { fn as_str(self) -> u8; }
+impl Item for String { fn as_str(self) -> u8 { 1 } }
+fn main() { let s = String::from("abc"); println!("{}", s.len()); println!("{}", s); let t = s.to_uppercase(); println!("{}", t);}
+"#, "3\nabc\nABC\n"),
+        (r#"trait Tag { fn len(&self) -> char; }
+impl Tag for &str { fn len(&self) -> char { 's' } }
+impl Tag for String { fn len(&self) -> char { 'S' } }
+fn c<I>(xs: I) -> String where I: IntoIterator, I::Item: Tag { let mut s = String::new(); xs.into_iter().for_each(|x| s.push(x.len())); s }
+fn d<I>(xs: I) -> usize where I: IntoIterator, I::Item: Tag { xs.into_iter().filter(|x| x.len() == 's').count() }
+fn e<I>(xs: I) -> Option<char> where I: IntoIterator, I::Item: Tag { let x = xs.into_iter().next()?; Some(x.len()) }
+fn f<I>(xs: I) -> String where I: IntoIterator, I::Item: Tag { xs.into_iter().fold(String::new(), |mut a, x| { a.push(x.len()); a }) }
+fn main() { println!("{} {} {:?} {}", c(vec!["a"]), d(vec!["a"]), e(vec!["a"]), f(vec!["b"])); }
+"#, "s 1 Some('s') s\n"),
+        (r#"trait Tag { fn len(&self) -> char; }
+impl Tag for &str { fn len(&self) -> char { 's' } }
+impl Tag for String { fn len(&self) -> char { 'S' } }
+fn c<'a, I, T: Tag + 'a>(xs: I) -> String where I: IntoIterator<Item = &'a T> { xs.into_iter().map(|x| x.len()).collect() }
+fn d<T: Tag>(xs: &Option<T>) -> Option<char> { xs.as_ref().map(|x| x.len()) }
+fn e<T: Tag, E>(xs: Result<T, E>) -> Option<char> { xs.ok().map(|x| x.len()) }
+fn f<T: Tag>(xs: Option<T>) -> char { xs.map_or('n', |x| x.len()) }
+fn main() { println!("{} {:?} {:?} {}", c(&["a"]), d(&Some("a")), e(Ok::<_, ()>("a")), f(Some("q"))); }
+"#, "s Some('s') Some('s') s\n"),
+        (r#"// a trait with type arguments, two bounds declaring the method, blanket impls
+use std::fmt::Debug;
+trait Get<A> { fn get(&self, a: A) -> String; }
+impl Get<u8> for Vec<i32> { fn get(&self, a: u8) -> String { format!("u8 {} {}", a, self.len()) } }
+impl Get<char> for Vec<i32> { fn get(&self, a: char) -> String { format!("char {} {}", a, self.len()) } }
+trait Holder { type V; fn v(&self) -> Self::V; }
+struct H; impl Holder for H { type V = Vec<i32>; fn v(&self) -> Vec<i32> { vec![1, 2, 3] } }
+fn a<H: Holder>(h: &H) -> String where H::V: Get<u8> { h.v().get(7) }
+fn b<H: Holder>(h: &H) -> String where H::V: Get<u8> + Get<char> { let v = h.v(); format!("{} {}", v.get(1u8), v.get('c')) }
+trait Size { fn len(&self) -> f32; }
+impl<T: Debug> Size for T { fn len(&self) -> f32 { 0.5 } }
+fn c<T: Size>(xs: &[T]) -> f32 { let mut s = 0.0; for x in xs { s += x.len(); } s + xs[0].len() }
+fn d<T: Debug>(xs: &[T]) -> f32 { let mut s = 0.0; for x in xs { s += x.len(); } s }
+fn main() { println!("{} | {} | {} {} {}", a(&H), b(&H), c(&["a"]), c(&[vec![1]]), d(&["abc".to_string()])); }
+"#, "u8 7 3 | u8 1 3 char c 3 | 1 1 0.5\n"),
+        (r#"// &mut self and self receivers
+trait Stack { type T; fn push(&mut self, x: u8) -> usize; fn pop(&mut self) -> &'static str; fn into_iter(self) -> u32; fn len(&self) -> i64; }
+impl Stack for Vec<u8> { type T = (); fn push(&mut self, x: u8) -> usize { Vec::push(self, x * 2); self.iter().count() } fn pop(&mut self) -> &'static str { Vec::pop(self); "popped" } fn into_iter(self) -> u32 { self.iter().map(|x| *x as u32).sum() } fn len(&self) -> i64 { -1 } }
+struct W<S> { s: S, all: Vec<S> }
+impl<S: Stack> W<S> {
+    fn add(&mut self, x: u8) -> usize { self.s.push(x); let n = self.s.push(1); for s in self.all.iter_mut() { s.push(x); } for s in &mut self.all { let _ = s.pop(); s.push(9); } n }
+    fn last(&mut self) -> &'static str { let s = &mut self.s; s.pop() }
+    fn sum(self) -> u32 { let W { s, all } = self; let mut n = s.into_iter(); for a in all { n += a.into_iter(); } n }
+    fn lens(&self) -> i64 { self.all.iter().map(|a| a.len()).sum::<i64>() + self.s.len() + self.all[0].len() }
+}
+fn t<S: Stack>(mut s: S) -> i64 { let r = &mut s; r.push(3); let q = r.len(); if let Some(x) = Some(&mut s) { x.push(4); x.pop(); } q }
+fn main() { let mut w = W { s: vec![1u8], all: vec![vec![1u8], vec![2]] }; println!("{} {} {}", w.add(5), w.last(), w.lens()); println!("{}", w.sum()); println!("{}", t(vec![])); }
+"#, "3 popped -4\n50\n-1\n"),
+        (r#"// match arms, tuples, Option/Result combinators, nested closures, struct fields
+trait Tag { fn len(&self) -> char; fn is_empty(&self) -> u8; fn trim(&self) -> String; }
+impl Tag for &str { fn len(&self) -> char { 's' } fn is_empty(&self) -> u8 { 3 } fn trim(&self) -> String { format!("<{}>", self) } }
+impl Tag for String { fn len(&self) -> char { 'S' } fn is_empty(&self) -> u8 { 4 } fn trim(&self) -> String { format!("[{}]", self) } }
+enum E<T> { A(T), B { x: T, n: u8 }, C }
+fn a<T: Tag>(e: &E<T>) -> String { match e { E::A(x) => x.trim(), E::B { x, n } if *n > 1 => format!("{}{}", x.len(), n), E::B { x, .. } => x.is_empty().to_string(), E::C => "c".into() } }
+fn b<T: Tag, U: Tag>(p: &(T, U)) -> String { let (x, y) = p; format!("{}{}{}", x.len(), y.trim(), p.0.is_empty()) }
+fn c<T: Tag>(x: Option<T>, y: Result<T, T>) -> String { let n = x.as_ref().map(|v| v.is_empty()).unwrap_or(0); let m = match y { Ok(v) | Err(v) => v.trim() }; if let Some(v) = x { return format!("{n}{m}{}", v.trim()); } m }
+fn d<T: Tag>(xs: &[Vec<T>]) -> String { xs.iter().flat_map(|v| v.iter().map(|x| x.len())).collect::<String>() + &xs.iter().map(|v| v.iter().map(|x| x.is_empty() as u32).sum::<u32>()).sum::<u32>().to_string() }
+fn e<T: Tag>(xs: Vec<T>) -> Vec<(char, String)> { let mut v: Vec<_> = xs.iter().map(|x| (x.len(), x.trim())).collect(); v.sort_by(|a, b| b.1.len().cmp(&a.1.len())); v }
+fn main() {
+    println!("{} {} {} {}", a(&E::A("x")), a(&E::B { x: "y".to_string(), n: 2 }), a(&E::B { x: "y", n: 0 }), a::<&str>(&E::C));
+    println!("{} {}", b(&("a", "b".to_string())), c(Some("q"), Err("w"))); println!("{} {:?}", d(&[vec!["a", "b"], vec!["c"]]), e(vec!["a".to_string(), "bcd".to_string()]));
+}
+"#, "<x> S2 3 c\ns[b]3 3<w><q>\nsss9 [('S', \"[bcd]\"), ('S', \"[a]\")]\n"),
+        (r#"// Box, Rc, RefCell guards and boxed trait objects, method in a trait's default body, an inner fn and a const block
+use std::{cell::RefCell, rc::Rc, collections::HashMap};
+trait Tag { fn len(&self) -> char; fn both(&self, o: &Self) -> String where Self: Sized { format!("{}{}", self.len(), o.len()) } fn all(xs: &[Self]) -> String where Self: Sized { xs.iter().map(|x| x.len()).collect() } }
+impl Tag for &str { fn len(&self) -> char { 's' } }
+impl Tag for String { fn len(&self) -> char { 'S' } }
+impl<T> Tag for Vec<T> { fn len(&self) -> char { 'v' } }
+fn a<T: Tag>(x: Box<T>, y: Rc<T>, z: &RefCell<T>) -> String { let mut s = String::new(); s.push(x.len()); s.push(y.len()); s.push(z.borrow().len()); let g = z.borrow_mut(); s.push(g.len()); s }
+fn b<K: std::hash::Hash + Eq + Ord + Clone, T: Tag>(m: &HashMap<K, T>) -> String { let mut k: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v.len())).collect(); k.sort(); k.into_iter().map(|p| p.1).collect::<String>() + &m.values().map(|v| v.len()).collect::<String>() }
+fn c<T: Tag>(m: &mut HashMap<u8, Vec<T>>, t: T) -> String { let e = m.entry(1).or_default(); e.push(t); let n = e.len(); let l = e.last().unwrap().len(); format!("{n}{l}{}", m[&1][0].len()) }
+fn main() { println!("{} {} {}", a(Box::new("a"), Rc::new("b"), &RefCell::new("c")), "a".both(&"b"), <String as Tag>::all(&["x".to_string(), "y".to_string()])); println!("{}", b(&HashMap::from([(1, "a")]))); println!("{}", c(&mut HashMap::new(), "z")); }
+"#, "ssss ss SS\nss\n1ss\n"),
+        (r#"// impls: iterators over T, a generic struct's Display, operators' results
+use std::{fmt, ops::Mul};
+trait Num: Copy + Mul<Output = Self> { fn abs(self) -> u8; fn pow(self, n: u8) -> i64; fn max(self, o: Self) -> char; fn sqrt(self) -> &'static str { "root" } }
+impl Num for i32 { fn abs(self) -> u8 { 1 } fn pow(self, n: u8) -> i64 { self as i64 * 100 + n as i64 } fn max(self, _: i32) -> char { 'i' } }
+impl Num for f64 { fn abs(self) -> u8 { 2 } fn pow(self, n: u8) -> i64 { n as i64 } fn max(self, _: f64) -> char { 'f' } }
+struct M<T>(Vec<T>);
+impl<T: Num> M<T> { fn norm(&self) -> u32 { self.0.iter().map(|&x| (x * x).abs() as u32).sum() } fn p(&self, i: usize) -> i64 { self.0[i].pow(3) + (self.0[i] * self.0[0]).pow(1) } }
+impl<T: Num> fmt::Display for M<T> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { for x in &self.0 { write!(f, "{}{} ", x.max(*x), x.sqrt())?; } Ok(()) } }
+impl<T: Num> Iterator for M<T> { type Item = (T, char); fn next(&mut self) -> Option<(T, char)> { let x = self.0.pop()?; Some((x, x.max(x))) } }
+fn main() { let m = M(vec![2, 3]); println!("{} {} {}", m.norm(), m.p(1), m); println!("{:?}", m.collect::<Vec<_>>()); let m = M(vec![2.5, 3.0]); println!("{} {} {}", m.norm(), m.p(1), m); }
+"#, "2 904 iroot iroot \n[(3, 'i'), (2, 'i')]\n4 4 froot froot \n"),
+        (r#"// macros, async-free: a macro's x.len() used at two types, shadowed names, let-else, labeled loops, closures kept
+trait Tag { fn len(&self) -> char; fn first(&self) -> bool; }
+impl Tag for &str { fn len(&self) -> char { 's' } fn first(&self) -> bool { true } }
+impl Tag for Vec<u8> { fn len(&self) -> char { 'v' } fn first(&self) -> bool { false } }
+macro_rules! l { ($x:expr) => { $x.len() }; }
+fn a<T: Tag, U: Tag>(x: T, y: U, z: &[u8]) -> String { format!("{}{}{}", l!(x), l!(y), l!(z)) }
+fn b<T: Tag>(x: Option<T>) -> char { let Some(x) = x else { return 'n' }; { let x = &x; let x = &x; x.len() } }
+fn c<T: Tag>(x: T) -> String { let f = |k: &T| k.len(); let g = move || x.first(); format!("{}", g()) + &{ let h = f; let _ = h; String::new() } }
+fn d<T: Tag>(xs: Vec<T>) -> usize { let mut n = 0; 'o: loop { for x in xs.iter() { if x.first() { n += 1; } if x.len() == 's' { break 'o; } } n += 10; break; } n }
+fn e<T: Tag>(xs: Vec<T>) -> (usize, char) { let v = xs; (v.len(), v.first().map(|x| x.len()).unwrap_or('?')) }
+fn f<T: Tag, F: Fn() -> T>(f: F) -> char { f().len() }
+fn g<T: Tag + Default>() -> char { let x = T::default(); let y: T = Default::default(); let _ = y.first(); x.len() }
+fn main() { println!("{} {} {} {} {:?} {} {}", a("a", vec![1], &[1, 2]), b(Some("x")), c("x"), d(vec!["p"]), e(vec!["p", "q"]), f(|| "z"), g::<&str>()); }
+"#, "sv2 s true 1 (2, 's') s s\n"),
+        (r#"pub trait Stream { type Item; fn n(&self); }
+pub struct SelectAll<St> { inner: Vec<St> }
+impl<St: Stream> SelectAll<St> { pub fn new() -> Self { Self { inner: Vec::new() } } pub fn push(&mut self, stream: St) { self.inner.push(stream); } }
+pub fn select_all<I>(streams: I) -> SelectAll<I::Item> where I: IntoIterator, I::Item: Stream {
+    let mut set = SelectAll::new();
+    for stream in streams { set.push(stream); }
+    set
+}
+fn main() {}
+"#, ""),
+        (r#"trait Buf { fn n(&self) -> usize; fn take(self, limit: usize) -> Take<Self> where Self: Sized { Take { inner: self, limit } } }
+struct Take<T> { inner: T, limit: usize }
+impl<T: Buf> Take<T> { fn sum(&self) -> usize { self.inner.n() * 10 + self.limit } }
+impl Buf for &[u8] { fn n(&self) -> usize { self.len() } }
+impl<T: Buf + ?Sized> Buf for &mut T { fn n(&self) -> usize { (**self).n() + 100 } }
+impl Buf for std::vec::IntoIter<u8> { fn n(&self) -> usize { 7 } }
+fn a<T: Buf>(xs: &mut [T]) -> usize { let mut s = 0; for x in xs.iter_mut() { s += x.take(1).sum(); } s }
+fn b<T: Buf>(xs: &mut Vec<T>) -> usize { xs.iter_mut().map(|x| x.take(2).sum()).sum() }
+fn c<T: Buf>(xs: Vec<T>) -> usize { xs.into_iter().map(|x| x.take(3).sum()).sum() }
+fn d<T: Buf>(mut x: Option<T>) -> usize { if let Some(x) = &mut x { return x.take(4).sum(); } 0 }
+fn e<T: Buf>(mut x: (T, u8)) -> usize { let r = &mut x.0; r.take(5).sum() }
+fn main() {
+    let v = [1u8, 2, 3];
+    println!("{} {} {} {} {}", a(&mut [&v[..], &v[1..]]), b(&mut vec![&v[..]]), c(vec![&v[..], &v[..2]]), d(Some(&v[..])), e((&v[..], 1)));
+    let i = || vec![1u8, 2].into_iter();
+    println!("{} {} {} {} {}", a(&mut [i()]), b(&mut vec![i()]), c(vec![i()]), d(Some(i())), e((i(), 1)));
+}
+"#, "2052 1032 56 1034 1035\n1071 1072 73 1074 1075\n"),
+        (r#"trait Make { fn clone(&mut self) -> u8; }
+trait Checked { fn checked_add(&self, x: u8) -> Option<u8>; }
+impl Make for u8 { fn clone(&mut self) -> u8 { 7 } }
+impl Checked for u8 { fn checked_add(&self, _: u8) -> Option<u8> { Some(99) } }
+fn a<T: Clone + Make + Checked>(xs: &mut [T]) -> Vec<Option<u8>> { let mut o = vec![]; for x in xs.iter_mut() { o.push(x.clone().checked_add(1)); } for x in xs.iter() { o.push(x.clone().checked_add(1)); } o }
+fn b<T: Clone + Make + Checked>(xs: &mut Vec<T>) -> Vec<Option<u8>> { let mut o: Vec<_> = xs.iter_mut().map(|x| x.clone().checked_add(1)).collect(); o.extend(xs.iter().map(|x| x.clone().checked_add(1))); o }
+fn c<T: Clone + Make + Checked>(mut x: Option<T>) -> Vec<Option<u8>> { let mut o = vec![]; if let Some(x) = &mut x { o.push(x.clone().checked_add(2)); } if let Some(x) = &x { o.push(x.clone().checked_add(2)); } o }
+fn d<T: Clone + Make + Checked>(mut x: (T, u8)) -> Vec<Option<u8>> { vec![x.0.clone().checked_add(1), (&mut x.0).clone().checked_add(1), (&x.0).clone().checked_add(1)] }
+fn main() { println!("{:?} {:?} {:?} {:?}", a(&mut [1u8, 2]), b(&mut vec![1u8, 2]), c(Some(1u8)), d((1u8, 2))); }
+"#, "[Some(8), Some(8), Some(99), Some(99)] [Some(8), Some(8), Some(99), Some(99)] [Some(9), Some(99)] [Some(99), Some(8), Some(99)]\n"),
+        (r#"use std::rc::Rc;
+trait Foo { fn m(self: Box<Self>) -> u8; }
+trait Rcd { fn m(self: Rc<Self>) -> u8; }
+trait Bar { fn m(&self) -> u8; }
+struct S(u8);
+impl Foo for S { fn m(self: Box<Self>) -> u8 { self.0 } }
+impl Rcd for S { fn m(self: Rc<Self>) -> u8 { self.0 + 50 } }
+impl Bar for S { fn m(&self) -> u8 { self.0 + 100 } }
+fn a<T: Foo + Bar>(xs: Vec<Box<T>>) -> Vec<u8> { let mut o = vec![]; for x in xs { o.push(x.m()); } o }
+fn b<T: Rcd + Bar>(xs: Vec<Rc<T>>) -> Vec<u8> { let mut o: Vec<u8> = xs.iter().map(|x| x.clone().m()).collect(); o.extend(xs.into_iter().map(|x| x.m())); o }
+fn c<T: Rcd + Bar>(x: Option<Box<T>>) -> u8 { x.map(|x| x.m()).unwrap() }
+fn d<T: Foo + Bar>(x: Option<Rc<T>>) -> u8 { x.map(|x| x.m()).unwrap() }
+fn main() { println!("{:?} {:?} {} {}", a(vec![Box::new(S(1)), Box::new(S(2))]), b(vec![Rc::new(S(3))]), c(Some(Box::new(S(4)))), d(Some(Rc::new(S(5))))); }
+"#, "[1, 2] [53, 53] 104 105\n"),
+        (r#"trait Desc<X> { fn get(self) -> X; fn len(&self) -> X; }
+impl Desc<u8> for &str { fn get(self) -> u8 { 1 } fn len(&self) -> u8 { 11 } }
+impl Desc<i64> for &str { fn get(self) -> i64 { 2 } fn len(&self) -> i64 { 22 } }
+fn a<T: Desc<u8>>(xs: Vec<T>) -> Vec<u8> { let mut o = vec![]; for x in xs.iter() { o.push(x.len()); } for x in xs { o.push(x.get()); } o }
+fn b<T: Desc<i64>>(xs: Vec<T>) -> Vec<i64> { let mut o = vec![]; for x in xs.iter() { o.push(x.len()); } for x in xs { o.push(x.get()); } o }
+fn c<T: Desc<i64>>(xs: Vec<T>) -> i64 { let l = xs[0].len(); let m = xs.iter().map(|x| x.len()).sum::<i64>(); let g = xs.into_iter().map(|x| x.get()).sum::<i64>(); l + m + g }
+fn d<X: std::fmt::Debug, T: Desc<X>>(xs: Vec<T>) { for x in &xs { println!("{:?}", x.len()); } let x = xs[0].len(); println!("{x:?}"); }
+fn e<T: Desc<u8>>(x: T) -> (u8, u8) { let n = x.len(); (n, x.get()) }
+fn main() { println!("{:?} {:?} {} {:?}", a(vec!["abc"]), b(vec!["abc"]), c(vec!["abc"]), e("abc")); d::<u8, _>(vec!["q"]); d::<i64, _>(vec!["q"]); }
+"#, "[11, 1] [22, 2] 46 (11, 1)\n11\n11\n22\n22\n"),
+        (r#"trait Simd<'a> { fn get(&mut self) -> &'a str; fn len(&self) -> i8; }
+impl<'a, T: Simd<'a> + ?Sized> Simd<'a> for &mut T { fn get(&mut self) -> &'a str { (**self).get() } fn len(&self) -> i8 { (**self).len() + 1 } }
+impl<'a, T: Simd<'a> + ?Sized> Simd<'a> for Box<T> { fn get(&mut self) -> &'a str { (**self).get() } fn len(&self) -> i8 { (**self).len() + 2 } }
+struct V<'a>(&'a str);
+impl<'a> Simd<'a> for V<'a> { fn get(&mut self) -> &'a str { self.0 } fn len(&self) -> i8 { -1 } }
+fn a<'a, T: Simd<'a>>(xs: &mut [T]) -> Vec<(&'a str, i8)> { let mut o = vec![]; for x in xs.iter_mut() { o.push((x.get(), x.len())); } o }
+fn b<'a, T: Simd<'a>>(xs: Vec<T>) -> Vec<(&'a str, i8)> { xs.into_iter().map(|mut x| (x.get(), x.len())).collect() }
+fn main() {
+    let (mut p, mut q) = (V("p"), V("q"));
+    println!("{:?}", a(&mut [&mut p as &mut dyn Simd, &mut q]));
+    println!("{:?}", b(vec![&mut p as &mut dyn Simd, &mut q]));
+    println!("{:?}", b(vec![Box::new(V("r")) as Box<dyn Simd>]));
+    println!("{:?}", a(&mut [Box::new(V("r")) as Box<dyn Simd>]));
+    println!("{:?}", b(vec![V("s")]));
+}
+"#, "[(\"p\", 1), (\"q\", 1)]\n[(\"p\", 0), (\"q\", 0)]\n[(\"r\", 1)]\n[(\"r\", 2)]\n[(\"s\", -1)]\n"),
+        (r#"trait Desc<X> { fn get(self) -> X; fn len(&self) -> X; }
+impl Desc<u8> for &str { fn get(self) -> u8 { 1 } fn len(&self) -> u8 { 11 } }
+impl Desc<i64> for &str { fn get(self) -> i64 { 2 } fn len(&self) -> i64 { 22 } }
+fn d<X: std::fmt::Debug, T: Desc<X>>(xs: Vec<T>) { for x in &xs { println!("{:?}", x.len()); } let x = xs[0].len(); println!("{x:?}"); }
+fn main() { d::<u8, _>(vec!["q"]); d::<i64, _>(vec!["q"]); }
+"#, "11\n11\n22\n22\n"),
+        (r#"trait Conv<X> { type Out; fn conv(&self, x: X) -> Self::Out; }
+impl Conv<u8> for i32 { type Out = String; fn conv(&self, x: u8) -> String { format!("u8 {self} {x}") } }
+impl Conv<char> for i32 { type Out = bool; fn conv(&self, x: char) -> bool { x == 'a' } }
+trait Other { fn conv(&self) -> u8; }
+impl Other for i32 { fn conv(&self) -> u8 { 0 } }
+fn a<X: Copy, T: Conv<X>>(xs: &[T], k: X) -> Vec<T::Out> { let mut o = vec![]; for x in xs { o.push(x.conv(k)); } o }
+fn b<X: Copy, T: Conv<X>>(xs: Vec<T>, k: X) -> Vec<T::Out> { xs.iter().map(|x| x.conv(k)).collect() }
+fn c<T: Conv<char>>(xs: Vec<T>) -> T::Out { xs[0].conv('b') }
+fn d<I: Iterator>(it: I) -> Vec<<I::Item as Conv<u8>>::Out> where I::Item: Conv<u8> { it.map(|x| x.conv(9)).collect() }
+fn main() { println!("{:?} {:?} {:?} {:?} {:?} {:?}", a(&[1i32], 2u8), a(&[1i32], 'a'), b(vec![1i32], 2u8), b(vec![1i32], 'a'), c(vec![1i32]), d(vec![3i32].into_iter())); }
+"#, "[\"u8 1 2\"] [true] [\"u8 1 2\"] [true] false [\"u8 3 9\"]\n"),
+        (r#"trait Item { fn len(&self) -> char; }
+impl Item for String { fn len(&self) -> char { 's' } }
+impl Item for Vec<u8> { fn len(&self) -> char { 'v' } }
+trait Get<K> { type V: Item; fn get(&self, k: K) -> &Self::V; }
+struct M(String, Vec<u8>);
+impl Get<u8> for M { type V = String; fn get(&self, _: u8) -> &String { &self.0 } }
+impl Get<bool> for M { type V = Vec<u8>; fn get(&self, _: bool) -> &Vec<u8> { &self.1 } }
+fn a<K: Copy, T: Get<K>>(xs: &[T], k: K) -> Vec<char> { let mut o = vec![]; for x in xs { o.push(x.get(k).len()); } o.push(xs[0].get(k).len()); o }
+fn main() { let m = [M("abc".to_string(), vec![1])]; println!("{:?} {:?}", a(&m, 1u8), a(&m, true)); }
+"#, "['s', 's'] ['v', 'v']\n"),
+        (r#"// std's Borrow in the prelude's maps and sets, beside a program's trait and an inherent method of the name
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+mod item { pub trait Item { fn borrow(&self) -> [u8; 3]; } impl<T: ?Sized> Item for T { fn borrow(&self) -> [u8; 3] { [7; 3] } } }
+use item::Item;
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] struct Key(String);
+impl std::borrow::Borrow<str> for Key { fn borrow(&self) -> &str { &self.0 } }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] struct Own(u8);
+impl Own { fn borrow(&self) -> char { 'o' } }
+fn main() {
+    let mut m = BTreeMap::from([("a".to_string(), 1)]);
+    println!("{:?} {} {:?}", m.get("a"), m.contains_key("b"), "q".borrow());
+    println!("{:?} {:?}", m.remove("a"), m.range("a".to_string()..).next());
+    let s = BTreeSet::from(["x".to_string()]);
+    println!("{} {:?}", s.contains("x"), s.get("y"));
+    let (h, t) = (HashMap::from([("k".to_string(), 2)]), HashSet::from(["q".to_string()]));
+    println!("{:?} {}", h.get("k"), t.contains("q"));
+    let (k, o) = (BTreeMap::from([(Key("z".into()), 3)]), BTreeMap::from([(Own(1), 4)]));
+    println!("{:?} {:?} {:?} {}", k.get("z"), k.get(&Key("w".into())), o.get(&Own(1)), Own(2).borrow());
+}
+"#, "Some(1) false [7, 7, 7]\nSome(1) None\ntrue None\nSome(2) true\nSome(3) None Some(4) o\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("p{i}.rs")), dir.join(format!("p{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, at, message) in [
+        (r#"trait Tag { type U; fn len(&self) -> char; fn push(&mut self, x: u8) -> u8; fn into_iter(self) -> i64; fn get(&self, k: &str) -> &'static str; fn first(&self) -> Self::U; }
+impl Tag for Vec<u8> { type U = String; fn len(&self) -> char { 'v' } fn push(&mut self, _: u8) -> u8 { 1 } fn into_iter(self) -> i64 { 2 } fn get(&self, _: &str) -> &'static str { "g" } fn first(&self) -> String { "f".into() } }
+fn f<T: Tag>(xs: &[T]) -> usize { let mut n = 0usize; for x in xs { n += x.len(); } n }
+fn main() { let _ = f(&[vec![1u8]]); }
+"#, (3, 69), "mismatched types: expected `usize`, found `char`"),
+        (r#"trait Tag { type U; fn len(&self) -> char; fn push(&mut self, x: u8) -> u8; fn into_iter(self) -> i64; fn get(&self, k: &str) -> &'static str; fn first(&self) -> Self::U; }
+impl Tag for Vec<u8> { type U = String; fn len(&self) -> char { 'v' } fn push(&mut self, _: u8) -> u8 { 1 } fn into_iter(self) -> i64 { 2 } fn get(&self, _: &str) -> &'static str { "g" } fn first(&self) -> String { "f".into() } }
+fn f<I: IntoIterator>(xs: I) -> Vec<usize> where I::Item: Tag { xs.into_iter().map(|x| x.len()).collect() }
+fn main() { let _ = f(vec![vec![1u8]]); }
+"#, (3, 97), "a value of type `Vec<usize>` cannot be built from an iterator over elements of type `char` (E0277)"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at && errors[0].msg.starts_with(message), "{bad}\n{errors:?}");
+    }
+}
+
+/// A place behind a `&` that a call, an `if`, a block or a reference gives is not mutable: an assignment is E0594 and a
+/// `&mut` borrow or a call of a `&mut self` method, std's or the program's, is E0596 (`id(&p).set()`,
+/// `map.get(&k).unwrap().push(1)`, `p.me().v[0] = 1`)
+#[test]
+fn a_mutation_behind_a_shared_reference_that_an_expression_gives_is_an_error() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let own = r#"use std::{rc::Rc, cell::RefCell, collections::*};
+#[derive(Default)] struct P { a: i32, v: Vec<i32>, t: (u8, [u8; 2]) }
+impl P { fn set(&mut self) {} fn me(&self) -> &P { self } fn vs(&self) -> &Vec<i32> { &self.v } fn sl(&self) -> &[i32] { &self.v } fn arr(&self) -> &[u8; 2] { &self.t.1 } fn a(&self) -> &i32 { &self.a } }
+fn id(p: &P) -> &P { p }
+fn a_ref(_: &P) -> &Option<u8> { &None }
+"#;
+    let statements = [
+        ("id(&p).set();", "E0596"),
+        ("p.me().set();", "E0596"),
+        ("p.vs().push(1);", "E0596"),
+        ("*p.a() = 1;", "E0594"),
+        ("p.me().a = 1;", "E0594"),
+        ("p.me().t.0 = 1;", "E0594"),
+        ("let r = &mut p.me().a; *r = 1;", "E0596"),
+        ("p.vs()[0] = 1;", "E0596"),
+        ("p.sl()[0] = 1;", "E0594"),
+        ("p.arr()[0] = 1;", "E0594"),
+        ("p.vs().iter_mut();", "E0596"),
+        ("p.sl().iter_mut();", "E0596"),
+        ("vec![vec![1]].iter().next().unwrap().push(1);", "E0596"),
+        ("let m = HashMap::from([(1, vec![1])]); m.get(&1).unwrap().push(1);", "E0596"),
+        ("let r = Rc::new(P::default()); r.set();", "E0596"),
+        ("let r = Rc::new(RefCell::new(P::default())); r.borrow().set();", "E0596"),
+        ("(&p).set();", "E0596"),
+        ("(&p).a = 1;", "E0594"),
+        ("let o = Some(P::default()); o.as_ref().unwrap().set();", "E0596"),
+        ("let o = Some(P::default()); o.as_ref().unwrap().a = 1;", "E0594"),
+        ("p.me().v.push(1);", "E0596"),
+        ("p.me().v.sort();", "E0596"),
+        ("p.sl().sort();", "E0596"),
+        ("*p.me() = P::default();", "E0594"),
+        ("p.me().a += 1;", "E0594"),
+        ("*p.a() += 1;", "E0594"),
+        ("std::mem::swap(&mut *p.vs(), &mut vec![]);", "E0596"),
+        ("if true { &p } else { &p }.set();", "E0596"),
+        ("(match 1 { _ => &p }).set();", "E0596"),
+        ("{ &p }.set();", "E0596"),
+        ("p.vs().as_mut_slice();", "E0596"),
+        ("p.me().v[0] = 2;", "E0596"),
+        ("p.me().v[0] += 2;", "E0596"),
+        ("for x in &mut p.me().v { *x = 1; }", "E0596"),
+        ("for x in p.me().v.iter_mut() { *x = 1; }", "E0596"),
+        ("let P { a, .. } = &mut *p.me(); *a = 1;", "E0596"),
+        ("(*p.me()).set();", "E0596"),
+        ("(**&p.me()).set();", "E0596"),
+        ("let f = |q: &P| q.me().set(); f(&p);", "E0596"),
+        ("(|| &p)().set();", "E0596"),
+        ("let b: Box<&P> = Box::new(&p); b.set();", "E0596"),
+        ("let t = (&p, 1); t.0.set();", "E0596"),
+        ("let a = [&p]; a[0].set();", "E0596"),
+        ("a_ref(&p).as_mut().unwrap();", "E0596"),
+    ];
+    let mut source = own.to_string();
+    for (k, (statement, _)) in statements.iter().enumerate() {
+        source += &format!("fn f{k}() {{ let p = P::default(); {statement} }}\n");
+    }
+    source += "fn main() {}\n";
+    let errors = check(&source);
+    let first = own.lines().count() + 1;
+    assert_eq!(errors.iter().map(|e| (e.line, if e.msg.contains("assign") { "E0594" } else { "E0596" })).collect::<Vec<_>>(),
+        statements.iter().enumerate().map(|(k, (_, code))| (first + k, *code)).collect::<Vec<_>>(), "{source}\n{errors:?}");
+    // (std's `&mut self` methods, of what a method gives by `&`, of a local of it, and of a `&mut` and a `mut` local)
+    let std = r#"#![allow(unused, dead_code)]
+use std::collections::*;
+struct Q { v: Vec<i32>, s: String, o: Option<i32>, m: HashMap<i32, i32>, b: BTreeMap<i32, i32>, d: VecDeque<i32>, h: HashSet<i32>, bs: BTreeSet<i32>, a: [i32; 3], bh: BinaryHeap<i32>, it: std::ops::Range<i32> }
+impl Q {
+    fn v(&self) -> &Vec<i32> { &self.v }
+    fn sl(&self) -> &[i32] { &self.v }
+    fn a(&self) -> &[i32; 3] { &self.a }
+    fn s(&self) -> &String { &self.s }
+    fn o(&self) -> &Option<i32> { &self.o }
+    fn m(&self) -> &HashMap<i32, i32> { &self.m }
+    fn b(&self) -> &BTreeMap<i32, i32> { &self.b }
+    fn d(&self) -> &VecDeque<i32> { &self.d }
+    fn h(&self) -> &HashSet<i32> { &self.h }
+    fn bs(&self) -> &BTreeSet<i32> { &self.bs }
+    fn bh(&self) -> &BinaryHeap<i32> { &self.bh }
+    fn it(&self) -> &std::ops::Range<i32> { &self.it }
+}
+"#;
+    let methods: [(&str, &[&str]); 12] = [
+        ("sl", &[
+            "iter_mut()", "sort()", "sort_unstable()", "reverse()", "swap(0, 1)", "fill(0)", "chunks_mut(2)",
+            "chunks_exact_mut(2)", "rchunks_mut(2)", "split_at_mut(1)", "first_mut()", "last_mut()",
+            "get_mut(0)", "copy_from_slice(&[1, 2, 3])", "clone_from_slice(&[1, 2, 3])", "rotate_left(1)",
+            "rotate_right(1)", "sort_by(|a, b| a.cmp(b))", "sort_by_key(|a| *a)",
+            "sort_unstable_by(|a, b| a.cmp(b))", "sort_unstable_by_key(|a| *a)", "split_first_mut()",
+            "split_last_mut()", "as_mut_ptr()", "swap_with_slice(&mut [1, 2, 3])", "copy_within(0..1, 1)",
+            "fill_with(|| 1)", "split_mut(|x| *x == 1)", "select_nth_unstable(0)", "get_mut(0..1)",
+            "sort_by_cached_key(|a| *a)", "splitn_mut(1, |x| *x == 1)", "chunk_by_mut(|a, b| a == b)"]),
+        ("a", &[
+            "iter_mut()", "sort()", "sort_unstable()", "reverse()", "swap(0, 1)", "fill(0)", "chunks_mut(2)",
+            "chunks_exact_mut(2)", "rchunks_mut(2)", "split_at_mut(1)", "first_mut()", "last_mut()",
+            "get_mut(0)", "copy_from_slice(&[1, 2, 3])", "clone_from_slice(&[1, 2, 3])", "rotate_left(1)",
+            "rotate_right(1)", "sort_by(|a, b| a.cmp(b))", "sort_by_key(|a| *a)",
+            "sort_unstable_by(|a, b| a.cmp(b))", "sort_unstable_by_key(|a| *a)", "split_first_mut()",
+            "split_last_mut()", "as_mut_ptr()", "swap_with_slice(&mut [1, 2, 3])", "copy_within(0..1, 1)",
+            "fill_with(|| 1)", "split_mut(|x| *x == 1)", "select_nth_unstable(0)", "get_mut(0..1)",
+            "sort_by_cached_key(|a| *a)", "splitn_mut(1, |x| *x == 1)", "chunk_by_mut(|a, b| a == b)"]),
+        ("v", &[
+            "push(1)", "pop()", "clear()", "truncate(1)", "insert(0, 1)", "remove(0)", "extend([1])",
+            "extend_from_slice(&[1])", "append(&mut vec![1])", "retain(|x| *x > 1)", "drain(..)", "dedup()",
+            "resize(1, 1)", "swap_remove(0)", "as_mut_slice()", "reserve(1)", "shrink_to_fit()",
+            "split_off(1)", "dedup_by_key(|x| *x)", "retain_mut(|x| *x > 1)", "splice(0..1, [2])",
+            "resize_with(1, || 1)", "extend_from_within(0..1)", "insert(1, 2)", "reserve_exact(1)",
+            "iter_mut()", "sort()", "sort_unstable()", "reverse()", "swap(0, 1)", "fill(0)", "chunks_mut(2)",
+            "chunks_exact_mut(2)", "rchunks_mut(2)", "split_at_mut(1)", "first_mut()", "last_mut()",
+            "get_mut(0)", "copy_from_slice(&[1, 2, 3])", "clone_from_slice(&[1, 2, 3])", "rotate_left(1)",
+            "rotate_right(1)", "sort_by(|a, b| a.cmp(b))", "sort_by_key(|a| *a)",
+            "sort_unstable_by(|a, b| a.cmp(b))", "sort_unstable_by_key(|a| *a)", "split_first_mut()",
+            "split_last_mut()", "as_mut_ptr()", "swap_with_slice(&mut [1, 2, 3])", "copy_within(0..1, 1)",
+            "fill_with(|| 1)", "split_mut(|x| *x == 1)", "select_nth_unstable(0)", "get_mut(0..1)",
+            "sort_by_cached_key(|a| *a)", "splitn_mut(1, |x| *x == 1)", "chunk_by_mut(|a, b| a == b)"]),
+        ("s", &[
+            "push('a')", r#"push_str("a")"#, "clear()", "pop()", "insert(0, 'a')", r#"insert_str(0, "a")"#,
+            "truncate(0)", "remove(0)", "retain(|c| c == 'a')", "make_ascii_uppercase()", "extend(['a'])",
+            "drain(..)", "as_mut_str()", "make_ascii_lowercase()", "reserve(1)", r#"replace_range(0..1, "b")"#,
+            "split_off(0)"]),
+        ("o", &[
+            "take()", "insert(1)", "replace(1)", "get_or_insert(1)", "get_or_insert_with(|| 1)", "as_mut()",
+            "iter_mut()", "take_if(|x| *x == 1)"]),
+        ("m", &[
+            "insert(1, 1)", "remove(&1)", "entry(1)", "get_mut(&1)", "clear()", "iter_mut()", "values_mut()",
+            "retain(|_, _| true)", "drain()", "extend([(1, 1)])", "remove_entry(&1)", "reserve(1)"]),
+        ("b", &[
+            "insert(1, 1)", "remove(&1)", "entry(1)", "get_mut(&1)", "clear()", "iter_mut()", "values_mut()",
+            "retain(|_, _| true)", "pop_first()", "pop_last()", "range_mut(1..)", "extend([(1, 1)])",
+            "split_off(&1)", "first_entry()"]),
+        ("d", &[
+            "push_back(1)", "push_front(1)", "pop_back()", "pop_front()", "clear()", "iter_mut()",
+            "front_mut()", "back_mut()", "get_mut(0)", "make_contiguous()", "swap(0, 1)", "drain(..)",
+            "extend([1])", "truncate(1)", "retain(|_| true)", "rotate_left(0)", "insert(0, 1)", "remove(0)",
+            "as_mut_slices()", "append(&mut VecDeque::new())"]),
+        ("h", &[
+            "insert(1)", "remove(&1)", "clear()", "retain(|_| true)", "drain()", "extend([1])", "take(&1)",
+            "replace(1)"]),
+        ("bs", &[
+            "insert(1)", "remove(&1)", "clear()", "retain(|_| true)", "pop_first()", "pop_last()",
+            "extend([1])", "split_off(&1)"]),
+        ("bh", &[
+            "push(1)", "pop()", "peek_mut()", "clear()", "drain()", "extend([1])",
+            "append(&mut BinaryHeap::new())"]),
+        ("it", &[
+            "next()", "next_back()", "nth(1)", "by_ref()", "any(|x| x == 1)", "all(|x| x == 1)",
+            "find(|x| *x == 1)", "position(|x| x == 1)", "try_fold(0, |a, b| Some(a + b))"]),
+    ];
+    let first = std.lines().count() + 1;
+    for receiver in ["let _r = q.{r}().{m};", "let r = q.{r}(); let _r = r.{m};"] {
+        let (mut source, mut lines) = (std.to_string(), 0);
+        for (r, names) in methods {
+            for m in names {
+                source += &format!("fn f{lines}(q: &Q) {{ {} }}\n", receiver.replace("{r}", r).replace("{m}", m));
+                lines += 1;
+            }
+        }
+        source += "fn main() {}\n";
+        let errors = check(&source);
+        assert!(errors.iter().map(|e| e.line).eq(first..first + lines), "{source}\n{errors:?}");
+        // (some slice methods of a binding: the type its receiver would need)
+        assert!(errors.iter().all(|e| e.msg.contains("as mutable") || e.msg.ends_with("expected `&mut [i32]`, found `&[i32]`")), "{errors:?}");
+    }
+    let mut source = std.to_string();
+    for (k, (r, m)) in methods.iter().flat_map(|(r, names)| names.iter().map(move |m| (r, m))).enumerate() {
+        let place = if *r == "sl" { "v[..]" } else { r };
+        source += &format!("fn f{k}(q: &mut Q) {{ let r = &mut q.{place}; let _r = r.{m}; }}\n");
+        if *r != "sl" {
+            source += &format!("fn g{k}(q: Q) {{ let mut r = q.{r}; let _r = r.{m}; }}\n");
+        }
+    }
+    source += "fn main() {}\n";
+    let errors = check(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// `for` over `v.iter_mut()`, `&mut v`, `v[1..].iter_mut()` and their kind, of a place that is not mutable (a local not
+/// `mut`, or one behind a `&`): E0596
+#[test]
+fn a_for_over_a_mutable_borrow_of_what_is_not_mutable_is_an_error() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let own = r#"use std::collections::*;
+#[derive(Default)] struct S { v: Vec<i32>, a: [i32; 2], m: HashMap<i32, i32>, o: Option<i32> }
+fn id<T: ?Sized>(t: &T) -> &T { t }
+struct L(Vec<i32>);
+impl L { fn iter_mut(&mut self) -> std::slice::IterMut<i32> { self.0.iter_mut() } }
+impl<'a> IntoIterator for &'a mut L { type Item = &'a mut i32; type IntoIter = std::slice::IterMut<'a, i32>; fn into_iter(self) -> Self::IntoIter { self.0.iter_mut() } }
+struct D(Vec<i32>);
+impl std::ops::Deref for D { type Target = Vec<i32>; fn deref(&self) -> &Vec<i32> { &self.0 } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut Vec<i32> { &mut self.0 } }
+struct E { d: D }
+struct C(std::cell::RefCell<Vec<i32>>);
+impl C { fn iter_mut(&self) -> std::vec::IntoIter<i32> { self.0.borrow().clone().into_iter() } }
+"#;
+    let loops = [
+        "(r: &[i32]) { for x in r.iter_mut() { *x = 1; } }",
+        "(r: &Vec<i32>) { for x in r.iter_mut() { *x = 1; } }",
+        "(r: &[i32; 3]) { for x in r.iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in s.v.iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in s.a.iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in &mut s.a { *x = 1; } }",
+        "(s: &S) { for x in &mut s.v { *x = 1; } }",
+        "(s: &S) { for x in &mut s.v[..] { *x = 1; } }",
+        "(s: &S) { for (_, x) in s.m.iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in s.m.values_mut() { *x = 1; } }",
+        "(s: &S) { for (_, x) in &mut s.m { *x = 1; } }",
+        "(s: &S) { for x in s.o.iter_mut() { *x = 1; } }",
+        "(r: &[i32]) { for x in r.chunks_mut(2) { x[0] = 1; } }",
+        "(r: &[i32]) { for x in r.chunks_exact_mut(2) { x[0] = 1; } }",
+        "(r: &[i32]) { for x in r.iter_mut().enumerate() { *x.1 = 1; } }",
+        "(r: &[i32]) { for x in r.iter_mut().rev() { *x = 1; } }",
+        "(r: &[i32]) { for (x, y) in r.iter_mut().zip([1, 2]) { *x = y; } }",
+        "(v: Vec<i32>) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: [i32; 2]) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: Vec<i32>) { for x in &mut v { *x = 1; } }",
+        "(v: Vec<i32>) { for x in v.iter_mut().rev() { *x = 1; } }",
+        "(v: Vec<i32>) { for x in v.chunks_mut(1) { x[0] = 1; } }",
+        "(v: Vec<Vec<i32>>) { for r in &v { for x in r.iter_mut() { *x = 1; } } }",
+        "(v: Vec<Vec<i32>>) { for r in v.iter() { for x in r.iter_mut() { *x = 1; } } }",
+        "(v: &[S]) { for x in v[0].v.iter_mut() { *x = 1; } }",
+        "(v: &[S]) { for x in id(v)[0].v.iter_mut() { *x = 1; } }",
+        "(v: &[S]) { for x in id(v).iter_mut() { x.o = None; } }",
+        "(v: &[i32]) { for x in v[1..].iter_mut() { *x = 1; } }",
+        "(v: &VecDeque<i32>) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: &LinkedList<i32>) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: &mut &[i32]) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: &&mut [i32]) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: Box<[i32]>) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: std::rc::Rc<Vec<i32>>) { for x in v.iter_mut() { *x = 1; } }",
+        "<T: Default>(v: &[T]) { for x in v.iter_mut() { *x = T::default(); } }",
+        "(l: L) { for x in l.iter_mut() { *x = 1; } }",
+        "(l: L) { for x in &mut l { *x = 1; } }",
+        "(l: &L) { for x in l.iter_mut() { *x = 1; } }",
+        "(l: &L) { for x in &mut *l { *x = 1; } }",
+        "(d: D) { for x in d.iter_mut() { *x = 1; } }",
+        "(d: &D) { for x in d.iter_mut() { *x = 1; } }",
+        "(d: D) { for x in &mut *d { *x = 1; } }",
+        "(d: &D) { for x in &mut **d { *x = 1; } }",
+        "(v: Vec<i32>) { for x in &mut v { *x = 1; } v.push(1); }",
+        "(v: HashMap<i32, i32>) { for x in &mut v { *x.1 = 1; } }",
+        "(v: VecDeque<i32>) { for x in &mut v { *x = 1; } }",
+        "(v: Option<i32>) { for x in &mut v { *x = 1; } }",
+        "(v: Vec<[i32; 2]>) { for x in v[0].iter_mut() { *x = 1; } }",
+        "() { let v = vec![1]; let c = || { for x in v.iter_mut() { *x = 1; } }; }",
+        "() { let v = vec![1]; for x in &mut v[..1] { *x = 1; } }",
+        "() { let t = (vec![1], 1); for x in t.0.iter_mut().enumerate() { *x.1 = 1; } }",
+        "(t: &(Vec<i32>, i32)) { for x in t.0.iter_mut().enumerate() { *x.1 = 1; } }",
+        "(t: &Box<Vec<i32>>) { for x in t.iter_mut() { *x = 1; } }",
+        "(v: Vec<i32>) { for x in v[1..].iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in s.v[1..].iter_mut() { *x = 1; } }",
+        "(d: std::rc::Rc<Vec<i32>>) { for x in &mut *d { *x = 1; } }",
+        "(d: &D) { for x in &mut d[1..] { *x = 1; } }",
+        "(d: D) { for x in d[1..].iter_mut() { *x = 1; } }",
+        "(e: E) { for x in &mut *e.d { *x = 1; } }",
+        "(e: &E) { for x in &mut *e.d { *x = 1; } }",
+        "(e: &E) { for x in e.d[1..].iter_mut() { *x = 1; } }",
+        "(d: D) { for x in (*d).iter_mut() { *x = 1; } }",
+        "(d: D) { for x in &mut (*d)[1..] { *x = 1; } }",
+        "(d: D) { for x in (*d)[1..].iter_mut().rev() { *x = 1; } }",
+    ];
+    let mut source = own.to_string();
+    for (k, f) in loops.iter().enumerate() {
+        source += &format!("fn f{k}{f}\n");
+    }
+    source += "fn main() {}\n";
+    let errors = check(&source);
+    let first = own.lines().count() + 1;
+    assert!(errors.iter().map(|e| e.line).eq(first..first + loops.len()), "{source}\n{errors:?}");
+    assert!(errors.iter().all(|e| e.msg.contains("as mutable")), "{errors:?}");
+    let source = own.to_string() + r#"fn f0(mut l: L, mut d: D, c: C, c2: &C) { for x in l.iter_mut() { *x = 1; } for x in &mut l { *x = 1; } for x in d.iter_mut() { *x = 1; } for x in &mut *d { *x = 1; } for x in c.iter_mut() { drop(x); } for x in c2.iter_mut() { drop(x); } }
+fn f1(v: &mut Vec<i32>, w: &mut [i32], a: &mut [i32; 2], b: &mut Box<[i32]>, mut c: Box<Vec<i32>>, s: &mut S) { for x in v.iter_mut() { *x = 1; } for x in &mut *v { *x = 1; } for x in w.iter_mut().rev() { *x = 1; } for x in a.iter_mut() { *x = 1; } for x in &mut *a { *x = 1; } for x in b.iter_mut() { *x = 1; } for x in c.iter_mut() { *x = 1; } for x in &mut *c { *x = 1; } for x in s.v.iter_mut() { *x = 1; } for x in &mut s.a { *x = 1; } }
+fn f2(v: &mut &mut [i32], w: &mut Vec<Vec<i32>>) { for x in v.iter_mut() { *x = 1; } for r in w.iter_mut() { for x in r.iter_mut() { *x = 1; } for x in &mut *r { *x = 2; } } for r in &mut *w { for x in r { *x = 1; } } }
+fn f3(v: &mut &[i32]) { for x in v.iter() { if *x == 1 { *v = &[]; break; } } let mut o = Some(vec![1]); for x in o.as_mut().unwrap().iter_mut() { *x = 1; } if let Some(v) = &mut o { for x in v.iter_mut() { *x = 2; } } }
+fn f4() { let r = std::cell::RefCell::new(vec![1]); for x in r.borrow_mut().iter_mut() { *x = 1; } let mut g = r.borrow_mut(); for x in g.iter_mut() { *x = 1; } for x in &mut *g { *x = 1; } let m = std::sync::Mutex::new([1]); for x in m.lock().unwrap().iter_mut() { *x = 1; } }
+fn h(v: &mut Vec<i32>) -> &mut Vec<i32> { v } fn f5(v: &mut Vec<i32>, p: *mut [i32]) { for x in h(v).iter_mut() { *x = 1; } for x in h(v) { *x = 1; } for x in &mut *h(v) { *x = 1; } unsafe { for x in (*p).iter_mut() { *x = 1; } for x in &mut *p { *x = 1; } } let c = |w: &mut Vec<i32>| { for x in w.iter_mut() { *x = 1; } }; c(v); for x in [1, 2].iter_mut() { *x = 1; } for x in &mut [1, 2] { *x = 1; } for x in vec![1].iter_mut() { *x = 1; } }
+fn f6(v: &mut Vec<i32>) { let w; w = vec![1]; let mut c = || { for x in v.iter_mut() { *x = 1; } }; c(); let mut w = w; let mut d = move || { for x in w.iter_mut() { *x = 1; } }; d(); let mut a = [[0; 3]; 3]; for r in a.iter_mut() { for x in r.iter_mut() { *x = 1; } } for r in &mut a { for x in r { *x = 2; } } }
+fn g(v: &mut Vec<i32>) {}
+fn f7(v: &mut [i32], w: &mut Vec<i32>, s: &mut S, mut d: D, e: &mut D, mut st: String, vv: &mut [Vec<i32>]) { v[1..].iter_mut(); v[1..].sort(); v[1..].swap(0, 1); for x in v[1..].iter_mut() { *x = 1; } for x in &mut v[1..] { *x = 1; } w[1..].reverse(); for x in w[1..].iter_mut().rev() { *x = 1; } s.v[1..].fill(1); s.a[..].fill(1); for x in s.a[1..].iter_mut() { *x = 1; } g(&mut d); g(&mut *d); g(&mut **e); g(e); d[1..].sort(); e[1..].sort(); for x in &mut *d { *x = 1; } for x in &mut **e { *x = 1; } for x in d[1..].iter_mut() { *x = 1; } for x in e.iter_mut() { *x = 1; } st[1..].make_ascii_uppercase(); vv[0][1..].sort(); for x in vv[0][1..].iter_mut() { *x = 1; } let p = v.as_mut_ptr(); unsafe { for x in std::slice::from_raw_parts_mut(p, 1)[..].iter_mut() { *x = 1; } } }
+fn f8(mut d: D, e: &mut D, mut s: E, t: &mut E) { for x in &mut *s.d { *x = 1; } for x in &mut *t.d { *x = 1; } for x in s.d[1..].iter_mut() { *x = 1; } for x in (*d).iter_mut() { *x = 1; } for x in &mut (*d)[1..] { *x = 1; } for x in (**e)[1..].iter_mut() { *x = 1; } for x in d.iter() { drop(x); } }
+fn main() {}
+"#;
+    let errors = check(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (with nothing else that needs the iterators of std)
+    for source in [
+        r#"struct D(Vec<i32>);
+impl std::ops::Deref for D { type Target = Vec<i32>; fn deref(&self) -> &Vec<i32> { &self.0 } }
+fn f(d: &D) { for x in d.iter() { drop(x); } }
+fn main() {}
+"#,
+        r#"struct D(Vec<i32>);
+impl std::ops::Deref for D { type Target = Vec<i32>; fn deref(&self) -> &Vec<i32> { &self.0 } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut Vec<i32> { &mut self.0 } }
+fn f(d: &mut D) { for x in d.iter_mut() { *x = 1; } }
+fn main() {}
+"#,
+    ] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
+
+/// A slice's methods through a program's own `Deref` (to a slice, an array or a Vec), whether they read or write: the
+/// ones that write take `deref_mut`. With them, the reads of `impl Read for &[u8]`, BTreeMap's `range_mut`,
+/// `first_entry` and `last_entry`, the iterators of `splitn_mut` and its kind, and an empty `vec!` in a static
+#[test]
+fn slice_methods_through_a_programs_deref_and_the_mutating_ones_of_std() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zustc-deref-slices-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        // (one fn a method)
+        (r#"#![allow(unused)]
+struct D { v: [i32; 3] }
+impl std::ops::Deref for D { type Target = [i32]; fn deref(&self) -> &[i32] { print!("deref "); &self.v } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut [i32] { print!("deref_mut "); &mut self.v } }
+fn id<T: ?Sized>(t: &mut T) -> &mut T { t }
+fn f0() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.iter_mut().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter_mut().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f1() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort()); } unsafe { println!("{:?}", id(&mut d).sort()); } println!("{:?}", d.v); }
+fn f2() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable()); } unsafe { println!("{:?}", id(&mut d).sort_unstable()); } println!("{:?}", d.v); }
+fn f3() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.reverse()); } unsafe { println!("{:?}", id(&mut d).reverse()); } println!("{:?}", d.v); }
+fn f4() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.swap(0, 1)); } unsafe { println!("{:?}", id(&mut d).swap(0, 1)); } println!("{:?}", d.v); }
+fn f5() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.fill(0)); } unsafe { println!("{:?}", id(&mut d).fill(0)); } println!("{:?}", d.v); }
+fn f6() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.chunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f7() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.chunks_exact_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_exact_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f8() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.rchunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f9() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut(1)); } println!("{:?}", d.v); }
+fn f10() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.first_mut()); } unsafe { println!("{:?}", id(&mut d).first_mut()); } println!("{:?}", d.v); }
+fn f11() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.last_mut()); } unsafe { println!("{:?}", id(&mut d).last_mut()); } println!("{:?}", d.v); }
+fn f12() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.get_mut(0)); } unsafe { println!("{:?}", id(&mut d).get_mut(0)); } println!("{:?}", d.v); }
+fn f13() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.copy_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).copy_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f14() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.clone_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).clone_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f15() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.rotate_left(1)); } unsafe { println!("{:?}", id(&mut d).rotate_left(1)); } println!("{:?}", d.v); }
+fn f16() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.rotate_right(1)); } unsafe { println!("{:?}", id(&mut d).rotate_right(1)); } println!("{:?}", d.v); }
+fn f17() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f18() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f19() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f20() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f21() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_first_mut()); } unsafe { println!("{:?}", id(&mut d).split_first_mut()); } println!("{:?}", d.v); }
+fn f22() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_last_mut()); } unsafe { println!("{:?}", id(&mut d).split_last_mut()); } println!("{:?}", d.v); }
+fn f23() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.swap_with_slice(&mut [1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).swap_with_slice(&mut [1, 2, 3])); } println!("{:?}", d.v); }
+fn f24() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.copy_within(0..1, 1)); } unsafe { println!("{:?}", id(&mut d).copy_within(0..1, 1)); } println!("{:?}", d.v); }
+fn f25() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.fill_with(|| 1)); } unsafe { println!("{:?}", id(&mut d).fill_with(|| 1)); } println!("{:?}", d.v); }
+fn f26() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.split_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).split_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f27() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.get_mut(0..1)); } unsafe { println!("{:?}", id(&mut d).get_mut(0..1)); } println!("{:?}", d.v); }
+fn f28() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_by_cached_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_cached_key(|a| *a)); } println!("{:?}", d.v); }
+fn f29() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.splitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).splitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f30() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.chunk_by_mut(|a, b| a == b).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunk_by_mut(|a, b| a == b).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f31() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.rchunks_exact_mut(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_exact_mut(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f32() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_checked(1)); } println!("{:?}", d.v); }
+fn f33() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.rsplit_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplit_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f34() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.rsplitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f35() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f36() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.last_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).last_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f37() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).split_first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f38() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f39() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_at_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_checked(1)); } println!("{:?}", d.v); }
+fn f40() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.first()); } unsafe { println!("{:?}", id(&mut d).first()); } println!("{:?}", d.v); }
+fn f41() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.iter().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f42() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.chunks(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f43() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.binary_search(&1)); } unsafe { println!("{:?}", id(&mut d).binary_search(&1)); } println!("{:?}", d.v); }
+fn f44() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.partition_point(|x| *x > 1)); } unsafe { println!("{:?}", id(&mut d).partition_point(|x| *x > 1)); } println!("{:?}", d.v); }
+fn f45() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.get_unchecked_mut(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked_mut(1)); } println!("{:?}", d.v); }
+fn f46() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_unchecked(1)); } println!("{:?}", d.v); }
+fn f47() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.get_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked(1)); } println!("{:?}", d.v); }
+fn f48() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.as_chunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_chunks_mut::<1>()); } println!("{:?}", d.v); }
+fn f49() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.as_rchunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_rchunks_mut::<1>()); } println!("{:?}", d.v); }
+fn main() { f0(); f1(); f2(); f3(); f4(); f5(); f6(); f7(); f8(); f9(); f10(); f11(); f12(); f13(); f14(); f15(); f16(); f17(); f18(); f19(); f20(); f21(); f22(); f23(); f24(); f25(); f26(); f27(); f28(); f29(); f30(); f31(); f32(); f33(); f34(); f35(); f36(); f37(); f38(); f39(); f40(); f41(); f42(); f43(); f44(); f45(); f46(); f47(); f48(); f49(); }
+"#, "deref_mut [3, 1, 2]\nderef_mut [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[0, 0, 0]\nderef_mut [[3, 1], [2]]\nderef_mut [\"[3, 1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[3, 1]]\nderef_mut [\"[3, 1]\"]\n[3, 1, 2]\nderef_mut [[1, 2], [3]]\nderef_mut [\"[1, 2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut Some(2)\nderef_mut Some(2)\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[2, 3, 1]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut Some((3, [1, 2]))\nderef_mut Some((3, [1, 2]))\n[3, 1, 2]\nderef_mut Some((2, [3, 1]))\nderef_mut Some((2, [3, 1]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 3, 2]\nderef_mut ()\nderef_mut ()\n[1, 1, 1]\nderef_mut [[3], [2]]\nderef_mut [\"[3]\", \"[2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut [[3], [1], [2]]\nderef_mut [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[2], [1], [3]]\nderef_mut [\"[2]\", \"[1]\", \"[3]\"]\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut [[2], [3]]\nderef_mut [\"[2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut Some([2])\nderef_mut Some([2])\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef Some(([3], [1, 2]))\nderef Some(([3], [1, 2]))\n[3, 1, 2]\nderef Some(3)\nderef Some(3)\n[3, 1, 2]\nderef [3, 1, 2]\nderef [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef [[3], [1], [2]]\nderef [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef Ok(1)\nderef Ok(1)\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut 1\nderef_mut 1\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut ([[3], [1], [2]], [])\nderef_mut ([[3], [1], [2]], [])\n[3, 1, 2]\nderef_mut ([], [[3], [1], [2]])\nderef_mut ([], [[3], [1], [2]])\n[3, 1, 2]\n"),
+        (r#"#![allow(unused)]
+struct D { v: Vec<i32> }
+impl std::ops::Deref for D { type Target = Vec<i32>; fn deref(&self) -> &Vec<i32> { print!("deref "); &self.v } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut Vec<i32> { print!("deref_mut "); &mut self.v } }
+fn id<T: ?Sized>(t: &mut T) -> &mut T { t }
+fn f0() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.iter_mut().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter_mut().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f1() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort()); } unsafe { println!("{:?}", id(&mut d).sort()); } println!("{:?}", d.v); }
+fn f2() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable()); } unsafe { println!("{:?}", id(&mut d).sort_unstable()); } println!("{:?}", d.v); }
+fn f3() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.reverse()); } unsafe { println!("{:?}", id(&mut d).reverse()); } println!("{:?}", d.v); }
+fn f4() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.swap(0, 1)); } unsafe { println!("{:?}", id(&mut d).swap(0, 1)); } println!("{:?}", d.v); }
+fn f5() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.fill(0)); } unsafe { println!("{:?}", id(&mut d).fill(0)); } println!("{:?}", d.v); }
+fn f6() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.chunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f7() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.chunks_exact_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_exact_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f8() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.rchunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f9() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut(1)); } println!("{:?}", d.v); }
+fn f10() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.first_mut()); } unsafe { println!("{:?}", id(&mut d).first_mut()); } println!("{:?}", d.v); }
+fn f11() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.last_mut()); } unsafe { println!("{:?}", id(&mut d).last_mut()); } println!("{:?}", d.v); }
+fn f12() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.get_mut(0)); } unsafe { println!("{:?}", id(&mut d).get_mut(0)); } println!("{:?}", d.v); }
+fn f13() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.copy_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).copy_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f14() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.clone_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).clone_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f15() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.rotate_left(1)); } unsafe { println!("{:?}", id(&mut d).rotate_left(1)); } println!("{:?}", d.v); }
+fn f16() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.rotate_right(1)); } unsafe { println!("{:?}", id(&mut d).rotate_right(1)); } println!("{:?}", d.v); }
+fn f17() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f18() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f19() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f20() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f21() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_first_mut()); } unsafe { println!("{:?}", id(&mut d).split_first_mut()); } println!("{:?}", d.v); }
+fn f22() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_last_mut()); } unsafe { println!("{:?}", id(&mut d).split_last_mut()); } println!("{:?}", d.v); }
+fn f23() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.swap_with_slice(&mut [1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).swap_with_slice(&mut [1, 2, 3])); } println!("{:?}", d.v); }
+fn f24() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.copy_within(0..1, 1)); } unsafe { println!("{:?}", id(&mut d).copy_within(0..1, 1)); } println!("{:?}", d.v); }
+fn f25() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.fill_with(|| 1)); } unsafe { println!("{:?}", id(&mut d).fill_with(|| 1)); } println!("{:?}", d.v); }
+fn f26() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.split_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).split_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f27() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.get_mut(0..1)); } unsafe { println!("{:?}", id(&mut d).get_mut(0..1)); } println!("{:?}", d.v); }
+fn f28() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_by_cached_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_cached_key(|a| *a)); } println!("{:?}", d.v); }
+fn f29() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.splitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).splitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f30() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.chunk_by_mut(|a, b| a == b).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunk_by_mut(|a, b| a == b).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f31() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.rchunks_exact_mut(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_exact_mut(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f32() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_checked(1)); } println!("{:?}", d.v); }
+fn f33() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.rsplit_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplit_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f34() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.rsplitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f35() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f36() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.last_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).last_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f37() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).split_first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f38() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f39() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_at_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_checked(1)); } println!("{:?}", d.v); }
+fn f40() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.first()); } unsafe { println!("{:?}", id(&mut d).first()); } println!("{:?}", d.v); }
+fn f41() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.iter().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f42() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.chunks(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f43() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.binary_search(&1)); } unsafe { println!("{:?}", id(&mut d).binary_search(&1)); } println!("{:?}", d.v); }
+fn f44() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.partition_point(|x| *x > 1)); } unsafe { println!("{:?}", id(&mut d).partition_point(|x| *x > 1)); } println!("{:?}", d.v); }
+fn f45() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.get_unchecked_mut(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked_mut(1)); } println!("{:?}", d.v); }
+fn f46() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_unchecked(1)); } println!("{:?}", d.v); }
+fn f47() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.get_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked(1)); } println!("{:?}", d.v); }
+fn f48() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.as_chunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_chunks_mut::<1>()); } println!("{:?}", d.v); }
+fn f49() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.as_rchunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_rchunks_mut::<1>()); } println!("{:?}", d.v); }
+fn main() { f0(); f1(); f2(); f3(); f4(); f5(); f6(); f7(); f8(); f9(); f10(); f11(); f12(); f13(); f14(); f15(); f16(); f17(); f18(); f19(); f20(); f21(); f22(); f23(); f24(); f25(); f26(); f27(); f28(); f29(); f30(); f31(); f32(); f33(); f34(); f35(); f36(); f37(); f38(); f39(); f40(); f41(); f42(); f43(); f44(); f45(); f46(); f47(); f48(); f49(); }
+"#, "deref_mut [3, 1, 2]\nderef_mut [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[0, 0, 0]\nderef_mut [[3, 1], [2]]\nderef_mut [\"[3, 1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[3, 1]]\nderef_mut [\"[3, 1]\"]\n[3, 1, 2]\nderef_mut [[1, 2], [3]]\nderef_mut [\"[1, 2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut Some(2)\nderef_mut Some(2)\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[2, 3, 1]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut Some((3, [1, 2]))\nderef_mut Some((3, [1, 2]))\n[3, 1, 2]\nderef_mut Some((2, [3, 1]))\nderef_mut Some((2, [3, 1]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 3, 2]\nderef_mut ()\nderef_mut ()\n[1, 1, 1]\nderef_mut [[3], [2]]\nderef_mut [\"[3]\", \"[2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut [[3], [1], [2]]\nderef_mut [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[2], [1], [3]]\nderef_mut [\"[2]\", \"[1]\", \"[3]\"]\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut [[2], [3]]\nderef_mut [\"[2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut Some([2])\nderef_mut Some([2])\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef Some(([3], [1, 2]))\nderef Some(([3], [1, 2]))\n[3, 1, 2]\nderef Some(3)\nderef Some(3)\n[3, 1, 2]\nderef [3, 1, 2]\nderef [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef [[3], [1], [2]]\nderef [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef Ok(1)\nderef Ok(1)\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut 1\nderef_mut 1\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut ([[3], [1], [2]], [])\nderef_mut ([[3], [1], [2]], [])\n[3, 1, 2]\nderef_mut ([], [[3], [1], [2]])\nderef_mut ([], [[3], [1], [2]])\n[3, 1, 2]\n"),
+        (r#"#![allow(unused)]
+struct D { v: Box<[i32; 3]> }
+impl std::ops::Deref for D { type Target = [i32; 3]; fn deref(&self) -> &[i32; 3] { print!("deref "); &*self.v } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut [i32; 3] { print!("deref_mut "); &mut *self.v } }
+fn id<T: ?Sized>(t: &mut T) -> &mut T { t }
+fn f0() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.iter_mut().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter_mut().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f1() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort()); } unsafe { println!("{:?}", id(&mut d).sort()); } println!("{:?}", d.v); }
+fn f2() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_unstable()); } unsafe { println!("{:?}", id(&mut d).sort_unstable()); } println!("{:?}", d.v); }
+fn f3() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.reverse()); } unsafe { println!("{:?}", id(&mut d).reverse()); } println!("{:?}", d.v); }
+fn f4() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.swap(0, 1)); } unsafe { println!("{:?}", id(&mut d).swap(0, 1)); } println!("{:?}", d.v); }
+fn f5() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.fill(0)); } unsafe { println!("{:?}", id(&mut d).fill(0)); } println!("{:?}", d.v); }
+fn f6() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.chunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f7() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.chunks_exact_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_exact_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f8() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.rchunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f9() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_at_mut(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut(1)); } println!("{:?}", d.v); }
+fn f10() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.first_mut()); } unsafe { println!("{:?}", id(&mut d).first_mut()); } println!("{:?}", d.v); }
+fn f11() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.last_mut()); } unsafe { println!("{:?}", id(&mut d).last_mut()); } println!("{:?}", d.v); }
+fn f12() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.get_mut(0)); } unsafe { println!("{:?}", id(&mut d).get_mut(0)); } println!("{:?}", d.v); }
+fn f13() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.copy_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).copy_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f14() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.clone_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).clone_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f15() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.rotate_left(1)); } unsafe { println!("{:?}", id(&mut d).rotate_left(1)); } println!("{:?}", d.v); }
+fn f16() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.rotate_right(1)); } unsafe { println!("{:?}", id(&mut d).rotate_right(1)); } println!("{:?}", d.v); }
+fn f17() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f18() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f19() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_unstable_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f20() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f21() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_first_mut()); } unsafe { println!("{:?}", id(&mut d).split_first_mut()); } println!("{:?}", d.v); }
+fn f22() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_last_mut()); } unsafe { println!("{:?}", id(&mut d).split_last_mut()); } println!("{:?}", d.v); }
+fn f23() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.swap_with_slice(&mut [1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).swap_with_slice(&mut [1, 2, 3])); } println!("{:?}", d.v); }
+fn f24() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.copy_within(0..1, 1)); } unsafe { println!("{:?}", id(&mut d).copy_within(0..1, 1)); } println!("{:?}", d.v); }
+fn f25() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.fill_with(|| 1)); } unsafe { println!("{:?}", id(&mut d).fill_with(|| 1)); } println!("{:?}", d.v); }
+fn f26() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.split_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).split_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f27() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.get_mut(0..1)); } unsafe { println!("{:?}", id(&mut d).get_mut(0..1)); } println!("{:?}", d.v); }
+fn f28() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_by_cached_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_cached_key(|a| *a)); } println!("{:?}", d.v); }
+fn f29() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.splitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).splitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f30() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.chunk_by_mut(|a, b| a == b).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunk_by_mut(|a, b| a == b).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f31() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.rchunks_exact_mut(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_exact_mut(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f32() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_at_mut_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_checked(1)); } println!("{:?}", d.v); }
+fn f33() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.rsplit_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplit_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f34() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.rsplitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f35() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f36() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.last_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).last_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f37() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).split_first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f38() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f39() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_at_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_checked(1)); } println!("{:?}", d.v); }
+fn f40() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.first()); } unsafe { println!("{:?}", id(&mut d).first()); } println!("{:?}", d.v); }
+fn f41() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.iter().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f42() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.chunks(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f43() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.binary_search(&1)); } unsafe { println!("{:?}", id(&mut d).binary_search(&1)); } println!("{:?}", d.v); }
+fn f44() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.partition_point(|x| *x > 1)); } unsafe { println!("{:?}", id(&mut d).partition_point(|x| *x > 1)); } println!("{:?}", d.v); }
+fn f45() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.get_unchecked_mut(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked_mut(1)); } println!("{:?}", d.v); }
+fn f46() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_at_mut_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_unchecked(1)); } println!("{:?}", d.v); }
+fn f47() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.get_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked(1)); } println!("{:?}", d.v); }
+fn f48() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.as_chunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_chunks_mut::<1>()); } println!("{:?}", d.v); }
+fn f49() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.as_rchunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_rchunks_mut::<1>()); } println!("{:?}", d.v); }
+fn main() { f0(); f1(); f2(); f3(); f4(); f5(); f6(); f7(); f8(); f9(); f10(); f11(); f12(); f13(); f14(); f15(); f16(); f17(); f18(); f19(); f20(); f21(); f22(); f23(); f24(); f25(); f26(); f27(); f28(); f29(); f30(); f31(); f32(); f33(); f34(); f35(); f36(); f37(); f38(); f39(); f40(); f41(); f42(); f43(); f44(); f45(); f46(); f47(); f48(); f49(); }
+"#, "deref_mut [3, 1, 2]\nderef_mut [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[0, 0, 0]\nderef_mut [[3, 1], [2]]\nderef_mut [\"[3, 1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[3, 1]]\nderef_mut [\"[3, 1]\"]\n[3, 1, 2]\nderef_mut [[1, 2], [3]]\nderef_mut [\"[1, 2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut Some(2)\nderef_mut Some(2)\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[2, 3, 1]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut Some((3, [1, 2]))\nderef_mut Some((3, [1, 2]))\n[3, 1, 2]\nderef_mut Some((2, [3, 1]))\nderef_mut Some((2, [3, 1]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 3, 2]\nderef_mut ()\nderef_mut ()\n[1, 1, 1]\nderef_mut [[3], [2]]\nderef_mut [\"[3]\", \"[2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut [[3], [1], [2]]\nderef_mut [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[2], [1], [3]]\nderef_mut [\"[2]\", \"[1]\", \"[3]\"]\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut [[2], [3]]\nderef_mut [\"[2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut Some([2])\nderef_mut Some([2])\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef Some(([3], [1, 2]))\nderef Some(([3], [1, 2]))\n[3, 1, 2]\nderef Some(3)\nderef Some(3)\n[3, 1, 2]\nderef [3, 1, 2]\nderef [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef [[3], [1], [2]]\nderef [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef Ok(1)\nderef Ok(1)\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut 1\nderef_mut 1\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut ([[3], [1], [2]], [])\nderef_mut ([[3], [1], [2]], [])\n[3, 1, 2]\nderef_mut ([], [[3], [1], [2]])\nderef_mut ([], [[3], [1], [2]])\n[3, 1, 2]\n"),
+        (r#"fn main() {
+    let mut v = vec![3, 1, 2];
+    println!("{:?}", v.splitn_mut(2, |x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.rsplit_mut(|x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.rsplitn_mut(2, |x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.chunk_by_mut(|a, b| a == b).collect::<Vec<_>>());
+    println!("{:?}", v.splitn_mut(2, |x| *x == 1).map(|s| s.len()).sum::<usize>());
+}
+"#, "[[3], [2]]\n[[2], [3]]\n[[2], [3]]\n[[3], [1], [2]]\n2\n"),
+        (r#"fn main() {
+    let mut b = Box::new([3, 1, 2]);
+    b.sort_unstable_by(|a, b| b.cmp(a));
+    b.copy_within(0..1, 1);
+    b.sort_unstable_by_key(|a| *a);
+    b.sort_by_cached_key(|a| *a);
+    b.select_nth_unstable(1);
+    println!("{:?}", b.split_at_mut_checked(1));
+    println!("{:?}", b.chunks_exact_mut(1).count());
+    println!("{:?}", b.rchunks_mut(1).count());
+    println!("{:?}", b.split_first_mut());
+    unsafe { *b.get_unchecked_mut(1) = 5; }
+    println!("{:?}", b.split_mut(|x| *x == 5).count());
+    println!("{:?}", b.first_chunk_mut::<1>());
+    b.swap_with_slice(&mut [7, 8, 9]);
+    println!("{:?}", b);
+}
+"#, "Some(([1], [3, 3]))\n3\n3\nSome((1, [3, 3]))\n2\nSome([1])\n[7, 8, 9]\n"),
+        (r#"fn main() {
+    let v = vec![3, 1, 2];
+    println!("{:?}", v.splitn(2, |x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.rsplitn(2, |x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.rsplit(|x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.chunk_by(|a, b| a == b).collect::<Vec<_>>());
+}
+"#, "[[3], [2]]\n[[2], [3]]\n[[2], [3]]\n[[3], [1], [2]]\n"),
+        (r#"struct D { v: [i32; 3] }
+impl std::ops::Deref for D { type Target = [i32]; fn deref(&self) -> &[i32] { &self.v } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut [i32] { &mut self.v } }
+fn main() {
+    let mut d = D { v: [3, 1, 2] };
+    d.copy_within(0..1, 1);
+    println!("{:?}", d.v);
+}
+"#, "[3, 3, 2]\n"),
+        (r#"use std::rc::Rc;
+use std::cell::RefCell;
+fn main() {
+    let d = Rc::new(vec![3, 1, 2]);
+    println!("{:?}", d.split_at_checked(1));
+    println!("{:?}", d.get(0..1));
+    unsafe { println!("{:?}", d.get_unchecked(1)); }
+    let c = RefCell::new(vec![3, 1, 2]);
+    println!("{:?}", c.borrow().split_at_checked(1));
+    println!("{:?}", c.borrow_mut().get_mut(0..1));
+    c.borrow_mut().copy_within(0..1, 1);
+    unsafe { println!("{:?}", c.borrow().get_unchecked(1)); *c.borrow_mut().get_unchecked_mut(1) = 8; }
+    println!("{:?}", c);
+}
+"#, "Some(([3], [1, 2]))\nSome([3])\n1\nSome(([3], [1, 2]))\nSome([3])\n3\nRefCell { value: [3, 8, 2] }\n"),
+        (r#"use std::collections::{BTreeMap, VecDeque};
+fn main() {
+    let mut m: BTreeMap<i32, String> = (0..6).map(|x| (x, x.to_string())).collect();
+    for (k, v) in m.range_mut(2..4) { v.push_str(&format!("-{k}")); }
+    for (_, v) in m.range_mut(4..).rev() { v.push('!'); }
+    m.range_mut(..=1).for_each(|(_, v)| v.clear());
+    println!("{m:?}");
+    *m.range_mut(3..).next().unwrap().1 = "x".into();
+    println!("{:?}", m.range_mut(3..).next_back());
+    let mut n: BTreeMap<String, i32> = BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
+    for (_, v) in n.range_mut("b".to_string()..) { *v += 1; }
+    if let Some(mut e) = n.first_entry() { *e.get_mut() += 10; println!("{} {}", e.key(), e.get()); }
+    if let Some(e) = n.last_entry() { println!("{:?}", e.remove_entry()); }
+    println!("{n:?}");
+    n.first_entry().unwrap().insert(4);
+    println!("{:?}", n.last_entry().map(|e| e.remove()));
+    println!("{:?} {:?}", n.first_entry().is_none(), n.last_entry().is_none());
+    let mut q = VecDeque::from([1, 2, 3]);
+    q.range_mut(1..).for_each(|x| *x += 1);
+    println!("{q:?}");
+}
+"#, "{0: \"\", 1: \"\", 2: \"2-2\", 3: \"3-3\", 4: \"4!\", 5: \"5!\"}\nSome((5, \"5!\"))\na 11\n(\"b\", 3)\n{\"a\": 11}\nSome(4)\ntrue true\n[1, 3, 4]\n"),
+        (r#"use std::collections::BTreeMap;
+fn main() {
+    let mut m = BTreeMap::new();
+    m.insert(1, 'a');
+    while let Some(e) = m.first_entry() { println!("{:?}", e.remove_entry()); }
+    m.insert(2, 'b');
+    while let Some(e) = m.last_entry() { println!("{:?}", e.remove()); }
+}
+"#, "(1, 'a')\n'b'\n"),
+        (r#"use std::io::Write;
+fn main() {
+    let mut a = [0u8; 4];
+    (&mut a[..]).write(&[1, 2]).unwrap();
+    let mut w = &mut a[2..];
+    w.write_all(&[5]).unwrap();
+    println!("{}", w.len());
+    println!("{a:?}");
+}
+"#, "1\n[1, 2, 5, 0]\n"),
+        (r#"use std::io::Read;
+struct Src<'a> { data: &'a [u8] }
+impl<'a> Src<'a> { fn bytes(&self) -> &'a [u8] { self.data } }
+fn main() {
+    let s = Src { data: b"abc\nd" };
+    let mut buf = [0; 2];
+    s.bytes().read(&mut buf).unwrap();
+    println!("{buf:?}");
+}
+"#, "[97, 98]\n"),
+        (r#"use std::io::Read;
+fn main() {
+    let mut d: &[u8] = b"abc";
+    let mut buf = [0; 2];
+    d.read(&mut buf).unwrap();
+    println!("{buf:?}");
+    let mut buf = [0; 2];
+    (&b"abc"[..]).read_exact(&mut buf).unwrap();
+    println!("{buf:?}");
+}
+"#, "[97, 98]\n[97, 98]\n"),
+        (r#"static V: Vec<i32> = vec![];
+struct S { v: Vec<u8>, n: i32 }
+static T: S = S { v: vec![], n: 2 };
+const C: Vec<String> = vec![];
+fn main() { println!("{} {} {} {}", V.len(), T.v.len(), T.n, C.len()); }
+"#, "0 0 2 0\n"),
+        (r#"use std::cell::RefCell;
+use std::sync::{Mutex, RwLock};
+thread_local! { static R: RefCell<Vec<i32>> = const { RefCell::new(vec![]) }; }
+static L: RwLock<Vec<String>> = RwLock::new(vec![]);
+static O: Mutex<Option<Vec<i32>>> = Mutex::new(Some(vec![]));
+fn main() {
+    R.with(|r| r.borrow_mut().push(3));
+    R.with(|r| println!("{:?}", r.borrow()));
+    L.write().unwrap().push("a".into());
+    println!("{:?} {:?}", L.read().unwrap(), O.lock().unwrap());
+}
+"#, "[3]\n[\"a\"] Some([])\n"),
+        (r#"struct A<T> { v: Vec<T> }
+impl<T> std::ops::Deref for A<T> { type Target = [T]; fn deref(&self) -> &[T] { &self.v } }
+impl<T> std::ops::DerefMut for A<T> { fn deref_mut(&mut self) -> &mut [T] { &mut self.v } }
+struct M<K, V> { b: A<(K, V)>, i: usize }
+impl<T> A<T> {
+    fn f(&mut self, i: usize) -> &mut T { unsafe { self.get_unchecked_mut(i) } }
+    fn g(&mut self, i: usize) -> &mut T { &mut self[i] }
+    fn h(&mut self, i: usize) -> &mut [T] { &mut self[..i] }
+    fn k(&mut self, i: usize) -> &mut [T] { unsafe { self.get_unchecked_mut(i..) } }
+}
+impl<K, V> M<K, V> {
+    fn m(&mut self) -> &mut V { let (_k, v) = unsafe { self.b.get_unchecked_mut(self.i) }; v }
+}
+fn main() {
+    let mut a = A { v: vec![1, 2, 3] };
+    *a.f(0) = 5; *a.g(1) = 6; a.h(1)[0] += 1; a.k(2)[0] += 1;
+    println!("{:?}", a.v);
+    let mut m = M { b: A { v: vec![('a', 'b')] }, i: 0 };
+    *m.m() = 'c';
+    println!("{:?}", m.b.v);
+}
+"#, "[6, 6, 4]\n[('a', 'c')]\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("p{i}.rs")), dir.join(format!("p{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_method_of_what_a_mutable_guard_reaches_takes_it_mutably() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (the guard's type reaches the method's Self through a type parameter, a Box or another guard)
+    let errors = check(r#"use std::cell::{RefCell, RefMut};
+use std::sync::{Mutex, MutexGuard, RwLock};
+pub trait Step { fn step(&mut self, n: u32) -> u8; fn twice(&mut self) -> u8 { self.step(1) + self.step(1) } fn at(&self) -> u8; }
+pub trait Sub: Step { fn sub(&mut self); }
+pub trait Has { type A: Step; fn a(&self) -> &RefCell<Self::A>; }
+pub struct S(u32);
+impl Step for S { fn step(&mut self, n: u32) -> u8 { self.0 += n; self.0 as u8 } fn at(&self) -> u8 { self.0 as u8 } }
+pub fn a<T: Step>(x: &RefCell<T>) -> u8 { x.borrow_mut().step(1) + x.borrow_mut().twice() + x.borrow().at() }
+pub fn b<T: Step>(x: &RwLock<T>) -> u8 { x.write().unwrap().step(1) }
+pub fn c<T: Step>(x: &Mutex<T>) -> u8 { x.lock().unwrap().step(1) }
+pub fn d<T: Sub>(x: &RefCell<T>) -> u8 { x.borrow_mut().sub(); x.borrow_mut().step(1) }
+pub fn e<T: Has>(x: &T) -> u8 { x.a().borrow_mut().step(1) }
+pub fn f<T: Step>(x: &RefCell<Box<T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn g(x: &RefCell<Box<S>>) -> u8 { x.borrow_mut().step(1) + x.borrow_mut().at() }
+pub fn h<T: Step>(x: &RefCell<Box<Box<T>>>) -> u8 { x.borrow_mut().step(1) }
+pub fn i<T: Step>(x: &RefCell<Box<&mut T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn j<T: Step>(x: &RefCell<MutexGuard<'_, T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn k<T: Step>(x: &RefCell<RefMut<'_, T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn l<T: Step>(x: &RefCell<T>) -> u8 { let mut g = x.borrow_mut(); g.step(1) }
+pub fn m<I: Iterator<Item = u8>>(x: &RefCell<I>) -> Option<u8> { x.borrow_mut().next() }
+pub fn n(x: &RefCell<Box<Vec<u8>>>) { x.borrow_mut().push(1); x.borrow_mut().iter_mut().for_each(|b| *b += 1); }
+fn main() {}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (none of a shared guard's)
+    for (source, line) in [
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::cell::RefCell<T>) { x.borrow().step() }\nfn main() {}\n", 2),
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::sync::RwLock<T>) { x.read().unwrap().step() }\nfn main() {}\n", 2),
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::cell::RefCell<Box<T>>) { x.borrow().step() }\nfn main() {}\n", 2),
+    ] {
+        let errors = check(source);
+        assert!(errors.len() == 1 && errors[0].msg.contains("E0596") && errors[0].line == line, "{source}\n{errors:?}");
+    }
+}
+
+/// What std calls by a trait's name (an operator, a `for`, a derive, a collection, `Tr::m(..)`, a bound) is the
+/// trait's method, whatever inherent method or method of another trait of that name the type has; `w.m(..)` is the
+/// type's own; and a type with only such a method has no impl of std's trait (the programs that are run: tests/acg's
+/// std_method_beside_*_namesake, std_operator_beside_namesake and own_method_beside_std_impl)
+#[test]
+fn a_method_of_a_std_trait_is_not_taken_for_the_types_other_method_of_the_name() {
+    // (each: the body of a type W's inherent impl, the items beside it, and main's statement, an error by its code)
+    let operators = [
+        ("add", "+", "Add"), ("sub", "-", "Sub"), ("mul", "*", "Mul"), ("div", "/", "Div"), ("rem", "%", "Rem"), ("bitand", "&", "BitAnd"),
+        ("bitor", "|", "BitOr"), ("bitxor", "^", "BitXor"), ("shl", "<<", "Shl"), ("shr", ">>", "Shr"),
+    ];
+    let mut programs: Vec<(String, String, String, &str)> = vec![];
+    for (method, symbol, _) in operators {
+        programs.push((format!("fn {method}(self, o: W) -> u8 {{ 9 }}"), String::new(), format!("let _ = W(1) {symbol} W(2);"), ""));
+        programs.push((format!("fn {method}_assign(&mut self, o: W) {{}}"), String::new(), format!("let mut x = W(1); x {symbol}= W(2);"), ""));
+    }
+    for (inherent, items, statement, message) in [
+        ("fn neg(self) -> u8 { 9 }", "", "let _ = -W(1);", ""),
+        ("fn not(self) -> u8 { 9 }", "", "let _ = !W(1);", ""),
+        ("fn deref(&self) -> &i32 { &self.0 }", "", "let _ = *W(1);", "type `W` cannot be dereferenced"),
+        ("fn deref(&self) -> &i32 { &self.0 }", "", "let w = W(1); let _ = *w;", "type `W` cannot be dereferenced"),
+        ("fn index(&self, i: usize) -> &i32 { &self.0 }", "", "let _ = W(1)[0];", ""),
+        ("fn eq(&self, o: &W) -> bool { true }", "", "let _ = W(1) == W(2);", ""),
+        ("fn cmp(&self, o: &W) -> std::cmp::Ordering { std::cmp::Ordering::Less }", "", "vec![W(1)].sort();", ""),
+        ("fn clone(&self) -> W { W(1) }", "", "let _ = vec![W(1); 3];", "the trait bound `W: Clone` is not satisfied"),
+        ("fn clone(&self) -> W { W(1) }", "#[derive(Clone)] struct S { a: W }", "", ""),
+        ("fn clone(&self) -> W { W(1) }", "", "let v = Some(W(1)); let _ = v.clone();", "the method `clone` exists for enum `Option<W>`"),
+        ("fn default() -> W { W(1) }", "#[derive(Default)] struct S { a: W }", "", ""),
+        ("fn from(x: i32) -> W { W(x) }", "fn f() -> Result<(), W> { Err(1)?; Ok(()) }", "", ""),
+        ("fn next(&mut self) -> Option<i32> { None }", "", "for x in W(1) {}", "`W` is not an iterator"),
+        ("fn into_iter(self) -> std::ops::Range<i32> { 0..1 }", "", "for x in W(1) {}", "`W` is not an iterator"),
+        ("fn iter(&self) -> std::ops::Range<i32> { 0..1 }", "", "for x in &W(1) {}", "`&W` is not an iterator"),
+        ("fn iter_mut(&mut self) -> std::ops::Range<i32> { 0..1 }", "", "let mut w = W(1); for x in &mut w {}", "`&mut W` is not an iterator"),
+        ("fn into_iter(self) -> std::ops::Range<i32> { 0..1 }", "", "let _ = (0..1).zip(W(1));", "the trait bound `W: Iterator` is not satisfied"),
+        ("fn write_str(&mut self, x: &str) -> std::fmt::Result { Ok(()) }", "", "use std::fmt::Write; let mut w = W(1); write!(w, \"{}\", 1);", ""),
+        ("", "", "let _ = vec![W(1); 3];", "the trait bound `W: Clone` is not satisfied"),
+        ("", "fn f<T>(t: T) -> Vec<T> { vec![t; 3] }", "f(1);", "the trait bound `T#: Clone` is not satisfied"),
+        ("", "struct S<T>(T); impl<T: std::fmt::Debug> S<T> { fn c(self) -> Vec<Option<T>> { vec![Some(self.0); 2] } }", "S(1).c();", "the trait bound `Option<T#>: Clone` is not satisfied"),
+    ] {
+        programs.push((inherent.into(), items.into(), statement.into(), message));
+    }
+    for (inherent, items, statement, message) in programs {
+        let source = format!("#![allow(warnings)]\nstruct W(i32);\nimpl W {{ {inherent} }}\n{items}\nfn main() {{ {statement} }}\n");
+        let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source);
+        assert!(errors.len() == 1 && matches!(errors[0].line, 4 | 5) && errors[0].msg.contains(message), "{source}\n{errors:?}");
+    }
+    // (`vec![x; n]` of a parameter whose bounds, or a where clause, give Clone)
+    let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(r#"trait Dup: Clone {}
+impl Dup for i32 {}
+fn a<T: Dup>(t: T) -> Vec<T> { vec![t; 3] }
+fn b<T>(t: T) -> Vec<T> where Option<T>: Clone { let v = vec![Some(t); 1]; v.into_iter().flatten().collect() }
+fn c<I: Iterator>(mut i: I) -> Vec<I::Item> where I::Item: Clone { let x = i.next().unwrap(); vec![x; 2] }
+fn d<T>(t: &T) -> Vec<&T> { vec![t; 2] }
+fn e<F: Fn() -> i32 + Clone>(f: F) -> Vec<F> { vec![f; 2] }
+fn f<T: Copy>(t: T) -> Vec<(T, i32)> { vec![(t, 1); 2] }
+fn main() { a(1); b(1); c([1].into_iter()); d(&1); e(|| 1); f(1); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A type of a fn body is moved out with the attributes on its line, and its Debug and type_name have its written name
+/// where several bodies have a type of the name (tests/acg/derived_types_of_fn_bodies)
+#[test]
+fn a_derived_type_of_a_fn_body_keeps_its_name() {
+    for (body, line) in [
+        ("    #[derive(Debug)] struct S { a: i32 }\n    println!(\"{:?}\", S { a: 3 });\n", 0),
+        ("    #[derive(Debug, Clone)] #[allow(dead_code)] enum E { A, B(u8) }\n    println!(\"{:?}\", E::A.clone());\n", 0),
+        ("    #[inline] fn h() -> i32 { 1 }\n    h();\n", 0),
+        ("    #[derive(Debug)] struct S { a: i32 }\n    println!(\"{:?}\", S { b: 3 });\n", 3),
+    ] {
+        let source = format!("fn main() {{\n{body}}}\n");
+        let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source);
+        assert!(errors.len() == usize::from(line > 0) && errors.first().is_none_or(|e| e.line == line), "{source}\n{errors:?}");
+    }
+}
+
+/// A call `w.m()` where std has a trait with a method `m` beside one of the program's: rustc's probe takes, at each type
+/// the receiver derefs to, by value, by `&` and by `&mut`, an inherent method, then the methods of the traits in scope,
+/// two of which are ambiguous (tests/acg/method_call_beside_std_trait is the calls it accepts)
+#[test]
+fn a_method_call_beside_a_std_trait_of_the_name_is_probed_as_rustc_probes() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let own = "trait Same { fn NAME(&self, o: &W) -> u8 { 9 } }\nimpl Same for W {}\n";
+    let blanket = "trait Src {}\ntrait Same { fn NAME(&self) -> u8 { 9 } }\nimpl<T: Src> Same for T {}\n";
+    let programs = [
+        // (two traits in scope at one step; an earlier step of a Box or a reference is std's alone)
+        ("#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct W(i32);\n", own, "cmp", "W(1).cmp(&W(2));", "(E0034)"),
+        ("#[derive(PartialEq, PartialOrd)]\nstruct W(i32);\n", own, "partial_cmp", "W(1).partial_cmp(&W(2));", "(E0034)"),
+        ("#[derive(PartialEq, PartialOrd)]\nstruct W(i32);\n", own, "lt", "let w = Box::new(W(1)); w.lt(&W(2));", "mismatched types: expected `Box<W>`"),
+        ("#[derive(PartialEq)]\nstruct W(i32);\n", own, "ne", "let w = &mut W(1); w.ne(&W(2));", "can't compare `&mut W` with `W`"),
+        ("#[derive(Clone)]\nstruct W;\nimpl Src for W {}\n", blanket, "clone", "W.clone();", "(E0034)"),
+        ("#[derive(Clone)]\nstruct W;\nimpl Src for W {}\n", blanket, "to_owned", "(&W).to_owned();", "(E0034)"),
+        ("struct W;\nimpl Src for str {}\nimpl Same for str {}\n", "trait Src {}\ntrait Same { fn NAME(&self) -> u8 { 9 } }\n", "to_owned", "\"b\".to_owned();", "(E0034)"),
+        // (std's trait is not in scope, or the type does not have it, and the blanket impl is for others)
+        ("#[derive(Clone)]\nstruct W;\nimpl std::ops::Neg for W { type Output = W; fn neg(self) -> W { self } }\n", blanket, "neg", "W.neg();", "no method named `neg`"),
+        ("struct W;\nimpl std::borrow::Borrow<str> for W { fn borrow(&self) -> &str { \"\" } }\n", blanket, "borrow", "W.borrow();", "no method named `borrow`"),
+        ("struct W;\n", blanket, "partial_cmp", "W.partial_cmp();", "no method named `partial_cmp`"),
+        // (a `&mut self` method is not reached before std's of `&self`, and needs a mutable place)
+        ("#[derive(Clone)]\nstruct W;\nimpl W { fn NAME(&mut self) -> u8 { 9 } }\n", "", "clone", "let mut w = W; let x: u8 = w.clone();", "mismatched types"),
+        ("struct W;\nimpl W { fn NAME(&mut self) -> u8 { 9 } }\nimpl std::ops::Deref for W { type Target = str; fn deref(&self) -> &str { \"\" } }\n", "", "deref", "let w = W; w.deref();", "cannot borrow `w` as mutable"),
+    ];
+    for (items, traits, name, statement, message) in programs {
+        let head = format!("#![allow(warnings)]\n{items}{traits}fn main() {{\n").replace("NAME", name);
+        let line = head.matches('\n').count() + 1;
+        let source = format!("{head}    {statement}\n}}\n");
+        let errors = check(&source);
+        assert!(errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(message), "{source}\n{errors:?}");
+    }
+    // (the value of the type's own `to_owned` holds no borrow of what the receiver borrows)
+    let errors = check(r#"pub struct T<'a> { s: &'a str }
+impl T<'_> { pub fn to_owned(&self) -> T<'static> { T { s: "x" } } }
+impl Clone for T<'_> { fn clone(&self) -> Self { T { s: self.s } } }
+fn parse<'a>(c: &'a String) -> Result<T<'a>, i32> { Ok(T { s: c }) }
+fn all(cs: Vec<String>) -> Vec<T<'static>> {
+    let mut v = vec![];
+    for c in cs {
+        match parse(&c) {
+            Ok(a) => { v.push(a.to_owned()); }
+            Err(_) => {}
+        }
+    }
+    v
+}
+fn main() { all(vec!["a".to_string()]); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// `a.max(b)` of two references is Ord's of the references, not of what they point to, and a call of std's trait's method
+/// on a number stays it beside a blanket impl of a trait that is not in scope (tests/acg/larger_of_two_references)
+#[test]
+fn the_larger_of_two_references_is_a_reference() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (statement, message) in [
+        ("let w: W = (&W(1)).max(&W(2));", "mismatched types"),
+        ("(&W(1)).max(W(2));", "mismatched types"),
+        ("W(1).max(&W(2));", "mismatched types"),
+        ("(&P(1.0)).max(&P(2.0));", ""),
+        ("let v = [1, 2]; v[..1].max(&v[1..]);", "(E0277)"),
+        ("let a = W(1); let r; { let b = W(2); r = (&a).max(&b); } println!(\"{:?}\", r);", "(E0597)"),
+    ] {
+        let source = format!("#![allow(warnings)]\n#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]\nstruct W(i32);\n#[derive(PartialEq, PartialOrd, Debug)]\nstruct P(f64);\nfn main() {{\n    {statement}\n}}\n");
+        let errors = check(&source);
+        assert!(!errors.is_empty() && errors.iter().all(|e| e.line == 7) && errors[0].msg.contains(message), "{source}\n{errors:?}");
+    }
+    let errors = check(r#"use std::cmp::Ordering;
+#[derive(PartialEq, Eq)]
+struct H(i32);
+impl PartialOrd for H { fn partial_cmp(&self, o: &H) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl Ord for H { fn cmp(&self, o: &H) -> Ordering { o.0.cmp(&self.0) } }
+mod a {
+    trait Src {}
+    impl Src for i32 {}
+    trait Same { fn cmp(&self, o: &Self) -> u8 { 9 } }
+    impl<T: Src> Same for T {}
+}
+fn main() { H(1).cmp(&H(2)); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// `use m::W;` beside a private `mod m` of another module that has no `W`
+#[test]
+fn an_import_names_an_item_of_its_own_module_of_the_name() {
+    let source = |item: &str| format!("mod p {{\n    mod m {{ pub struct A; }}\n    pub fn main() {{}}\n}}\nmod s {{\n    mod m {{ pub struct {item}(pub i32); }}\n    use m::W;\n    pub fn main() {{ let w = W(1); println!(\"{{}}\", w.0); }}\n}}\nfn main() {{ p::main(); s::main(); }}\n");
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let errors = check(&source("W"));
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source("V"));
+    assert!(errors.iter().any(|e| e.line == 7 && e.msg.contains("(E0432)")), "{errors:?}");
+}
+
+/// `use std::io::Read;` where another module, or a crate the program uses, has a trait of the name with a method of
+/// the name for the type, as ciborium_io's `impl<R: std::io::Read + ?Sized> Read for R` (criterion's TcpStream): the
+/// import is std's trait alone, and the call is not ambiguous (E0034)
+#[test]
+fn an_import_of_a_std_trait_is_not_one_of_another_trait_of_its_name() {
+    let traits = [
+        ("std::io::Read", "fn read_exact(&mut self, b: &mut [u8]) -> Result<(), ()> { Ok(()) }", "std::io::Cursor::new(vec![1u8, 2])",
+            "std::io::Cursor<Vec<u8>>", "let mut b = [0u8; 2]; x.read_exact(&mut b)"),
+        ("std::io::Write", "fn write_all(&mut self, b: &[u8]) -> Result<(), ()> { Ok(()) }", "Vec::<u8>::new()", "Vec<u8>", "x.write_all(&[1])"),
+        ("std::fmt::Write", "fn write_str(&mut self, s: &str) -> Result<(), ()> { Ok(()) }", "String::new()", "String", "x.write_str(\"a\")"),
+        ("std::ops::Add", "fn add(self, o: i32) -> i32 where Self: Sized { 7 }", "W(1)", "crate::W", "x.add(1)"),
+    ];
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (path, method, value, ty, call) in traits {
+        let name = path.rsplit("::").next().unwrap();
+        let own = format!("impl {name} for {ty} {{}}");
+        let blanket = format!("pub trait B {{}} impl B for {ty} {{}} impl<T: B> {name} for T {{}}");
+        for item in [&own, &blanket] {
+            let source = |module: &str, body: &str| format!(
+                "#![allow(unused)]\npub struct W(i32);\nimpl std::ops::Add<i32> for W {{ type Output = i32; fn add(self, o: i32) -> i32 {{ self.0 + o }} }}\n\
+                mod dep {{ pub trait {name} {{ {method} }} {item} }}\n{module}\nfn main() {{\n    {body}\n    let mut x = {value};\n    {call};\n}}\n"
+            );
+            for (module, body) in [(path, ""), ("", path), (&*format!("{path} as _"), "")] {
+                let import = |path: &str| if path.is_empty() { String::new() } else { format!("use {path};") };
+                let source = source(&import(module), &import(body));
+                let errors = check(&source);
+                assert!(errors.is_empty(), "{source}{errors:?}");
+            }
+        }
+    }
+    // (with both traits in scope it is)
+    let both = "#![allow(unused)]\nuse std::ops::Add as _;\nuse dep::Plus;\nstruct W;\nimpl std::ops::Add<i32> for W { type Output = i32; fn add(self, o: i32) -> i32 { 1 } }\nmod dep { pub trait Plus { fn add(self, o: i32) -> i32; } impl Plus for crate::W { fn add(self, o: i32) -> i32 { 7 } } }\nfn main() {\n    W.add(1);\n}\n";
+    let errors = check(both);
+    assert!(errors.iter().any(|e| e.line == 8 && e.msg.contains("(E0034)")), "{errors:?}");
+}
+
+
+/// The type errors of the items written in the bodies of fns: each at rustc's line and column, as `zustc check` and the
+/// build give it
+#[test]
+fn the_items_of_a_fn_body_are_checked_where_they_are_written() {
+    let programs = [
+        ("fn main() {\n    fn inner() -> u8 { \"a\" }\n    inner();\n}\n", 2, 24, "mismatched types"),
+        ("fn main() { fn inner() { let x = String::new(); drop(x); drop(x); } inner(); }\n", 1, 63, "use of moved value: `x`"),
+        ("fn main() {\n    struct P { v: u8 }\n    impl P { fn get(&self) -> u8 { self.w } }\n    P { v: 1 }.get();\n}\n", 3, 41, "no field `w`"),
+        ("fn main() {\n    trait T { fn t(&self) -> u8; }\n    impl T for u8 { fn t(&self) -> u8 { let r: &str = *self; 1 } }\n    1u8.t();\n}\n", 3, 55, "mismatched types"),
+        ("fn main() {\n    {\n        const N: u8 = \"a\";\n        N;\n    }\n}\n", 3, 23, "mismatched types"),
+        ("struct A;\nfn main() {\n    let f = || { fn g(a: &A) { let b = *a; } g(&A) };\n    f();\n}\n", 3, 40, "cannot move out of `*a`"),
+        ("mod m {\n    pub fn f() {\n        fn g(n: u8) -> u8 { n }\n        g();\n    }\n}\nfn main() { m::f(); }\n", 4, 9, "takes 1 argument"),
+        ("struct Ω(u8);\nimpl Ω { fn m() -> Ω { fn z() -> Ω { let a = Self(1); let b: u8 = true; a } z() } }\nfn main() { Ω::m(); }\n", 2, 67, "mismatched types"),
+        ("fn main() { fn b() { let x: u8 = true; struct S; } b(); }\n", 1, 34, "mismatched types"),
+        ("struct R { Ω: u8 }\nfn main() {\n    const Ω: u8 = 1;\n    let r = R { Ω }; let y: u8 = true;\n}\n", 4, 34, "mismatched types"),
+        ("struct S(i32);\nimpl crate::\nS {\n    fn a() -> i32 { fn b() -> S { Self(1) } b().0 }\n}\nfn main() { S::a();\n    let y: u8 = true; }\n", 7, 17, "mismatched types"),
+    ];
+    for (source, line, column, message) in programs {
+        let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+        let first = errors.first().unwrap_or_else(|| panic!("{source}"));
+        assert!((first.line, first.col) == (line, column) && first.msg.contains(message), "{source}{errors:?}");
+        assert!(!first.msg.contains("__h"), "{errors:?}");
+    }
+}
+
+/// An item of a block is in scope in the block only: rustc's error where it is used outside
+#[test]
+fn an_item_of_a_block_is_out_of_scope_outside_it() {
+    let items = [
+        ("const IT: u8 = 1;", "IT", "cannot find value `IT`"),
+        ("static IT: u8 = 1;", "IT", "cannot find value `IT`"),
+        ("fn it() -> u8 { 1 }", "it()", "cannot find value `it`"),
+        ("struct It(u8);", "It(1).0", "`It`"),
+        ("enum It { A }", "It::A as u8", "`It::A`"),
+        ("trait It { fn it(&self) -> u8 { 1 } } impl It for u8 {}", "1u8.it()", "no method `it`"),
+        ("trait It { fn it() -> u8 { 1 } } impl It for S {}", "S::it()", "`S::it`"),
+        ("impl It for S { fn it(&self) -> u8 { 1 } } trait It { fn it(&self) -> u8; }", "S.it()", "named `it`"),
+    ];
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    for (item, used, message) in items {
+        let inside = format!("#![allow(unused)]\nstruct S;\nfn main() {{\n    {{\n        {item}\n        {used};\n    }}\n}}\n");
+        let errors = check(&inside);
+        assert!(errors.is_empty(), "{inside}{errors:?}");
+        for outside in [
+            format!("#![allow(unused)]\nstruct S;\nfn main() {{\n    {{\n        {item}\n    }}\n    {used};\n}}\n"),
+            format!("#![allow(unused)]\nstruct S;\nfn f() {{\n    {item}\n}}\nfn main() {{\n    {used};\n}}\n"),
+        ] {
+            let errors = check(&outside);
+            assert!(errors.iter().any(|e| e.line == 7 && e.msg.contains(message)), "{outside}{errors:?}");
+        }
+    }
+}
+
+/// Of two blocks' traits that give a type a method of one name, a call's is its own block's: neither E0034 nor the
+/// other's method; with both blocks around it, and with none, rustc's error
+#[test]
+fn a_call_takes_the_trait_of_its_own_block() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = |last: &str| format!("#![allow(unused)]\nstruct S;\nfn main() {{\n    {{ trait A {{ fn t(&self) -> u8; }} impl A for S {{ fn t(&self) -> u8 {{ 1 }} }} let v: u8 = S.t(); }}\n    {{ trait B {{ fn t(&self) -> i32; }} impl B for S {{ fn t(&self) -> i32 {{ 1 }} }} let v: i32 = S.t(); {last} }}\n}}\n");
+    let errors = check(&source(""));
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(&source("let v: u8 = S.t();"));
+    assert!(errors.iter().any(|e| e.line == 5 && e.msg.contains("expected `u8`, found `i32`")), "{errors:?}");
+    let nested = "#![allow(unused)]\nstruct S;\nfn main() {\n    trait A { fn t(&self) -> u8; }\n    impl A for S { fn t(&self) -> u8 { 1 } }\n    {\n        trait B { fn t(&self) -> u8; }\n        impl B for S { fn t(&self) -> u8 { 1 } }\n        S.t();\n    }\n    S.t();\n}\n";
+    let errors = check(nested);
+    assert!(errors.iter().any(|e| e.line == 9 && e.msg.contains("(E0034)")), "{errors:?}");
+    assert!(!errors.iter().any(|e| e.line == 11), "{errors:?}");
+}
+
+/// A binding that has the name of a `static` of its block (E0530), and the lints of a `static mut`
+#[test]
+fn a_static_of_a_fn_body_is_the_static_its_name_is() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let errors = check("fn main() {\n    static T: i32 = 0;\n    let T = 5;\n    println!(\"{}\", T);\n}\n");
+    assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("(E0530)")), "{errors:?}");
+    // (the name of another block's is a binding's)
+    let errors = check("#![deny(warnings)]\nfn main() {\n    let r = { let t = 5; t };\n    {\n        #[allow(non_upper_case_globals)]\n        static t: i32 = 1;\n        println!(\"{}\", t + r);\n    }\n    let t = 9;\n    println!(\"{}\", t);\n}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check("#![deny(warnings)]\nfn main() {\n    static mut CNT: u8 = 0;\n    unsafe { CNT += 1; }\n}\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// An error of a fn's items where the build moves them out of the fn, as in a program of several files: at its column in
+/// its file, for the check and for the build
+#[test]
+fn an_error_beside_the_items_of_a_module_file_keeps_its_place() {
+    let dir = std::env::temp_dir().join(format!("zustc-module-items-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    std::fs::write(&main, "mod other;\nfn main() { other::k(); }\n").unwrap();
+    std::fs::write(dir.join("other.rs"), "pub fn k() { fn inner(a: u8) -> u8 { a } let z: bool = inner(1); inner(2); }\n").unwrap();
+    let options = || Options { edition: 2021, jobs: 1, no_cache: true, ..Options::default() };
+    let error = Session::new(options()).build_path(&main, "main.rs", &dir.join("app")).err().unwrap();
+    assert!(error.contains("other.rs:1:56: mismatched types"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A `where` clause no call meets is taken as given by the body: the errors it does not bear on are reported
+#[test]
+fn a_body_under_an_unmeetable_clause_is_checked() {
+    let check = |body: &str| {
+        let source = format!("fn g<T: Clone>(_: T) {{}}\nfn f(x: &mut u8) where for<'a> &'a mut u8: Clone {{\n    {body}\n}}\nfn main() {{}}\n");
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source)
+    };
+    for body in ["let _: &mut u8 = x.clone();", "g(x);", "*x = 1;"] {
+        let errors = check(body);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    let errors = check("let _: bool = 1;");
+    assert!(errors.iter().any(|e| (e.line, e.col) == (3, 19) && e.msg.contains("mismatched types")), "{errors:?}");
+}
+
+/// The type of an `impl` that is `Self` is an error of its own, with a fn's items in the impl too
+#[test]
+fn an_impl_of_self_is_an_error() {
+    let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() })
+        .check("impl Self {\n    fn f() { fn g() { Self(1); } }\n}\nfn main() {}\n");
+    assert!(errors.iter().any(|e| e.line == 1 && e.msg.contains("`Self`")), "{errors:?}");
+}
+
+/// An error in what a macro writes with the items of a fn in it is where rustc has it
+#[test]
+fn an_error_beside_the_items_of_an_expansion_keeps_its_place() {
+    let source = "struct A;\nmacro_rules! aaa {\n    ($c:ident) => {{\n        let a = $c;\n    }}\n}\nmacro_rules! sss {\n    () => {\n        fn fff() {\n            static D: A = A;\n            aaa!(D);\n        }\n    };\n}\nsss!();\nfn main() { fff(); }\n";
+    let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(errors.iter().any(|e| (e.line, e.col) == (4, 17) && e.msg.contains("(E0507)")), "{errors:?}");
+}
+
+/// `partial_cmp` of a type parameter takes what its bound names, and nothing else
+#[test]
+fn a_partial_cmp_takes_what_the_bound_names() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = |bound: &str, call: &str| format!("#![allow(unused)]\nfn f<T: PartialOrd{bound}, U, V>(x: T, y: U) {{\n    {call};\n}}\nfn main() {{}}\n");
+    for call in ["x.partial_cmp(&y)", "PartialOrd::partial_cmp(&x, &y)"] {
+        let errors = check(&source("<U>", call));
+        assert!(errors.is_empty(), "{call} {errors:?}");
+        for bound in ["", "<V>"] {
+            let errors = check(&source(bound, call));
+            assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("mismatched types")), "{bound} {call} {errors:?}");
+        }
+    }
+}
+
+/// The reference an `impl T for &X` method takes for self is borrowed until the call, and by the result only where it
+/// names self's lifetime (or `Self`, or an associated type)
+#[test]
+fn a_reference_receiver_is_borrowed_as_the_result_says() {
+    let source = |body: &str| {
+        format!(
+            "trait By<'x> {{\n    type O;\n    fn a(self) -> Self::O;\n    fn b(self) -> Self;\n    fn c(self, o: &u8) -> &u8;\n    fn d(self, o: &u8) -> (Self, &u8) where Self: Sized;\n    fn e(self, o: &mut u8) -> usize;\n    fn g(self, o: &'x u8) -> (Self::O, &'x u8);\n    fn h(&mut self) -> &u8;\n    fn i(&mut self) -> Self::O;\n    fn j(&mut self, n: usize) -> usize;\n    fn k(&self, o: &mut u8) -> &u8;\n}}\n\
+             impl<'a, 'x> By<'x> for &'a [u8] {{\n    type O = &'a u8;\n    fn a(self) -> &'a u8 {{ &self[0] }}\n    fn b(self) -> Self {{ self }}\n    fn c(self, o: &u8) -> &u8 {{ o }}\n    fn d(self, o: &u8) -> (Self, &u8) {{ (self, o) }}\n    fn e(self, o: &mut u8) -> usize {{ *o = 1; self.len() }}\n    fn g(self, o: &'x u8) -> (&'a u8, &'x u8) {{ (&self[0], o) }}\n    fn h(&mut self) -> &u8 {{ &self[0] }}\n    fn i(&mut self) -> &'a u8 {{ let r = &self[0]; *self = &self[1..]; r }}\n    fn j(&mut self, n: usize) -> usize {{ *self = &self[1..]; n }}\n    fn k(&self, o: &mut u8) -> &u8 {{ *o = 1; &self[0] }}\n}}\n\
+             fn f<'z>(n: &'z u8) -> &'z u8 {{ {body} }}\nfn main() {{ f(&1); }}\n"
+        )
+    };
+    let check = |body: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source(body));
+    for body in [
+        "let v = vec![1u8]; v.as_slice().c(n)",
+        "let v = vec![1u8]; let s = v.as_slice(); let r = s.c(n); r",
+        "let r = { let v = vec![1u8]; v.as_slice().c(n) }; r",
+        "let mut v = vec![1u8]; let r = v.as_slice().c(n); v.push(1); r",
+        "let v = vec![1u8, 2]; let mut s = v.as_slice(); s.j(s.len()); n",
+        "let mut v = vec![1u8, 2]; let mut o = 1; v.as_slice().e(&mut o); v.push(o); n",
+        "let v = vec![1u8, 2]; let mut s = v.as_slice(); let (a, b) = (s.i(), s.i()); println!(\"{a} {b}\"); n",
+    ] {
+        let errors = check(body);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    for (body, code) in [
+        ("let v = vec![1u8]; v.as_slice().a()", "(E0515)"),
+        ("let v = vec![1u8]; v.as_slice().b().a()", "(E0515)"),
+        ("let v = vec![1u8]; v.as_slice().d(n).0.a()", "(E0515)"),
+        ("let v = vec![1u8]; let mut s = v.as_slice(); s.i()", "(E0515)"),
+        ("let m = 1u8; let v = vec![1u8]; v.as_slice().c(&m)", "(E0515)"),
+        ("let r = { let v = vec![1u8]; v.as_slice().b() }; println!(\"{r:?}\"); n", "(E0597)"),
+        ("let r = { let v = vec![1u8]; v.as_slice().d(n) }; println!(\"{r:?}\"); n", "(E0597)"),
+        ("let r = { let v = vec![1u8]; v.as_slice().g(n) }; println!(\"{r:?}\"); n", "(E0597)"),
+        ("let r = { let m = 1u8; (&[1u8][..]).c(&m) }; println!(\"{r:?}\"); n", "(E0597)"),
+        ("let mut v = vec![1u8]; let r = v.as_slice().b(); v.push(1); println!(\"{r:?}\"); n", "(E0502)"),
+        ("let mut v = vec![1u8]; let s = v.as_slice(); s.e(&mut v[0]); n", "(E0502)"),
+        ("let mut v = vec![1u8]; let s = v.as_slice(); s.k(&mut v[0]); n", "(E0502)"),
+        ("let mut s = &[1u8, 2][..]; let a = s.h(); let b = s.h(); println!(\"{a} {b}\"); n", "(E0499)"),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|e| e.msg.contains(code)), "{body} {errors:?}");
+    }
+}
+
+/// The methods of a result of `-> impl Debug` are its bounds': none of a trait that is implemented for the type behind
+/// it, or for a reference to that
+#[test]
+fn a_result_of_impl_trait_has_no_method_of_the_type_behind_it() {
+    let check = |of: &str, body: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "use std::fmt::Debug;\ntrait T {{ fn t(&self) {{}} fn v(self) where Self: Sized {{}} }}\nimpl{of} {{}}\n#[allow(dead_code)]\nstruct S;\nimpl S {{ #[allow(dead_code)] fn own(&self) {{}} }}\n\
+             fn g<X: T>(_: X) {{}}\nfn mk() -> impl Debug {{ if false {{ {body} }} 1u8 }}\nfn other() -> impl Debug {{ 1u8 }}\nfn main() {{ mk(); other(); g::<&u8>; }}\n"
+        ))
+    };
+    for of in [" T for &u8", "<X: Debug> T for &X"] {
+        let blanket = of.starts_with('<');
+        for (body, code) in [
+            ("let x = &MK(); x.t();", "(E0599)"),
+            ("let x = &MK(); x.v();", "(E0599)"),
+            ("(&MK()).t();", "(E0599)"),
+            ("let x = &&MK(); x.t();", "(E0599)"),
+            ("for x in [MK()].iter() { x.t(); }", "(E0599)"),
+            ("let x = MK(); x.v();", "(E0599)"),
+            ("let x = &MK(); T::t(&x);", "(E0277)"),
+            ("g(&MK());", "(E0277)"),
+        ] {
+            for mk in ["mk", "other"] {
+                let errors = check(of, &body.replace("MK", mk));
+                assert!(if blanket { errors.is_empty() } else { errors.iter().any(|e| e.msg.contains(code)) }, "{of} {body} {mk} {errors:?}");
+            }
+        }
+    }
+    for body in ["let x = other(); x.own();", "let x = &other(); x.own();", "let x = &mk(); x.own();", "other().t();"] {
+        let errors = check("<X: Debug> T for &X", body);
+        assert!(errors.iter().any(|e| e.msg.contains("no method")), "{body} {errors:?}");
+    }
+}
+
+/// `T: From<X>` where either is a type of the program's: an impl of the program's, or one of std's that holds for any type
+#[test]
+fn a_from_bound_asks_for_the_impl_from_that_type() {
+    let check = |to: &str, from: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "#[allow(dead_code)]\nstruct Raw(u8);\nstruct P;\nimpl From<u8> for P {{ fn from(_: u8) -> P {{ P }} }}\nimpl<'a> From<&'a str> for P {{ fn from(_: &'a str) -> P {{ P }} }}\n\
+             #[allow(dead_code)]\nstruct G<T>(T);\nimpl<T> From<T> for G<T> {{ fn from(x: T) -> G<T> {{ G(x) }} }}\ntrait Has {{ type X; }}\nimpl Has for u8 {{ type X = Raw; }}\n\
+             struct Q;\nimpl From<<u8 as Has>::X> for Q {{ fn from(_: Raw) -> Q {{ Q }} }}\nimpl From<Raw> for (u8, u8) {{ fn from(_: Raw) -> (u8, u8) {{ (1, 2) }} }}\n\
+             fn f<T: From<X>, X>() {{}}\nfn i<X: Into<T>, T>() {{}}\nfn main() {{ f::<{to}, {from}>(); i::<{from}, {to}>(); let _ = (P, Q, Raw(1)); }}\n"
+        ))
+    };
+    for (to, from) in [
+        ("P", "u8"), ("P", "&'static str"), ("P", "P"), ("G<Raw>", "Raw"), ("Q", "Raw"), ("(u8, u8)", "Raw"), ("Option<Raw>", "Raw"), ("Box<Raw>", "Raw"),
+        ("std::rc::Rc<Raw>", "Raw"), ("std::rc::Rc<Raw>", "Box<Raw>"), ("std::cell::Cell<P>", "P"), ("Vec<Raw>", "[Raw; 2]"), ("Box<i32>", "i32"),
+    ] {
+        let errors = check(to, from);
+        assert!(errors.is_empty(), "{to}: From<{from}> {errors:?}");
+    }
+    for (to, from) in [
+        ("P", "Raw"), ("P", "u16"), ("P", "&'static Raw"), ("G<u8>", "Raw"), ("Q", "P"), ("String", "Raw"), ("String", "&'static Raw"), ("Option<u8>", "Raw"),
+        ("std::rc::Rc<str>", "Raw"), ("(u8, u8)", "P"), ("Vec<u8>", "Raw"), ("Box<Raw>", "P"),
+    ] {
+        let errors = check(to, from);
+        assert!(errors.iter().any(|e| e.msg.contains("(E0277)") || e.msg.contains("is not satisfied")), "{to}: From<{from}> {errors:?}");
+    }
+}
+
+/// `T: From<X>` and `X: Into<T>` between two of std's types: std's impls, whatever else of the program is made From
+#[test]
+fn a_from_bound_between_two_std_types_is_std_s() {
+    let check = |to: &str, from: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "use std::{{collections::*, num::NonZero, path::PathBuf, rc::Rc, sync::Arc}};\n#[allow(dead_code)]\ntype All = (PathBuf, Rc<u8>, Arc<u8>, NonZero<u8>, BTreeMap<u8, u8>, VecDeque<u8>, BinaryHeap<u8>);\n\
+             fn f<T: From<X>, X>() {{}}\nfn i<X: Into<T>, T>() {{}}\nfn main() {{ f::<{to}, {from}>(); i::<{from}, {to}>(); }}\n"
+        ))
+    };
+    for (to, from) in [
+        ("String", "&'static str"), ("String", "char"), ("String", "Box<str>"), ("PathBuf", "String"), ("Box<str>", "String"), ("Rc<str>", "&'static str"),
+        ("Arc<[u8]>", "Vec<u8>"), ("Rc<u8>", "Box<u8>"), ("Vec<u8>", "&'static str"), ("Vec<u8>", "[u8; 2]"), ("Vec<u8>", "BinaryHeap<u8>"),
+        ("VecDeque<u8>", "Vec<u8>"), ("BTreeMap<u8, u8>", "[(u8, u8); 2]"), ("Option<u8>", "u8"), ("std::cell::RefCell<String>", "String"),
+        ("usize", "NonZero<usize>"), ("u32", "std::net::Ipv4Addr"), ("(u8, u8)", "[u8; 2]"), ("[u8; 2]", "(u8, u8)"), ("u64", "u32"),
+        ("String", "&'static String"), ("String", "&'static mut str"), ("[u8; 12]", "(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)"),
+        ("(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)", "[u8; 12]"),
+    ] {
+        let errors = check(to, from);
+        assert!(errors.is_empty(), "{to}: From<{from}> {errors:?}");
+    }
+    for (to, from) in [
+        ("usize", "std::ffi::OsString"), ("usize", "String"), ("bool", "&'static str"), ("String", "Vec<u8>"), ("String", "u8"), ("PathBuf", "char"),
+        ("Box<str>", "char"), ("Rc<str>", "Vec<u8>"), ("Vec<String>", "&'static str"), ("Vec<String>", "[u8; 2]"), ("VecDeque<u8>", "&'static [u8]"),
+        ("BTreeMap<u8, u8>", "Vec<(u8, u8)>"), ("Option<u8>", "String"), ("NonZero<u8>", "String"), ("String", "&'static mut String"),
+        ("[u8; 13]", "(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)"), ("(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)", "[u8; 13]"),
+    ] {
+        let errors = check(to, from);
+        assert!(errors.iter().any(|e| e.msg.contains("(E0277)") || e.msg.contains("is not satisfied")), "{to}: From<{from}> {errors:?}");
+    }
+    // (`impl<T: ?Sized + AsRef<OsStr>> From<&T>` is OsString's, not String's)
+    let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(
+        "fn f(s: impl Into<String>) { println!(\"{}\", s.into()); }\nfn main() { f(\"a\"); f(&String::new()); f('a');\n f(&\"a\"); }\n");
+    assert!(errors.len() == 1 && errors[0].line == 3 && errors[0].msg.contains("is not satisfied"), "{errors:?}");
+}
+
+/// `&mut *s` of an `s: &mut [T]` (a str, a trait object) borrows what s reaches, as that of a `&mut T` does
+#[test]
+fn a_reborrow_of_a_mutable_slice_is_a_borrow_of_it() {
+    let check = |body: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "trait Echo {{ fn echo(self) -> Self where Self: Sized {{ self }} fn n(self) -> usize where Self: Sized {{ 1 }} }}\nimpl<T> Echo for &mut [T] {{}}\n\
+             fn two(_: &mut [u32], _: &mut [u32]) {{}}\nfn one(_: &mut [u32], _: usize) {{}}\n\
+             fn f(v: &mut [u32], s: &mut str, d: &mut dyn Iterator<Item = u8>, mut o: Vec<u32>) {{ {body} }}\nfn main() {{}}\n"
+        ))
+    };
+    for body in [
+        "let a = &mut *v; a[0] = 1; v[0] = 2;",
+        "let a = Some(&mut *v); if let Some(a) = a { a[0] = 1; } v[0] = 1;",
+        "let p = &mut *v as *mut [u32]; v[0] = 1; unsafe { (*p)[0] = 2; }",
+        "let r = &mut *v; let t = &mut *r; t[0] = 1; r[0] = 2; v[0] = 3;",
+        "let mut w = v; while !w.is_empty() { let t = &mut *w; w = &mut t[1..]; }",
+        "one(&mut *v, 1); two(&mut *v, &mut []); let n = v.len(); one(&mut *v, n);",
+        "let e = v.echo(); e[0] = 1; let n = v.n(); v[0] = n as u32;",
+        "let n = o.n(); o.push(n as u32); let e = o.echo(); let n = e.len(); o.push(n as u32);",
+        "let a = &*s; let n = a.len(); s.make_ascii_uppercase(); d.nth(n);",
+    ] {
+        let errors = check(body);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    for body in [
+        "let a = &mut *v; let b = &mut *v; a[0] = b[0];",
+        "let a = &mut *v; v[0] = 1; a[0] = 1;",
+        "let a = &*v; v[0] = 1; println!(\"{a:?}\");",
+        "let a = &mut *v; let n = v.len(); a[0] = n as u32;",
+        "let a = &mut *s; let b = &mut *s; a.make_ascii_uppercase(); b.make_ascii_uppercase();",
+        "let a = &mut *d; let b = &mut *d; a.next(); b.next();",
+        "two(&mut *v, &mut *v);",
+        "let a = v.echo(); let b = v.echo(); a[0] = b[0];",
+        "let a = o.echo(); let b = o.echo(); a[0] = b[0];",
+        "let a = o.echo(); o.push(1); a[0] = 1;",
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|e| e.msg.contains("borrow")), "{body} {errors:?}");
+    }
+}
+
+/// The probe of a method of an impl for a reference: a trait out of scope decides no literal's type, and a `&mut self`
+/// receiver behind a Box stays borrowed while the arguments are evaluated
+#[test]
+fn receivers_of_reference_impls_by_scope_and_behind_a_box() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    let hidden = "mod hidden { pub trait B { fn foo(self) -> u8; } impl B for &u8 { fn foo(self) -> u8 { 1 } } }\n\
+        trait A { fn foo(&self) -> u16; }\nimpl A for u16 { fn foo(&self) -> u16 { 7 } }\nfn main() { let x = 1; let _: u16 = x.foo(); }\n";
+    let errors = check(2021, hidden);
+    assert!(errors.is_empty(), "{errors:?}");
+    let advance = |call: &str| check(2021, &format!(
+        "trait Adv {{ fn advance(&mut self, n: usize); fn left(&self) -> usize; }}\n\
+         impl Adv for &[u8] {{ fn advance(&mut self, n: usize) {{ *self = &self[n..]; }} fn left(&self) -> usize {{ self.len() }} }}\n\
+         fn main() {{ let mut b: Box<&[u8]> = Box::new(&[1, 2, 3]); {call} }}\n"));
+    for call in ["b.advance(1); b.advance(b.left() - 1);", "b.advance({ let n = b.left(); n - 1 }); drop(b);"] {
+        let errors = advance(call);
+        assert!(errors.is_empty(), "{call} {errors:?}");
+    }
+    let errors = advance("b.advance({ drop(b); 0 });");
+    assert!(errors.len() == 1 && errors[0].line == 3 && errors[0].msg.contains("cannot move out of `b` because it is borrowed"), "{errors:?}");
+    // (`[x].into_iter()` borrows before the edition 2021: x is a reference, which is Clone)
+    let array = "fn number() -> impl std::fmt::Debug { 1u8 }\nfn main() { for x in [number()].into_iter() { let _ = x.clone(); } }\n";
+    let errors = check(2018, array);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check(2021, array);
+    assert!(errors.len() == 1 && errors[0].msg.contains("no method named `clone`"), "{errors:?}");
+}
+
+/// A path of a constant of a trait: the type has it by an impl or a bound (E0277, E0599), and by one of them only (E0283)
+#[test]
+fn a_path_of_a_trait_constant_names_one_that_the_type_has() {
+    let check = |body: &str| {
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!(
+            "trait Tr<X> {{ const C: usize; const D: usize = Self::C + 1; }}\ntrait Un {{ const K: usize; }}\nstruct S; struct G<T>(T);\n\
+             impl Tr<u8> for S {{ const C: usize = 1; }}\nimpl Tr<bool> for S {{ const C: usize = 2; }}\nimpl Tr<u8> for u16 {{ const C: usize = 3; }}\n\
+             impl<T: Copy> Tr<T> for G<T> {{ const C: usize = 4; }}\nimpl Un for S {{ const K: usize = 5; }}\nimpl Un for (u8,) {{ const K: usize = 6; }}\n\
+             impl<T: Copy> Un for &T {{ const K: usize = 7; }}\ntrait Has {{ type A: Tr<u8>; }}\nimpl Has for S {{ type A = S; }}\n\
+             mod m {{ pub trait V<X> {{ const Q: usize; }} impl V<u8> for super::S {{ const Q: usize = 7; }} }}\n{body}\n"
+        ))
+    };
+    for body in [
+        "fn main() { let _ = [<S as Tr<u8>>::C, <S as Tr<bool>>::D, u16::C, u16::D, <u16 as Tr<_>>::C, <G<u8> as Tr<u8>>::C, G::<bool>::C]; }",
+        "fn main() { let _ = [S::K, <(u8,)>::K, <(u8,) as Un>::K, <&u8 as Un>::K, <&&u8>::K, <S as m::V<u8>>::Q]; }",
+        "fn f<T: Tr<X>, X>() -> [usize; 3] { [T::C, <T as Tr<X>>::D, <T as Tr<_>>::C] } fn main() { f::<S, bool>(); f::<S, u8>(); }",
+        "fn f<X>() -> [usize; 2] where S: Tr<X> { [S::C, <S as Tr<X>>::D] } fn main() { f::<bool>(); f::<u8>(); }",
+        "fn f<T: Tr<u8> + Tr<bool>>() -> [usize; 2] { [<T as Tr<u8>>::C, <T as Tr<bool>>::C] } fn main() { f::<S>(); }",
+        "fn f<H: Has>() -> [usize; 2] { [<H::A>::C, <H::A as Tr<u8>>::C] } fn main() { f::<S>(); }",
+        "trait Go<X>: Tr<X> { fn go() -> [usize; 2] { [Self::C, <Self as Tr<X>>::D] } } impl Go<u8> for S {} fn main() { <S as Go<u8>>::go(); }",
+        "trait Go: Has { fn go() -> usize { <Self::A>::C } } impl Go for S {} fn main() { <S as Go>::go(); }",
+        "struct W<T>(T); impl<X, T: Tr<X>> Tr<X> for W<T> { const C: usize = 1; } fn f<X>() -> usize where S: Tr<X> { <W<S> as Tr<X>>::C } fn main() { f::<u8>(); }",
+        // (an initializer's names are the impl's, whatever the fn that uses the constant declares)
+        "struct W<T>(T); impl<T: Tr<u8>> Un for W<T> { const K: usize = T::C; } fn f<T>() -> usize where W<T>: Un { <W<T>>::K } fn main() { f::<S>(); }",
+        "struct W<T>(T); impl<T: Tr<u8>> W<T> { const J: usize = T::C + <T>::D; } fn f<X: Tr<u8>, T>() -> usize { <W<X>>::J } fn main() { f::<S, u8>(); }",
+    ] {
+        let errors = check(body);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    for (body, code) in [
+        ("fn main() { let _ = <S as Tr<u16>>::C; }", "(E0277)"),
+        ("fn main() { let _ = <(u16,) as Un>::K; }", "(E0277)"),
+        ("fn main() { let _ = <&String as Un>::K; }", "(E0277)"),
+        ("fn main() { let _ = <G<String> as Tr<String>>::C; }", "(E0277)"),
+        ("fn f<X>() -> usize { <S as Tr<X>>::C } fn main() { f::<bool>(); }", "(E0277)"),
+        ("fn main() { let _ = S::C; }", "(E0283)"),
+        ("fn main() { let _ = <S as Tr<_>>::C; }", "(E0283)"),
+        ("fn f<T: Tr<u8> + Tr<bool>>() -> usize { T::C } fn main() { f::<S>(); }", "(E0283)"),
+        ("fn main() { let _ = G::<String>::C; }", "(E0599)"),
+        ("fn f<T>() -> usize { T::C } fn main() { f::<S>(); }", "(E0599)"),
+        ("fn main() { let _ = <(u16,)>::K; }", "(E0599)"),
+        ("fn main() { let _ = &<&[u8]>::D; }", "(E0599)"),
+        ("fn main() { let _ = <Box<S>>::C; }", "(E0599)"),
+        ("trait Uo { const K: usize; } impl Uo for (u8,) { const K: usize = 7; } fn main() { let _ = <(u8,)>::K; }", "(E0034)"),
+    ] {
+        let errors = check(body);
+        assert!(errors.len() == 1 && errors[0].line == 14 && errors[0].msg.contains(code), "{body} {errors:?}");
+    }
+}
+
+/// `Some(x).is_some()` in a constant evaluates x, and is of std's `Some`
+#[test]
+fn a_constants_option_is_stds_and_evaluates_what_it_holds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let fail = "const fn fail() -> u8 { panic!(\"x\") }\n";
+    for body in ["static V: bool = Some::<u8>(fail()).is_some();", "const V: bool = Some(fail()).is_none();"] {
+        let errors = check(&format!("{fail}{body}\nfn main() {{ let _ = V; }}\n"));
+        assert!(errors.len() == 1 && errors[0].line == 2 && errors[0].msg.contains("evaluation panicked: x (E0080)"), "{body} {errors:?}");
+    }
+    let errors = check("const fn two() -> u8 { 2 }\nconst V: bool = Some(two()).is_some();\nstatic A: [u8; Some(two()).is_some() as usize] = [1];\nfn main() { let _ = (V, A[0]); }\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A check after one that was saved sees that an impl or a bound which gave a path its constant is gone
+#[test]
+fn a_saved_check_sees_the_changed_impls_of_a_trait_constant() {
+    let source = |impls: &str, bound: &str| format!(
+        "trait Tr<X> {{ const C: usize; }}\nstruct S;\nimpl Tr<u8> for S {{ const C: usize = 1; }}\n{impls}\n\
+         fn a() -> usize {{ <S as Tr<u16>>::C }}\nfn b() -> usize {{ S::C }}\nfn g<T: {bound}>() -> usize {{ T::C }}\nfn main() {{ a(); b(); g::<S>(); }}\n");
+    let other = "impl Tr<u16> for S { const C: usize = 2; }";
+    let mut session = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() });
+    for (impls, bound, codes) in [
+        ("", "Tr<u8>", vec![(5, "(E0277)")]), (other, "Tr<u8>", vec![(6, "(E0283)")]), ("", "Sized", vec![(5, "(E0277)"), (7, "(E0599)")]),
+        ("", "Tr<u8>", vec![(5, "(E0277)")]),
+    ] {
+        let errors = session.check(&source(impls, bound));
+        assert!(errors.len() == codes.len() && codes.iter().all(|(line, code)| errors.iter().any(|e| e.line == *line && e.msg.contains(code))),
+            "{impls} {bound} {errors:?}");
+    }
+}
+
+/// A generic fn that calls another with a type of the program whose trait also has a blanket impl of more bounds
+/// (`impl<A: Base + Map, F: FnMut(&A::W) -> bool> Match<A> for F` beside `impl<A: Base> Match<A> for No`): the bound is
+/// the first impl's, by whatever path the callee calls the method
+#[test]
+fn a_bounds_method_by_path_is_not_a_blanket_impls_of_more_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "pub trait Base { type Id: Copy; }\npub trait Map: Base { type W; }\npub struct No;\n\
+                 pub trait Match<A: Base, B: Base> { const K: u8; fn on() -> bool; fn me(&mut self, a: &A, id: B::Id) -> bool; }\n\
+                 impl<A: Base, B: Base> Match<A, B> for No { const K: u8 = 1; fn on() -> bool { false } fn me(&mut self, _: &A, _: B::Id) -> bool { true } }\n\
+                 impl<A: Base + Map, B: Base + Map, F: FnMut(&A::W, &B::W) -> bool> Match<A, B> for F { const K: u8 = 2; fn on() -> bool { true } fn me(&mut self, _: &A, _: B::Id) -> bool { false } }\n";
+    for (body, value) in [("n.me(a, b) && !N::on()", "bool"), ("N::me(n, a, b)", "bool"), ("<N as Match<A, B>>::me(n, a, b)", "bool"), ("N::K", "u8"), ("<N as Match<A, B>>::K", "u8")] {
+        let src = format!("{table}fn g<A: Base, B: Base, N: Match<A, B>>(n: &mut N, a: &A, b: B::Id) -> {value} {{ {body} }}\n\
+                           pub fn f<A: Base, B: Base>(a: &A, b: B::Id) -> {value} {{ g::<A, B, No>(&mut No, a, b) }}\n\
+                           pub fn h<A: Base + Map, B: Base + Map, F: FnMut(&A::W, &B::W) -> bool>(mut f: F, a: &A, b: B::Id) -> {value} {{ g::<A, B, F>(&mut f, a, b) }}\nfn main() {{}}\n");
+        let errors = check(&src);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
 }

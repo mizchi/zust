@@ -236,6 +236,37 @@ fn main() {
 }
 
 #[test]
+fn closure_body_edits_recompile_inlined_generic_calls() {
+    let dir = std::env::temp_dir().join(format!("zust_inline_closure_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let source = r#"
+fn init<T: Copy + 'static>(f: impl FnOnce() -> T + 'static) -> T {
+    let read: Box<dyn Fn() -> T> = Box::new({
+        let value = f();
+        move || value
+    });
+    read()
+}
+
+fn main() {
+    println!("{}", init(|| VALUE));
+}
+"#;
+    for value in ["0", "7", "7", "12", "0"] {
+        let mut session = Session::new(Options { opt: true, jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        session.build(&source.replace("VALUE", value), &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        let run = std::process::Command::new(&out).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8(run.stdout).unwrap().trim(), value);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn fmt_import_invalidates_an_inlined_helper() {
     let dir = std::env::temp_dir().join(format!("d2cache_inline_fmt_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -254,6 +285,12 @@ mod helper {
     pub fn show(f: &mut fmt::Formatter<'_>) -> fmt::Result {
         render(f)
     }
+
+    // Both paths inline render and must see the new import on each edit.
+    #[inline(always)]
+    pub fn echo(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render(f)
+    }
 }
 
 mod other {
@@ -267,21 +304,22 @@ mod other {
 struct Render;
 impl std::fmt::Display for Render {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        helper::show(f)
+        helper::show(f)?;
+        helper::echo(f)
     }
 }
 fn main() { println!("{}", Render); }
 "#;
     let run = |name: &str| {
-        let mut session = Session::new(Options { opt: true, jobs: 1, ..Default::default() });
+        let mut session = Session::new(Options { opt: true, jobs: 4, ..Default::default() });
         session.load_cache(&cache);
         session.build(&source.replace("TRAIT", name), &out).unwrap();
         session.save_cache(&cache).unwrap();
         std::process::Command::new(&out).output().unwrap().stdout
     };
-    assert_eq!(run("Debug"), b"\"text\"\n");
-    assert_eq!(run("Display"), b"text\n");
-    assert_eq!(run("Debug"), b"\"text\"\n");
+    assert_eq!(run("Debug"), b"\"text\"\"text\"\n");
+    assert_eq!(run("Display"), b"texttext\n");
+    assert_eq!(run("Debug"), b"\"text\"\"text\"\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -318,6 +356,41 @@ fn main() { println!("{}", selected::result()); }
         assert_eq!(run("Generic"), b"1\n");
         assert_eq!(run("Concrete"), b"2\n");
         assert_eq!(run("Generic"), b"1\n");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether a module imports std's trait decides which method a call in it is of, with no other change to the module
+#[test]
+fn std_trait_import_invalidates_cached_calls() {
+    let dir = std::env::temp_dir().join(format!("zust_std_trait_import_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"
+mod w {
+    pub struct W;
+    impl std::ops::Add<i32> for W { type Output = i32; fn add(self, o: i32) -> i32 { o } }
+    impl W { pub fn add(&self, o: i32) -> i32 { o + 10 } }
+}
+mod selected {
+    use IMPORT;
+
+    pub fn result() -> i32 { super::w::W.add(1) }
+}
+fn main() { println!("{}", selected::result()); }
+"#;
+    for opt in [false, true] {
+        let out = dir.join(if opt { "optimized" } else { "debug" });
+        let cache = out.with_extension("cache");
+        let run = |name: &str| {
+            let mut session = Session::new(Options { opt, jobs: 1, ..Default::default() });
+            session.load_cache(&cache);
+            session.build(&source.replace("IMPORT", name), &out).unwrap();
+            session.save_cache(&cache).unwrap();
+            std::process::Command::new(&out).output().unwrap().stdout
+        };
+        assert_eq!(run("std::ops::Add as _"), b"1\n");
+        assert_eq!(run("std::ops::Sub as _"), b"11\n");
+        assert_eq!(run("std::ops::Add as _"), b"1\n");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -915,5 +988,78 @@ fn other() {}
     next.load_cache(&cache);
     let report = next.build(&src.replace("#[deny(", "// documentation\n#[deny("), &output).unwrap();
     assert_eq!(report.fns_compiled, 0, "{report:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A call's own body is unchanged where the block of the trait it calls through closes before it: the fn is checked
+/// again (E0599), and where only lines are added before the block, or in it, the build is as the first
+#[test]
+fn a_moved_block_of_a_trait_checks_its_calls_again() {
+    let dir = std::env::temp_dir().join(format!("moved_block_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("app");
+    let cache = dir.join("app.cache");
+    let source = r#"
+fn one() -> u8 {
+    {
+        trait T { fn t(&self) -> u8; }
+        impl T for u8 { fn t(&self) -> u8 { *self + 1 } }
+        let n = 1u8.t();
+        n
+    }
+}
+fn two() -> u8 {
+    trait T { fn t(&self) -> u8; }
+    impl T for u8 { fn t(&self) -> u8 { *self + 10 } }
+    1u8.t()
+}
+fn main() { print!("{} {}", one(), two()); }
+"#;
+    let build = |source: &str| {
+        let mut session = Session::new(Options::default());
+        session.load_cache(&cache);
+        let result = session.build(source, &out);
+        if result.is_ok() {
+            session.save_cache(&cache).unwrap();
+        }
+        result.map(|_| String::from_utf8(std::process::Command::new(&out).output().unwrap().stdout).unwrap())
+    };
+    assert_eq!(build(source).unwrap(), "2 11");
+    let lines = source.replace("fn one() -> u8 {\n", "fn one() -> u8 {\n    // a line\n").replace("        let n", "\n\n        let n");
+    assert_eq!(build(&lines).unwrap(), "2 11");
+    let closed = source.replace("        let n = 1u8.t();\n        n\n    }\n", "    }\n    let n = 1u8.t();\n    n\n");
+    assert_ne!(closed, source);
+    let fresh = Session::new(Options::default()).build(&closed, &out).unwrap_err();
+    assert!(fresh.contains("no method `t` on type `u8`"), "{fresh}");
+    assert_eq!(build(&closed).unwrap_err(), fresh);
+    assert_eq!(build(source).unwrap(), "2 11");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A call's own body is unchanged where an impl for a reference to its receiver's type is added: the method is that
+/// impl's now, `&String`'s before `&str`'s, and the first again once the impl is gone
+#[test]
+fn an_added_impl_for_a_reference_checks_its_calls_again() {
+    let dir = std::env::temp_dir().join(format!("reference_impl_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("app");
+    let cache = dir.join("app.cache");
+    let source = r#"
+trait T { fn t(self) -> u8; }
+impl T for &str { fn t(self) -> u8 { 1 } }
+fn call(s: String) -> u8 { s.t() }
+fn main() { print!("{}", call(String::from("a"))); }
+"#;
+    let build = |source: &str| {
+        let mut session = Session::new(Options::default());
+        session.load_cache(&cache);
+        session.build(source, &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        String::from_utf8(std::process::Command::new(&out).output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(build(source), "1");
+    let added = format!("{source}impl T for &String {{ fn t(self) -> u8 {{ 2 }} }}\n");
+    assert_eq!(build(&added), "2");
+    assert_eq!(build(source), "1");
     std::fs::remove_dir_all(dir).unwrap();
 }

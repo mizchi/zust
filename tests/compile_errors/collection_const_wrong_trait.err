@@ -1,1 +1,1 @@
-6:24: cannot find value `<&[u32] as Wrong>::VALUE` (unsupported path)
+6:24: the trait bound `&[u32]: Wrong` is not satisfied (E0277)

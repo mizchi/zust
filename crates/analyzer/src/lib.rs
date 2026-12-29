@@ -25,8 +25,12 @@ use serde_core::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::{Value, json};
 
 use zust_core::session::{Options, Session};
+#[cfg(target_os = "linux")]
+mod watch;
 pub mod ws;
-use zust_ide::navigate::{self, FileIndex, Loc};
+mod library_files;
+use library_files::{rs_files, skip_lib};
+use zust_ide::navigate::{self, FileIndex, IndexSource, Loc};
 use zust_ide::symbols::{self, LineIndex, Symbol};
 
 // A single references or rename response can contain thousands of ranges.
@@ -138,19 +142,137 @@ struct Doc {
     opening: u64,
 }
 
-/// The index of a workspace file (one that is not open), and (modification time, size) when it was built
+/// An unopened workspace file and its metadata when it was indexed.
 struct WsFile {
     uri: String,
-    stamp: (u64, u64),
+    stamp: FileStamp,
     idx: FileIndex,
 }
 
-fn file_stamp(md: &std::fs::Metadata) -> (u64, u64) {
-    let time = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    (time.map_or(0, |d| d.as_nanos() as u64), md.len())
+enum IndexTarget<'a> {
+    Open(&'a mut Option<FileIndex>),
+    Disk(PathBuf, FileStamp),
 }
 
+/// Decide which text to retain in layout order, before distributing
+/// the independent work. Never queue the whole text of a large tree.
+struct PendingIndex<'a> {
+    target: IndexTarget<'a>,
+    module: Vec<String>,
+    krate: u32,
+    in_src: bool,
+    features: Option<Vec<String>>,
+    source: IndexSource,
+    slim: bool,
+}
+
+impl PendingIndex<'_> {
+    fn build(self, cache: Option<&navigate::WorkspaceCache>) -> Option<(PathBuf, Box<WsFile>)> {
+        let mut idx = match (&self.target, cache) {
+            (IndexTarget::Disk(path, _), Some(cache)) if self.slim =>
+                cache.index(path, self.source, self.module, self.features),
+            _ => FileIndex::workspace(self.source, self.module, self.features, self.slim),
+        };
+        idx.in_src = self.in_src;
+        idx.krate = self.krate;
+        match self.target {
+            IndexTarget::Open(slot) => {
+                *slot = Some(idx);
+                None
+            }
+            IndexTarget::Disk(path, stamp) => {
+                let uri = path_uri(&path);
+                Some((path, Box::new(WsFile { uri, stamp, idx })))
+            }
+        }
+    }
+}
+
+fn index_batch(batch: &mut Vec<PendingIndex<'_>>, bytes: usize, keep: &mut HashMap<PathBuf, Box<WsFile>>) {
+    if batch.is_empty() {
+        return;
+    }
+    let cache = batch.iter().any(|job| job.slim).then(workspace_cache).flatten();
+    let n = if batch.len() > 1 && bytes >= 512 << 10 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(batch.len()).min(4))
+    } else {
+        1
+    };
+    if n == 1 {
+        keep.extend(batch.drain(..).filter_map(|job| job.build(cache.as_ref())));
+        return;
+    }
+    // Start the largest files first. The calling thread also takes work,
+    // including when the OS has no spare thread for a helper.
+    batch.sort_unstable_by_key(|job| job.source.text().len());
+    let queue = std::sync::Mutex::new(batch);
+    std::thread::scope(|scope| {
+        let worker = || {
+            let mut files = Vec::new();
+            loop {
+                let job = queue.lock().unwrap().pop();
+                let Some(job) = job else { break };
+                files.extend(job.build(cache.as_ref()));
+            }
+            files
+        };
+        let helpers: Vec<_> = (1..n)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
+            .collect();
+        keep.extend(worker());
+        for helper in helpers {
+            keep.extend(helper.join().unwrap());
+        }
+    });
+}
+
+/// One LRU entry. A text-only read can later be upgraded without
+/// rereading the file or evicting a second entry for the same URI.
+struct LoadedFile {
+    uri: String,
+    index: Rc<FileIndex>,
+    indexed: bool,
+}
+
+/// A reference search can substitute rebuilt indexes for slim files.
+/// Reading just the text for an existing definition leaves the view fixed.
+enum IndexUse {
+    Fixed,
+    MayReload,
+}
+
+#[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    // A file replaced by rename can retain the old length and timestamp.
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn file_stamp(md: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        modified: md.modified().ok(),
+        size: md.len(),
+        #[cfg(unix)]
+        identity: (md.dev(), md.ino(), md.ctime(), md.ctime_nsec()),
+    }
+}
+
+struct ModuleSource {
+    stamp: FileStamp,
+    text: IndexSource,
+    modules: Vec<(Vec<String>, String, Option<String>)>,
+    includes: Vec<(bool, String)>,
+}
+
+type ModuleSources = HashMap<PathBuf, ModuleSource>;
+
 pub struct Server {
+    #[cfg(target_os = "linux")]
+    watch: watch::State,
     lookups: RefCell<navigate::Lookups>,
     /// Root positions in the full view, invalidated along with lookups.
     full_roots: std::cell::OnceCell<Vec<(String, usize)>>,
@@ -163,6 +285,7 @@ pub struct Server {
     files: Vec<(PathBuf, Box<WsFile>)>,
     /// The definitions of std / core / alloc (built on a thread after initialize; used by definition / references)
     lib_job: Option<std::thread::JoinHandle<Vec<(String, FileIndex)>>>,
+    module_job: Option<std::thread::JoinHandle<ModuleSources>>,
     lib: Vec<(String, FileIndex)>,
     /// The list of workspace files (path, module, crate, whether main). Rebuilt on document changes / file changes
     layout: Option<Vec<(PathBuf, Vec<String>, u32, bool)>>,
@@ -170,8 +293,8 @@ pub struct Server {
     feats: HashMap<u32, Vec<String>>,
     /// The size limit (bytes) of the workspace files that keep their text. Those beyond it are made slim
     budget: usize,
-    /// Slim files that were re-read (uri, index). Newer ones at the back. When the total text exceeds budget, the oldest are dropped first
-    cache: RefCell<Vec<(String, Rc<FileIndex>)>>,
+    /// Slim files that were re-read. Newer ones at the back. When the total text exceeds budget, the oldest are dropped first
+    cache: RefCell<Vec<LoadedFile>>,
     /// Crate names (shown in workspace/symbol): the workspace packages and the std crates (uri is the root file of the main crate)
     crates: Vec<(String, String)>,
     pub exit: bool,
@@ -299,11 +422,14 @@ impl Default for Server {
 impl Server {
     pub fn new() -> Server {
         Server {
+            #[cfg(target_os = "linux")]
+            watch: watch::State::default(),
             docs: HashMap::default(),
             opened: 0,
             root: None,
             files: vec![],
             lib_job: None,
+            module_job: None,
             lib: vec![],
             layout: None,
             lookups: Default::default(),
@@ -463,6 +589,16 @@ impl Server {
                     .and_then(uri_path)
                     .or_else(|| p["rootPath"].as_str().map(PathBuf::from))
                     .or_else(|| p["workspaceFolders"][0]["uri"].as_str().and_then(uri_path));
+                // Read and tokenize modules while the client transfers the
+                // initial document. Only cache per-file results. Re-read
+                // manifests and resolve child paths at the first request.
+                self.module_job = root.clone().filter(|r| r.join("Cargo.toml").is_file()).and_then(|root| {
+                    std::thread::Builder::new().spawn(move || {
+                        let mut sources = ModuleSources::default();
+                        cargo_files(&root, &mut sources, true);
+                        sources
+                    }).ok()
+                });
                 self.root = root;
                 if self.ws.state == WsState::Off && std::env::var_os("ZUST_ANALYZER_NO_CRATES").is_none() {
                     if let Some(m) = self.root.as_ref().map(|r| r.join("Cargo.toml")).filter(|m| m.is_file()) {
@@ -514,7 +650,7 @@ impl Server {
             "zustc/typeAt" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
-                let r = self.at(&uri, line, ch, |srv, ws, idx, fi, off| {
+                let r = self.at(&uri, line, ch, IndexUse::Fixed, |srv, ws, idx, fi, off| {
                     let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
                     navigate::type_at_with(idx, fi, off, &typed)
                 }).flatten();
@@ -689,6 +825,7 @@ impl Server {
     }
 
     /// Refreshes the indexes of the documents and workspace files and returns the list of (uri, index) (open ones first)
+    #[cfg(test)]
     fn workspace(&mut self, with_lib: bool) -> Vec<(&str, &FileIndex)> {
         self.refresh(with_lib);
         self.view(with_lib)
@@ -737,24 +874,49 @@ impl Server {
 
     /// If ws[i] is slim, rebuild it from the text (remembered in the LRU)
     fn load(&self, ws: &[(&str, &FileIndex)], i: usize) -> Option<Rc<FileIndex>> {
-        let uri = ws.get(i)?.0;
+        self.read_file(ws, i, true)
+    }
+
+    /// The slim index already has item offsets for hover, signature help
+    /// and ranges. Those requests only need the text behind the offsets.
+    fn load_text(&self, ws: &[(&str, &FileIndex)], i: usize) -> Option<Rc<FileIndex>> {
+        self.read_file(ws, i, false)
+    }
+
+    fn read_file(&self, ws: &[(&str, &FileIndex)], i: usize, index: bool) -> Option<Rc<FileIndex>> {
+        let &(uri, file) = ws.get(i)?;
+        let indexed = index && !file.lib;
         let mut c = self.cache.borrow_mut();
-        if let Some(j) = c.iter().position(|x| x.0 == uri) {
+        let text = if let Some(j) = c.iter().position(|x| x.uri == uri) {
             let e = c.remove(j);
-            let r = e.1.clone();
-            c.push(e);
-            return Some(r);
-        }
-        let text = std::fs::read_to_string(uri_path(uri)?).ok()?;
-        // (library files get only the text: they are not searched for references, and hover / signatureHelp only read signatures from them)
-        let r = Rc::new(if ws[i].1.lib { ws[i].1.text_only(text) } else { ws[i].1.reload(text) });
-        c.push((uri.to_owned(), r.clone()));
-        let mut total: usize = c.iter().map(|x| x.1.text_len()).sum();
+            if !indexed || e.indexed {
+                let r = e.index.clone();
+                c.push(e);
+                return Some(r);
+            }
+            match Rc::try_unwrap(e.index) {
+                Ok(f) => f.text,
+                Err(f) => f.text.clone(),
+            }
+        } else {
+            std::fs::read_to_string(uri_path(uri)?).ok()?
+        };
+        let r = Rc::new(if indexed { file.reload(text) } else { file.text_only(text) });
+        c.push(LoadedFile { uri: uri.to_owned(), index: r.clone(), indexed });
+        let mut total: usize = c.iter().map(|x| x.index.text_len()).sum();
         while total > self.budget && c.len() > 1 {
-            total -= c[0].1.text_len();
+            total -= c[0].index.text_len();
             c.remove(0);
         }
         Some(r)
+    }
+
+    fn disk_unchanged(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.watch.unchanged(&self.files) {
+            return true;
+        }
+        self.files.iter().all(|(p, f)| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))
     }
 
     fn refresh(&mut self, with_lib: bool) {
@@ -774,16 +936,19 @@ impl Server {
         };
         // (for a Cargo workspace, the files of its module tree; otherwise all .rs under the root)
         // No edits or changes on disk: keep the same workspace order, file
-        // indexes and resolved names. Still stat every file on every request.
+        // indexes and resolved names.
         if self.layout.is_some() && self.docs.values().all(|d| d.idx.is_some())
-            && self.files.iter().all(|(p, f)| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))
+            && self.disk_unchanged()
         {
             return;
         }
+        #[cfg(target_os = "linux")]
+        { self.watch = watch::State::default(); }
         self.lookups.take();
         self.full_roots.take();
+        let mut sources = self.module_job.take().and_then(|job| job.join().ok()).unwrap_or_default();
         if self.layout.is_none() {
-            self.layout = Some(match root.as_ref().map(|r| (r, cargo_files(r))) {
+            self.layout = Some(match root.as_ref().map(|r| (r, cargo_files(r, &mut sources, false))) {
                 Some((_, Some((v, feats, names)))) => {
                     self.feats = feats;
                     // (crate names: the packages, and the std crates (located at the root of the first package: same as rust-analyzer))
@@ -806,6 +971,9 @@ impl Server {
         let layout = self.layout.clone().unwrap_or_default();
         let place: HashMap<&PathBuf, (&Vec<String>, u32, bool)> = layout.iter().map(|x| (&x.0, (&x.1, x.2, x.3))).collect();
         let mut open: Vec<PathBuf> = vec![];
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let mut keep = HashMap::with_capacity_and_hasher(layout.len(), Default::default());
         for (uri, d) in self.docs.iter_mut() {
             let p = uri_path(uri).unwrap_or_default();
             if d.idx.is_none() {
@@ -813,13 +981,17 @@ impl Server {
                     Some(&(m, kr, main)) => (m.clone(), kr, main),
                     None => (module(&p), 0, in_src(root.as_deref(), &p)),
                 };
-                let mut ix = FileIndex::new(d.text.clone(), m);
-                ix.in_src = main;
-                ix.krate = kr;
-                if let Some(fs) = self.feats.get(&kr) {
-                    ix.apply_cfg(fs.clone());
+                let source = sources.remove(&p).map(|s| s.text)
+                    .filter(|s| s.text() == d.text).unwrap_or_else(|| d.text.clone().into());
+                bytes += source.text().len();
+                batch.push(PendingIndex {
+                    target: IndexTarget::Open(&mut d.idx), module: m, krate: kr, in_src: main,
+                    features: self.feats.get(&kr).cloned(), source, slim: false,
+                });
+                if bytes >= 16 << 20 || batch.len() >= 1024 {
+                    index_batch(&mut batch, bytes, &mut keep);
+                    bytes = 0;
                 }
-                d.idx = Some(ix);
             }
             open.push(p);
         }
@@ -829,7 +1001,6 @@ impl Server {
             // (the total size of the files that keep their text: once it exceeds budget, the files from there on are slim)
             let mut full: usize = self.files.iter().filter(|(_, f)| !f.idx.slim).map(|(_, f)| f.idx.text_len()).sum();
             let mut prior: HashMap<_, _> = std::mem::take(&mut self.files).into_iter().collect();
-            let mut keep = HashMap::with_capacity_and_hasher(paths.len(), Default::default());
             for (p, pm, kr, main) in paths {
                 if open.contains(&p) {
                     continue;
@@ -840,43 +1011,53 @@ impl Server {
                     continue;
                 };
                 let stamp = file_stamp(&md);
-                let f = match prior.remove(&p) {
-                    Some(f) if f.stamp == stamp => f,
+                match prior.remove(&p) {
+                    Some(f) if f.stamp == stamp => {
+                        keep.insert(p, f);
+                    }
                     previous => {
                         // (a changed file: its mod declarations may have changed too, so rebuild the list next time)
                         if previous.is_some() {
                             changed = true;
                         }
-                        let text = if md.len() <= 8 << 20 { std::fs::read_to_string(&p).unwrap_or_default() } else { String::new() };
-                        let mut ix = FileIndex::new(text, pm.clone());
-                        ix.in_src = main;
-                        ix.krate = kr;
-                        if let Some(fs) = self.feats.get(&kr) {
-                            ix.apply_cfg(fs.clone());
+                        let source = sources.remove(&p).filter(|s| s.stamp == stamp)
+                            .map(|s| s.text).unwrap_or_else(|| {
+                                let text = if md.len() <= 8 << 20 { std::fs::read_to_string(&p).unwrap_or_default() } else { String::new() };
+                                text.into()
+                            });
+                        let len = source.text().len();
+                        let slim = full + len > self.budget;
+                        if !slim {
+                            full += len;
                         }
-                        if full + ix.text_len() > self.budget {
-                            ix.make_slim();
-                        } else {
-                            full += ix.text_len();
+                        if !self.cache.get_mut().is_empty() {
+                            let u = path_uri(&p);
+                            self.cache.get_mut().retain(|x| x.uri != u);
                         }
-                        // (what was re-read before is stale)
-                        let u = path_uri(&p);
-                        self.cache.get_mut().retain(|x| x.0 != u);
-                        Box::new(WsFile { uri: u, stamp, idx: ix })
+                        bytes += len;
+                        batch.push(PendingIndex {
+                            target: IndexTarget::Disk(p, stamp), module: pm, krate: kr, in_src: main,
+                            features: self.feats.get(&kr).cloned(), source, slim,
+                        });
+                        if bytes >= 16 << 20 || batch.len() >= 1024 {
+                            index_batch(&mut batch, bytes, &mut keep);
+                            bytes = 0;
+                        }
                     }
-                };
-                keep.insert(p, f);
+                }
             }
+            index_batch(&mut batch, bytes, &mut keep);
             // All requests in this snapshot use the same file order and URIs.
             self.files = keep.into_iter().collect();
             self.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             if changed {
                 self.layout = None;
             }
+        } else {
+            index_batch(&mut batch, bytes, &mut keep);
         }
     }
 
-    /// workspace/symbol: the symbols whose names match the query (SymbolInformation). Up to 256, best matches first
     /// workspace/symbol: by the same rules as rust-analyzer
     /// - those whose names contain the query's characters in order (gaps allowed). A query with uppercase letters is case-sensitive
     /// - types only first (struct / enum / union / trait / type, and crate names). If there are none, everything (except fields, impls, and
@@ -885,21 +1066,31 @@ impl Server {
     /// - up to 128, in order of name (lowercased)
     fn workspace_symbols(&mut self, q: &str) -> Value {
         // (std is not included: only the workspace, same as rust-analyzer's default)
-        let ws = self.workspace(false);
+        self.refresh(false);
+        let ws = self.view(false);
         let case = q.chars().any(|c| c.is_uppercase());
+        let ascii = q.is_ascii();
         let matches = |name: &str| -> bool {
+            if ascii && (case || name.is_ascii()) {
+                let mut it = name.bytes();
+                return q.bytes().all(|c| it.any(|x| if case { x == c } else { x.eq_ignore_ascii_case(&c) }));
+            }
             let mut it = name.chars();
             q.chars().all(|c| it.any(|x| if case { x == c } else { x.to_lowercase().eq(c.to_lowercase()) }))
         };
         let is_type = |k: u32| matches!(k, 23 | 10 | 11 | 26 | 4);
         // (candidates: (name, kind, uri, range, container))
-        let mut hits: Vec<(String, u32, String, [u32; 4], String)> = vec![];
-        // (name → kind: for the kind of use aliases / re-exports)
-        let mut kind_of: HashMap<&str, u32> = HashMap::default();
-        for (_, f) in &ws {
-            for d in &f.defs {
-                if d.owner.is_empty() {
-                    kind_of.entry(d.name.as_str()).or_insert(d.kind.lsp());
+        let mut hits: Vec<(&str, u32, &str, [u32; 4], &str)> = vec![];
+        // Only matching aliases and re-exports need a kind lookup. Keep
+        // the first definition in workspace order for duplicate names.
+        let mut kind_of: HashMap<&str, Option<u32>> = ws.iter().flat_map(|(_, f)| &f.use_syms)
+            .filter(|(name, ..)| matches(name)).map(|(name, ..)| (name.as_str(), None)).collect();
+        if !kind_of.is_empty() {
+            for (_, f) in &ws {
+                for d in &f.defs {
+                    if d.owner.is_empty() && let Some(slot) = kind_of.get_mut(d.name.as_str()) {
+                        slot.get_or_insert(d.kind.lsp());
+                    }
                 }
             }
         }
@@ -908,25 +1099,31 @@ impl Server {
                 if matches!(d.kind, symbols::SymKind::Impl | symbols::SymKind::Field) || (d.container.starts_with("impl") && d.container.contains(" for ")) || !matches(&d.name) {
                     continue;
                 }
-                let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
-                let c = if d.container.starts_with("impl") { d.owner.clone() } else { d.container.to_string() };
-                hits.push((d.name.clone(), d.kind.lsp(), (*uri).to_owned(), [l0, c0, l1, c1], c));
+                let range = if f.slim {
+                    // The definition already has both UTF-16 positions.
+                    d.pos
+                } else {
+                    let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
+                    [l0, c0, l1, c1]
+                };
+                let c = if d.container.starts_with("impl") { d.owner.as_str() } else { &*d.container };
+                hits.push((&d.name, d.kind.lsp(), uri, range, c));
             }
             for (name, l, c, n) in &f.use_syms {
-                if matches(name) {
-                    hits.push((name.clone(), kind_of.get(name.as_str()).copied().unwrap_or(13), (*uri).to_owned(), [*l, *c, *l, c + n], String::new()));
+                if let Some(kind) = kind_of.get(name.as_str()) {
+                    hits.push((name, kind.unwrap_or(13), uri, [*l, *c, *l, c + n], ""));
                 }
             }
         }
         for (name, uri) in &self.crates {
             if matches(name) {
-                hits.push((name.clone(), 4, uri.clone(), [0, 0, 0, 0], String::new()));
+                hits.push((name, 4, uri, [0, 0, 0, 0], ""));
             }
         }
         if hits.iter().any(|h| is_type(h.1)) {
             hits.retain(|h| is_type(h.1));
         }
-        hits.sort_by(|a, b| (a.0.to_lowercase(), &a.0, &a.2, a.3).cmp(&(b.0.to_lowercase(), &b.0, &b.2, b.3)));
+        hits.sort_by_cached_key(|h| (h.0.to_lowercase(), h.0, h.2, h.3));
         hits.truncate(128);
         json!(hits
             .into_iter()
@@ -945,7 +1142,7 @@ impl Server {
     }
 
     /// Calls f at (line, ch) of uri: (server, ws, list of indexes, file number, byte position)
-    fn at<R>(&mut self, uri: &str, line: u32, ch: u32, f: impl FnOnce(&Self, &[(&str, &FileIndex)], &[&FileIndex], usize, usize) -> R) -> Option<R> {
+    fn at<R>(&mut self, uri: &str, line: u32, ch: u32, indexes: IndexUse, f: impl FnOnce(&Self, &[(&str, &FileIndex)], &[&FileIndex], usize, usize) -> R) -> Option<R> {
         self.refresh(true);
         let ws = self.view(true);
         // (an open document or a workspace file; differences in how the uri is written are compared by path)
@@ -964,8 +1161,10 @@ impl Server {
             start + offset(&text[start..], 0, ch)?
         };
         let query = || f(self, &ws, &idx, fi, off);
-        Some(if held.is_some() || idx.iter().any(|i| i.slim && !i.lib) {
+        Some(if held.is_some() {
             query()
+        } else if matches!(indexes, IndexUse::MayReload) && idx.iter().any(|i| i.slim && !i.lib) {
+            self.lookups.borrow_mut().query_slim(query)
         } else {
             self.lookups.borrow_mut().query(query)
         })
@@ -973,7 +1172,8 @@ impl Server {
 
     /// textDocument/definition (refs = false) and textDocument/references (refs = true)
     fn navigate(&mut self, uri: &str, line: u32, ch: u32, refs: bool, decl: bool, id: &Option<Value>) -> String {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        let indexes = if refs { IndexUse::MayReload } else { IndexUse::Fixed };
+        self.at(uri, line, ch, indexes, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = if refs { navigate::references(idx, fi, off, decl, &load) } else { navigate::definition(idx, fi, off) };
             let mut out = srv.ranges(ws, idx, &locs);
@@ -996,7 +1196,7 @@ impl Server {
                 let mut f = idx[l.file];
                 if f.slim && !f.lib && f.lib_pos(l.start).is_none() {
                     if !held.contains_key(&l.file) {
-                        if let Some(r) = self.load(ws, l.file) {
+                        if let Some(r) = self.load_text(ws, l.file) {
                             held.insert(l.file, r);
                         }
                     }
@@ -1012,7 +1212,7 @@ impl Server {
 
     /// textDocument/documentHighlight: the references within the same file
     fn highlight(&mut self, uri: &str, line: u32, ch: u32, id: &Option<Value>) -> String {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::MayReload, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = navigate::highlights(idx, fi, off, &load);
             reply(id, srv.ranges(ws, idx, &locs).into_iter().map(|(_, r)| Ranged(r, "kind", 1)).collect::<Vec<_>>())
@@ -1022,7 +1222,7 @@ impl Server {
 
     /// textDocument/prepareRename (Err is the reason)
     fn prepare_rename(&mut self, uri: &str, line: u32, ch: u32) -> Result<Value, String> {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::Fixed, |srv, ws, idx, fi, off| {
             let l = navigate::prepare_rename(idx, fi, off)?;
             let (_, r) = srv.ranges(ws, idx, &[l]).pop().unwrap();
             Ok(json!({ "range": r, "placeholder": idx[fi].text[l.start..l.end] }))
@@ -1032,7 +1232,7 @@ impl Server {
 
     /// textDocument/rename → WorkspaceEdit (Err is the reason)
     fn rename(&mut self, uri: &str, line: u32, ch: u32, new: &str, id: &Option<Value>) -> Result<String, String> {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::MayReload, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let edits = navigate::rename(idx, fi, off, new, &load)?;
             let locs: Vec<Loc> = edits.iter().map(|e| e.0).collect();
@@ -1047,8 +1247,8 @@ impl Server {
 
     /// textDocument/signatureHelp
     fn signature_help(&mut self, uri: &str, line: u32, ch: u32) -> Value {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
-            let load = |i: usize| srv.load(ws, i);
+        self.at(uri, line, ch, IndexUse::Fixed, |srv, ws, idx, fi, off| {
+            let load = |i: usize| srv.load_text(ws, i);
             let Some((sig, params, active, doc)) = navigate::signature_help(idx, fi, off, &load) else { return Value::Null };
             // (the parameter ranges are in UTF-16 columns)
             let u16 = |b: usize| sig[..b].encode_utf16().count();
@@ -1064,8 +1264,8 @@ impl Server {
 
     /// textDocument/hover: the signature of the definition (markdown)
     fn hover(&mut self, uri: &str, line: u32, ch: u32) -> Value {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
-            let load = |i: usize| srv.load(ws, i);
+        self.at(uri, line, ch, IndexUse::Fixed, |srv, ws, idx, fi, off| {
+            let load = |i: usize| srv.load_text(ws, i);
             let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
             match navigate::hover_with(idx, fi, off, &load, &typed) {
                 Some(md) => json!({ "contents": { "kind": "markdown", "value": md } }),
@@ -1077,7 +1277,7 @@ impl Server {
 
     /// textDocument/completion
     fn complete(&mut self, uri: &str, line: u32, ch: u32) -> Value {
-        self.at(uri, line, ch, |_, _, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::Fixed, |_, _, idx, fi, off| {
             let (items, cut) = navigate::complete(idx, fi, off);
             let items: Vec<Value> = items
                 .into_iter()
@@ -1130,12 +1330,22 @@ fn in_src(root: Option<&Path>, p: &Path) -> bool {
     rel.components().any(|c| c.as_os_str() == "src")
 }
 
+fn cache_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+}
+
+fn workspace_cache() -> Option<navigate::WorkspaceCache> {
+    if std::env::var_os("ZUST_ANALYZER_NO_WORKSPACE_CACHE").is_some() {
+        return None;
+    }
+    navigate::WorkspaceCache::new(cache_root()?.join("zust/workspace-index"))
+}
+
 /// Only index libraries on disk. Workspace documents and unsaved
 /// text never enter this cache.
 fn library_cache() -> navigate::LibraryCache {
-    let dir = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
-    navigate::LibraryCache::new(dir.filter(|_| std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none())
+    navigate::LibraryCache::new(cache_root().filter(|_| std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none())
         .map(|d| d.join("zust/library-index")))
 }
 
@@ -1148,7 +1358,10 @@ fn index_std() -> Vec<(String, FileIndex)> {
     let Some(sysroot) = sysroot else { return vec![] };
     let lib = Path::new(&sysroot).join("lib/rustlib/src/rust/library");
     let mut out = vec![];
-    let cache = library_cache();
+    let mut cache = library_cache();
+    if std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none() {
+        cache = cache.with_bundle(include_bytes!(concat!(env!("OUT_DIR"), "/sysroot.idx")));
+    }
     for (ki, krate) in ["core", "alloc", "std"].into_iter().enumerate() {
         let dir = lib.join(krate).join("src");
         let mut paths = vec![];
@@ -1159,11 +1372,12 @@ fn index_std() -> Vec<(String, FileIndex)> {
             if skip_lib(&rel) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(text) = std::fs::read(&p) else { continue };
             // (even if one file crashes due to a bug in how the index is built, the whole std index is not lost: only that file is skipped)
             let m = navigate::module_of(&rel);
-            match std::panic::catch_unwind(|| cache.index(&p, text, m)) {
-                Ok(mut ix) => {
+            match std::panic::catch_unwind(|| cache.index_bytes(&p, text, m)) {
+                Ok(None) => continue,
+                Ok(Some(mut ix)) => {
                     // (a number per library crate: to look for the file of `mod x;` within the same crate)
                     ix.krate = navigate::LIB_KRATE_BASE + ki as u32;
                     out.push((path_uri(&p), ix))
@@ -1254,9 +1468,9 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
             if rel.contains("/tests/") || rel.contains("/benches/") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(text) = std::fs::read(&p) else { continue };
             let m = navigate::module_of(&rel);
-            if let Ok(mut ix) = std::panic::catch_unwind(|| cache.index(&p, text, m)) {
+            if let Ok(Some(mut ix)) = std::panic::catch_unwind(|| cache.index_bytes(&p, text, m)) {
                 ix.krate = navigate::LIB_KRATE_BASE + 100 + ni as u32;
                 out.push((path_uri(&p), ix));
             }
@@ -1265,26 +1479,12 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
     out
 }
 
-/// Files left out of the std index (paths relative to library)
-fn skip_lib(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.iter().any(|p| matches!(*p, "tests" | "benches" | "sys" | "sys_common")) {
-        return true;
-    }
-    // std/src/os/<os>/: only the OS in use (unix / linux) and the common ones
-    if parts.len() > 4 && parts[0] == "std" && parts[2] == "os" {
-        let keep = if cfg!(target_os = "linux") { ["unix", "linux", "fd", "raw", "net"] } else { ["unix", "fd", "raw", "net", "windows"] };
-        return !keep.contains(&parts[3]);
-    }
-    false
-}
-
 /// (line, UTF-16 column) → byte position. A line ends at `\n`, `\r\n` or a lone `\r`, as LSP counts them; a column
 /// past the end of its line is the line's end, before its terminator (None: no such line)
 fn offset(text: &str, line: u32, ch: u32) -> Option<usize> {
     let b = text.as_bytes();
     // (most texts have no `\r`: their line ends are found with `find`)
-    let cr = line != 0 && text.contains('\r');
+    let cr = line != 0 && memchr::memchr(b'\r', b).is_some();
     let mut at = 0usize;
     for _ in 0..line {
         if cr {
@@ -1310,7 +1510,12 @@ fn ends(f: &FileIndex, a: usize, b: usize) -> ((u32, u32), (u32, u32)) {
         return (f.lib_pos(a).unwrap_or((0, 0)), f.lib_pos(b).unwrap_or((0, 0)));
     }
     let li = f.lines();
-    (li.pos(&f.text, a), li.pos(&f.text, b))
+    let start = li.pos(&f.text, a);
+    let end = match f.text.get(a..b) {
+        Some(s) if s.is_ascii() && !s.contains('\n') => (start.0, start.1 + s.len() as u32),
+        _ => li.pos(&f.text, b),
+    };
+    (start, end)
 }
 
 fn range(text: &str, li: &LineIndex, a: usize, b: usize) -> Value {
@@ -1350,26 +1555,6 @@ fn path_uri(p: &Path) -> String {
         }
     }
     s
-}
-
-/// The .rs files under dir (hidden directories, target, out and node_modules are not looked at; up to 20000 in total)
-fn rs_files(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
-    if depth > 16 || out.len() >= 20000 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut es: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    es.sort();
-    for p in es {
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if p.is_dir() {
-            if !name.starts_with('.') && name != "target" && name != "out" && name != "node_modules" {
-                rs_files(&p, out, depth + 1);
-            }
-        } else if name.ends_with(".rs") {
-            out.push(p);
-        }
-    }
 }
 
 /// A diagnostic at zustc's line and column (1-based)
@@ -1517,7 +1702,7 @@ fn default_features(toml: &str) -> Vec<String> {
 }
 
 #[allow(clippy::type_complexity)]
-fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, HashMap<u32, Vec<String>>, Vec<(String, PathBuf)>)> {
+fn cargo_files(root: &Path, sources: &mut ModuleSources, prefetch: bool) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, HashMap<u32, Vec<String>>, Vec<(String, PathBuf)>)> {
     let top = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
     let mut pkgs: Vec<PathBuf> = vec![];
     if top.contains("[package]") {
@@ -1547,6 +1732,10 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
     let mut seen: zust_core::fxhash::FxSet<PathBuf> = Default::default();
     let mut krate = 0u32;
     let mut names: Vec<(String, PathBuf)> = vec![];
+    // Reuse one bounded batch of source text across discovery and indexing.
+    // The map lives only for this refresh. A changed stamp requires a reread.
+    let mut remaining = 32 << 20;
+    let mut cache = None;
     for pkg in pkgs {
         let toml = std::fs::read_to_string(pkg.join("Cargo.toml")).unwrap_or_default();
         if let Some(r) = ["src/lib.rs", "src/main.rs"].iter().map(|f| pkg.join(f)).find(|p| p.exists()) {
@@ -1606,26 +1795,45 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
                 if !seen.insert(f.clone()) {
                     continue;
                 }
-                let text = std::fs::read_to_string(&f).unwrap_or_default();
+                let stamp = (remaining > 0).then(|| std::fs::metadata(&f).ok()).flatten()
+                    .filter(|md| md.len() <= 8 << 20).map(|md| file_stamp(&md));
+                if prefetch && stamp.is_none_or(|s| s.size > remaining as u64) {
+                    return None;
+                }
+                let cached = sources.remove(&f).filter(|s| Some(s.stamp) == stamp);
+                let source = cached.unwrap_or_else(|| {
+                    let mut text = IndexSource::from(std::fs::read_to_string(&f).unwrap_or_default());
+                    let scan = |source: &mut IndexSource| (mod_decls(source), includes(source.text()));
+                    // Avoid keeping the tokens of a large file in the layout
+                    // budget just to rediscover a handful of declarations.
+                    let (modules, includes) = if text.text().len() >= 64 << 10
+                        && let Some(cache) = cache.get_or_insert_with(workspace_cache).as_ref()
+                    {
+                        cache.layout(&f, &mut text, scan)
+                    } else {
+                        scan(&mut text)
+                    };
+                    ModuleSource { text, modules, includes, stamp: stamp.unwrap_or_default() }
+                });
                 // (where child files are: the same directory for the root and mod.rs, under a/ for a.rs)
                 let dir = if is_root || f.file_name().is_some_and(|n| n == "mod.rs") {
                     f.parent().map(|p| p.to_path_buf()).unwrap_or_default()
                 } else {
                     f.with_extension("")
                 };
-                for (inline, name, path) in mod_decls(&text) {
+                for (inline, name, path) in &source.modules {
                     let mut cm = m.clone();
                     cm.extend(inline.iter().cloned());
                     cm.push(name.clone());
                     let mut d = dir.clone();
-                    for x in &inline {
+                    for x in inline {
                         d = d.join(x);
                     }
                     let cand = match path {
                         // (`#[path]` is relative to the directory of the file; inside an inline mod, relative to the directory under that)
                         Some(p) if inline.is_empty() => vec![f.parent().map(|x| x.join(&p)).unwrap_or_default()],
                         Some(p) => vec![d.join(p)],
-                        None => vec![d.join(format!("{name}.rs")), d.join(&name).join("mod.rs")],
+                        None => vec![d.join(format!("{name}.rs")), d.join(name).join("mod.rs")],
                     };
                     if let Some(c) = cand.into_iter().find(|c| c.exists()) {
                         stack.push((c, cm, false));
@@ -1633,16 +1841,23 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
                 }
                 // (`include!("x.rs")` / `include!(concat!(env!("OUT_DIR"), "/x.rs"))`: a continuation of the same module. OUT_DIR is
                 // the build script's output under target (the newest one))
-                for (out_dir, rel) in includes(&text) {
-                    let c = if out_dir { out_dir_file(root, &pkg_name(&toml), &rel) } else { f.parent().map(|p| p.join(&rel)).filter(|c| c.exists()) };
+                for (out_dir, rel) in &source.includes {
+                    let c = if *out_dir { out_dir_file(root, &pkg_name(&toml), rel) } else { f.parent().map(|p| p.join(rel)).filter(|c| c.exists()) };
                     if let Some(c) = c {
                         stack.push((c, m.clone(), false));
                     }
+                }
+                if stamp.is_some() && source.text.capacity_bytes() <= remaining {
+                    remaining -= source.text.capacity_bytes();
+                    sources.insert(f.clone(), source);
+                } else if prefetch {
+                    return None;
                 }
                 out.push((f, m, krate, main));
             }
         }
     }
+    if prefetch { return None; }
     // (dependency crates: the packages of Cargo.lock; located at the root of the first package (same as rust-analyzer))
     if let (Ok(lock), Some(first)) = (std::fs::read_to_string(root.join("Cargo.lock")), names.first().map(|x| x.1.clone())) {
         for l in lock.lines() {
@@ -1660,7 +1875,7 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
 /// The `include!("x")` and `include!(concat!(env!("OUT_DIR"), "/x"))` in a file: (whether under OUT_DIR, path)
 fn includes(text: &str) -> Vec<(bool, String)> {
     let mut out = vec![];
-    for (i, _) in text.match_indices("include!(") {
+    for i in memchr::memmem::find_iter(text.as_bytes(), b"include!(") {
         let r = text[i + 9..].trim_start();
         let lit = |s: &str| -> Option<String> { s.strip_prefix('"').and_then(|s| s.split('"').next()).map(|x| x.to_string()) };
         if let Some(r) = r.strip_prefix("concat!(") {
@@ -1730,7 +1945,16 @@ fn out_dir_file(root: &Path, pkg: &str, rel: &str) -> Option<PathBuf> {
 // entire source here and again while indexing it. Leave comments,
 // Unicode identifiers and unusual whitespace to the full lexer.
 fn may_declare_module(text: &str) -> bool {
-    text.match_indices("mod").any(|(at, _)| {
+    let bytes = text.as_bytes();
+    memchr::memmem::find_iter(bytes, b"mod").any(|at| {
+        // A substring of a longer identifier (model, submodule, ...) is
+        // never the keyword. Keep possible comments and unusual separators
+        // for the full token pass.
+        if bytes.get(at + 3).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || at > 0 && (bytes[at - 1].is_ascii_alphabetic() || bytes[at - 1] == b'_')
+        {
+            return false;
+        }
         let rest = text[at + 3..].trim_ascii_start();
         let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '#');
         let after = tail.trim_ascii_start();
@@ -1739,12 +1963,12 @@ fn may_declare_module(text: &str) -> bool {
 }
 
 /// The `mod x;` in a file (the names of the enclosing `mod a { .. }`, name, `#[path = ".."]`)
-fn mod_decls(text: &str) -> Vec<(Vec<String>, String, Option<String>)> {
-    if !may_declare_module(text) { return vec![]; }
+fn mod_decls(source: &mut IndexSource) -> Vec<(Vec<String>, String, Option<String>)> {
+    if !may_declare_module(source.text()) { return vec![]; }
+    let (text, t) = source.tokens();
     let s = text.as_bytes();
-    let t = zust_core::lexer::tokenize(s);
-    let tk = |k: usize| -> &str { &text[t[k].1..t[k].2] };
-    let sym = |k: usize, c: u8| k < t.len() && t[k].0 == 1 && s[t[k].1] == c;
+    let tk = |k: usize| -> &str { &text[t[k].1 as usize..t[k].2 as usize] };
+    let sym = |k: usize, c: u8| k < t.len() && t[k].0 == 1 && s[t[k].1 as usize] == c;
     let mut out = vec![];
     // (inline mods: (name, depth at which it opened))
     let mut inl: Vec<(String, i32)> = vec![];
@@ -1785,6 +2009,125 @@ mod tests {
     use super::offset;
 
     #[test]
+    fn prefetched_modules_revalidate_stamps_and_discover_new_children() {
+        use super::{ModuleSources, Server, cargo_files};
+        let root = std::env::temp_dir().join(format!("zust-modules-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir(&root).unwrap();
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"before\"\n").unwrap();
+        std::fs::write(src.join("lib.rs"), "mod one; mod two;").unwrap();
+        std::fs::write(src.join("one.rs"), "struct Before;").unwrap();
+        let mut sources = ModuleSources::default();
+        cargo_files(&root, &mut sources, true);
+        assert_eq!(sources.len(), 2);
+
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"updated\"\n").unwrap();
+        std::fs::write(src.join("one.rs"), "pub struct Changed;").unwrap();
+        std::fs::write(src.join("two.rs"), "pub struct NewFile;").unwrap();
+        let mut srv = Server::new();
+        srv.root = Some(root.clone());
+        srv.module_job = Some(std::thread::spawn(move || sources));
+        srv.refresh(false);
+        assert!(srv.module_job.is_none());
+        assert_eq!(srv.crates[0].0, "updated");
+        assert_eq!(srv.files.len(), 3);
+        for name in ["Changed", "NewFile"] {
+            assert!(srv.files.iter().any(|(_, f)| f.idx.defs.iter().any(|d| d.name == name)));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn layout_source_never_replaces_an_unsaved_document() {
+        use super::{Server, path_uri};
+        let mut srv = Server::new();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let uri = path_uri(&root.join("src/lib.rs"));
+        srv.root = Some(root);
+        for (version, name) in [(1, "FirstDraft"), (2, "OtherDraft")] {
+            let text = format!("pub struct {name};");
+            srv.diagnose(uri.clone(), &text, version.into());
+            srv.refresh(false);
+            let idx = srv.docs[&uri].idx.as_ref().unwrap();
+            assert_eq!(idx.text, text);
+            assert!(idx.defs.iter().any(|d| d.name == name));
+            assert!(srv.files.iter().all(|(_, f)| f.uri != uri));
+        }
+    }
+
+    #[test]
+    fn open_documents_do_not_write_a_workspace_index() {
+        use super::{IndexTarget, PendingIndex};
+        let dir = std::env::temp_dir().join(format!("zust-open-doc-{}", std::process::id()));
+        let cache = super::navigate::WorkspaceCache::new(dir.clone()).unwrap();
+        let mut slot = None;
+        let job = PendingIndex {
+            target: IndexTarget::Open(&mut slot),
+            module: vec![], krate: 1, in_src: true, features: None,
+            source: "struct Unsaved;".to_string().into(), slim: false,
+        };
+        assert!(job.build(Some(&cache)).is_none());
+        assert_eq!(slot.unwrap().defs[0].name, "Unsaved");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_batch_keeps_each_files_features_and_retention() {
+        use super::{HashMap, IndexTarget, PendingIndex, index_batch, path_uri};
+        use std::path::PathBuf;
+        let path = |i| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("src/batch{i}.rs"));
+        let mut jobs: Vec<_> = (0..8u32).map(|i| PendingIndex {
+            target: IndexTarget::Disk(path(i), super::FileStamp { size: i.into(), ..Default::default() }),
+            module: vec![format!("m{i}")],
+            krate: i,
+            in_src: i < 5,
+            features: Some(if i % 2 == 0 { vec!["on".into()] } else { vec![] }),
+            source: format!("#[cfg(feature = \"on\")] struct Node{i};\n// {}", "あ".repeat(23000 + i as usize)).into(),
+            slim: i >= 3,
+        }).collect();
+        let mut files = HashMap::default();
+        let bytes = jobs.iter().map(|job| job.source.text().len()).sum();
+        index_batch(&mut jobs, bytes, &mut files);
+        assert!(jobs.is_empty());
+        assert_eq!(files.len(), 8);
+        for i in 0..8u32 {
+            let file = &files[&path(i)];
+            assert_eq!(file.uri, path_uri(&path(i)));
+            assert_eq!(file.stamp, super::FileStamp { size: i.into(), ..Default::default() });
+            let idx = &file.idx;
+            assert_eq!(idx.krate, i);
+            assert_eq!(idx.module, [format!("m{i}")]);
+            assert_eq!(idx.in_src, i < 5);
+            assert_eq!(idx.slim, i >= 3);
+            assert_eq!(idx.text.is_empty(), idx.slim);
+            assert_eq!(idx.defs.iter().any(|d| d.name == format!("Node{i}")), i % 2 == 0);
+        }
+    }
+
+    #[test]
+    fn loading_text_and_then_references_upgrades_one_slim_entry() {
+        use super::{FileIndex, Rc, Server, path_uri};
+        let uri = path_uri(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"));
+        let text = include_str!("main.rs");
+        let mut file = FileIndex::new(text.into(), vec![]);
+        file.make_slim();
+        let ws = [(uri.as_str(), &file)];
+        let srv = Server::new();
+        let light = srv.load_text(&ws, 0).unwrap();
+        assert!(light.defs.is_empty());
+        assert_eq!(light.text, text);
+        assert!(Rc::ptr_eq(&light, &srv.load_text(&ws, 0).unwrap()));
+        let full = srv.load(&ws, 0).unwrap();
+        assert_eq!(full.text, light.text);
+        assert!(!full.defs.is_empty());
+        assert!(Rc::ptr_eq(&full, &srv.load_text(&ws, 0).unwrap()));
+        assert!(Rc::ptr_eq(&full, &srv.load(&ws, 0).unwrap()));
+        assert_eq!(srv.cache.borrow().len(), 1);
+    }
+
+    #[test]
     fn reference_response_matches_serde_json() {
         use super::{Position, Ranged, TextRange, locations_reply, reply};
         let range = || TextRange(Position(0, 23), Position(u32::MAX, 456));
@@ -1802,13 +2145,29 @@ mod tests {
     fn module_prefilter_preserves_declarations() {
         use super::{may_declare_module, mod_decls};
         assert!(!may_declare_module("mod tests { fn model() {} }"));
+        assert!(!may_declare_module("let x = model; let y = submod;"));
         for source in ["pub mod foo;", "mod/* skip */bar;", "mod a// next\n;", "mod 語;", "mod r#type;"] {
             assert!(may_declare_module(source), "{source}");
         }
         assert_eq!(
-            mod_decls("mod outer { #[path = \"source.rs\"] pub mod /* gap */inner/* gap */; }"),
+            mod_decls(&mut super::IndexSource::from("mod outer { #[path = \"source.rs\"] pub mod /* gap */inner/* gap */; }".to_string())),
             vec![(vec!["outer".to_string()], "inner".to_string(), Some("source.rs".to_string()))]
         );
+    }
+
+    #[test]
+    fn workspace_symbols_preserve_unicode_matching_and_stable_order() {
+        let mut srv = super::Server::new();
+        srv.layout = Some(vec![]);
+        let uri = "file:///main.rs";
+        srv.crates = ["Kite", "kit", "Kelvin", "漢字"].into_iter()
+            .map(|name| (name.to_string(), uri.to_string())).collect();
+        let names = |v: serde_json::Value| v.as_array().unwrap().iter()
+            .map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(srv.workspace_symbols("k")), ["Kelvin", "kit", "Kite"]);
+        assert_eq!(names(srv.workspace_symbols("K")), ["Kite"]);
+        assert_eq!(names(srv.workspace_symbols("字")), ["漢字"]);
+        assert_eq!(names(srv.workspace_symbols("kt")), ["kit", "Kite"]);
     }
 
     #[test]
@@ -1828,7 +2187,7 @@ mod tests {
         let uri = "file:///main.rs";
         for src in ["fn a() {}\nfn b() {}\n", "fn a() {}\rfn b() {}\n", "fn a() {}\r\nfn b() {}\n"] {
             srv.diagnose(uri.to_string(), src, Value::Null);
-            assert_eq!(srv.at(uri, 1, 3, |_, _, _, _, off| off), src.find("b()"));
+            assert_eq!(srv.at(uri, 1, 3, super::IndexUse::Fixed, |_, _, _, _, off| off), src.find("b()"));
             assert_eq!(srv.full_roots.get().unwrap(), &[("core".to_string(), 1)]);
         }
         srv.handle(&json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}).to_string());

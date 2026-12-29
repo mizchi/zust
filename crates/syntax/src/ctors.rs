@@ -4,6 +4,14 @@
 //! The rewriting is done within the same line and does not change the line numbers after it.
 //! It depends on no external crates (only the lexer's tokenizing), so zustc itself can compile it too.
 
+/// Address shims are inserted after module flattening. Mark them so a
+/// workspace library can keep them local even when its code is exported.
+const SHIM_PREFIX: &str = "fn /*zust:ctor*/ ";
+
+pub fn is_address_shim(item: &str) -> bool {
+    item.strip_prefix(SHIM_PREFIX).is_some_and(|name| name.starts_with("__zust_ctor_"))
+}
+
 /// Plain named fields of a monomorphic tuple constructor. Skip field
 /// attributes and visibility, keeping the type itself for the shim.
 fn constructor_params(src: &[u8], tokens: &[(u8, usize, usize)]) -> Option<Vec<String>> {
@@ -80,11 +88,11 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
                 k = j;
                 continue;
             }
-            while j < toks.len() && !is_sym(j, b'{') {
-                j += 1;
-            }
-            if j >= toks.len() {
-                break;
+            // (past the braces of const arguments, `enum E<T> where T: Tr<{ 5 }>, { A(T) }`)
+            j = declaration_end(j, s, toks);
+            if j >= toks.len() || !is_sym(j, b'{') {
+                k = j;
+                continue;
             }
             let end = count(j).1;
             defs.push((j, end));
@@ -284,7 +292,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             let path = if ty.is_empty() { name.clone() } else { format!("{ty}::{name}") };
             let args: Vec<_> = params.iter().enumerate().map(|(i,t)| format!("a{i}: {t}")).collect();
             let values: Vec<_> = (0..*count).map(|i| format!("a{i}")).collect();
-            helpers.push_str(&format!("fn {helper}({}) -> {ret} {{ {path}({}) }} ", args.join(", "), values.join(", ")));
+            helpers.push_str(&format!("{SHIM_PREFIX}{helper}({}) -> {ret} {{ {path}({}) }} ", args.join(", "), values.join(", ")));
             pointers.insert((ty.as_str(), name.as_str()), helper);
         }
     }
@@ -385,6 +393,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut impls: Option<Vec<(usize, usize, String)>> = None;
     let mut tuple_variants = None;
     let mut members = None;
+    let mut std_owners = crate::fxhash::FxMap::default();
+    let aliases = Aliases::new(s, &toks);
     let mut alias_prim: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut type_param: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
@@ -505,7 +515,11 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             while j + 3 < toks.len() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && toks[j + 3].0 == 0 && tok(j).first().is_some_and(|c| c.is_ascii_lowercase()) {
                 j += 3;
             }
-            if j > k && (matches!(tok(j), b"From" | b"Into" | b"ToString" | b"ToOwned" | b"Clone" | b"AsRef" | b"AsMut" | b"TryFrom" | b"TryInto" | b"Borrow")
+            // A re-exported constructor can be fully qualified after module
+            // resolution, e.g. and_then(core::result::Result::Ok).
+            let variant = j == k + 6 && matches!(tok(k), b"std" | b"core")
+                && matches!((tok(k + 3), tok(j)), (b"result", b"Result") | (b"option", b"Option"));
+            if j > k && (variant || matches!(tok(j), b"From" | b"Into" | b"ToString" | b"ToOwned" | b"Clone" | b"AsRef" | b"AsMut" | b"TryFrom" | b"TryInto" | b"Borrow")
                 || op_trait_method(tok(j), toks.get(j + 3).map(|t| &s[t.1..t.2])).is_some())
             {
                 k = j;
@@ -596,9 +610,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 || name == "from" && (is_sym(p, b'(') || is_sym(p, b','))
                     && *type_param.entry(ty.to_string()).or_insert_with(|| bounded_type_param(src, ty))
                 || crate::types::Ty::prim(ty).is_some()
-                // (or an alias of one, `type Limb = u64;` and `ORDER.map(Limb::from)` (ring); by name once, each
-                // reading of an alias scans the source)
-                || !ty.is_empty() && *alias_prim.entry(ty.to_string()).or_insert_with(|| primitive_alias(s, &toks, ty).is_some());
+                // (or an alias of one, `type Limb = u64;` and `ORDER.map(Limb::from)` (ring))
+                || !ty.is_empty() && *alias_prim.entry(ty.to_string()).or_insert_with(|| primitive_alias(&aliases, ty).is_some());
             if owner {
                 repl.push((toks[start].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
                 k = last + 1;
@@ -614,7 +627,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 _ => "",
             };
             if !blanket.is_empty() && (is_sym(p, b'(') || is_sym(p, b','))
-                && (ty == "String" && name == "to_string" || ty.rsplit("__").next().is_some_and(|leaf| leaf.starts_with(|c: char| c.is_ascii_uppercase())) && declares_type(src, ty))
+                && (ty == "String" && name == "to_string" || crate::lexer::unhoisted(ty).rsplit("__").next().is_some_and(|leaf| leaf.starts_with(|c: char| c.is_ascii_uppercase())) && declares_type(src, ty))
                 // A dependency may define the method for an unrelated type.
                 // Keep the concrete function item if this owner defines it.
                 && !(src.contains(&format!("fn {name}")) && (ty == "String" ||
@@ -648,7 +661,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             && last == k + 3
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
             && (PRIM_UNARY.contains(&name)
-                && primitive_alias(s, &toks, ty)
+                && primitive_alias(&aliases, ty)
                     .is_some_and(|t| !matches!(t, crate::types::Ty::Bool | crate::types::Ty::Unit))
                 // (`str`'s, `.map(str::len)` / `.map(str::trim)`)
                 || ty == "str" && STR_UNARY.contains(&name)
@@ -656,7 +669,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 // call is str's method; not a program's own type of the name)
                 || ty == "OsStr" && OS_STR_UNARY.contains(&name) && !declares_type(src, "OsStr")
                 // (and of a program's `type A = str;`, `.map(A::len)`)
-                || STR_UNARY.contains(&name) && !ty.is_empty() && str_alias(s, &toks, ty))
+                || STR_UNARY.contains(&name) && !ty.is_empty() && str_alias(&aliases, ty))
         {
             repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
             k = last + 1;
@@ -666,7 +679,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             && last == k + 3
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
             && (PRIM_BINARY.contains(&name) || PRIM_TERNARY.contains(&name))
-            && primitive_alias(s, &toks, ty).is_some_and(|t| t.is_int() || t.is_float())
+            && primitive_alias(&aliases, ty).is_some_and(|t| t.is_int() || t.is_float())
         {
             let ps = if PRIM_TERNARY.contains(&name) { "__fv, __fw, __fx" } else { "__fv, __fw" };
             repl.push((toks[k].1, toks[last].2, format!("(|{ps}| {ty}::{name}({ps}))")));
@@ -680,7 +693,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             // Qualified generated variants such as Choice::_0 are checked
             // against the enum declaration below, just like named variants.
             || (!ty.is_empty() && name.starts_with('_'))
-            || (name.as_bytes().contains(&b'_') && name.as_bytes().windows(2).rposition(|w| w == b"__").is_some_and(|i| upper(&name[i + 2..])));
+            || (name.as_bytes().contains(&b'_') && {
+                let name = crate::lexer::unhoisted(&name);
+                name.as_bytes().windows(2).rposition(|w| w == b"__").is_some_and(|i| upper(&name[i + 2..]))
+            });
         // An inferred cast in argument position takes its function pointer
         // type from the same context as the noncapturing constructor closure.
         let inferred_cast = (is_sym(p, b'(') || is_sym(p, b','))
@@ -726,7 +742,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             let owner = if ar.iter().any(|a| if self_variant { a.0 == *owner } else { a.0.is_empty() && a.1 == *owner }) {
                 owner.as_str()
             } else {
-                alias_of(s, &toks, owner, false).map_or(owner.as_str(), |(alias, _)| alias)
+                aliases.get(owner, false).map_or(owner.as_str(), |(alias, _)| alias)
             };
             if self_variant { (owner, name) } else { ("", owner) }
         } else {
@@ -768,7 +784,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                                 && matches!(&s[w[0].1..w[0].2], b"struct" | b"enum" | b"union" | b"fn" | b"const" | b"static" | b"type")
                         })
                         // (nor a `use` of a program path naming it, `use Mode::Reverse;` / `use self::m::Wrapping`)
-                        && !src.match_indices(&format!("::{name}")).any(|(i, _)| {
+                        && !crate::lexer::match_indices_mm(src, &format!("::{name}")).any(|(i, _)| {
                             let head = src[..i].rsplit(|c: char| c == ';' || c == '{' || c == '}').next().unwrap_or("");
                             let path = head.trim_start().strip_prefix("use ").unwrap_or("");
                             !path.is_empty() && !path.contains("num") && !path.contains("cmp")
@@ -782,7 +798,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded")
                     | ("SeekFrom", "Start" | "End" | "Current") | ("VarError", "NotUnicode"))
                     .then_some(1)
-                    .filter(|_| {
+                    .filter(|_| *std_owners.entry(t.to_owned()).or_insert_with(|| {
                         !ar.iter().any(|a| a.0 == t)
                             // An associated type such as regex-syntax's
                             // Interval::Bound does not shadow std::ops::Bound.
@@ -791,7 +807,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                                     && (matches!(tok(i), b"enum" | b"struct" | b"union")
                                         || tok(i) == b"type" && !members.get_or_insert_with(|| crate::lexer::hoist_member_decls(s, &toks))[i + 1])
                             })
-                    })
+                    }))
             }),
         };
         let Some(n) = n else {
@@ -900,7 +916,10 @@ fn impl_extents(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize, Str
                         // (a crate's item, flattened, is `a__Handle`: its own part is the name)
                         t if name.is_none()
                             && (t.first().is_some_and(u8::is_ascii_uppercase)
-                                || t.windows(2).rposition(|w| w == b"__").is_some_and(|i| t.get(i + 2).is_some_and(u8::is_ascii_uppercase))) =>
+                                || {
+                                    let t = crate::lexer::unhoisted(std::str::from_utf8(t).unwrap_or("")).as_bytes();
+                                    t.windows(2).rposition(|w| w == b"__").is_some_and(|i| t.get(i + 2).is_some_and(u8::is_ascii_uppercase))
+                                }) =>
                         {
                             name = Some(m)
                         }
@@ -935,21 +954,50 @@ fn impl_extents(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<(usize, usize, Str
     out
 }
 
-/// The first name of a type alias's target and whether it is the entire target.
-fn alias_of<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], name: &str, top_level: bool) -> Option<(&'a str, bool)> {
-    let tok = |j: usize| -> &[u8] { &s[toks[j].1..toks[j].2] };
-    let sym = |j: usize, c: u8| j < toks.len() && toks[j].0 == 1 && tok(j) == [c];
-    let mut depth = 0usize;
-    let start = (0..toks.len().saturating_sub(3)).find(|&j| {
-        if top_level && sym(j, b'{') {
-            depth += 1;
-        } else if top_level && sym(j, b'}') {
-            depth = depth.saturating_sub(1);
-        }
-        depth == 0 && toks[j].0 == 0 && tok(j) == b"type" && toks[j + 1].0 == 0 && tok(j + 1) == name.as_bytes()
-            && sym(j + 2, b'=') && toks[j + 3].0 == 0
-    })?;
-    Some((std::str::from_utf8(tok(start + 3)).ok()?, sym(start + 4, b';')))
+// Constructor owners look at the first alias anywhere. Primitive and
+// str paths only follow aliases at the top level. Record both answers
+// in one scan, and only if a path actually asks about an alias.
+struct Aliases<'a> {
+    src: &'a [u8],
+    toks: &'a [(u8, usize, usize)],
+    index: std::cell::OnceCell<crate::fxhash::FxMap<&'a [u8], (usize, Option<usize>)>>,
+}
+
+impl<'a> Aliases<'a> {
+    fn new(src: &'a [u8], toks: &'a [(u8, usize, usize)]) -> Self {
+        Self { src, toks, index: Default::default() }
+    }
+
+    /// The first name of a type alias's target and whether it is the entire target.
+    fn get(&self, name: &str, top_level: bool) -> Option<(&'a str, bool)> {
+        let toks = self.toks;
+        let tok = |j: usize| &self.src[toks[j].1..toks[j].2];
+        let sym = |j: usize, c: u8| j < toks.len() && toks[j].0 == 1 && tok(j) == [c];
+        let index = self.index.get_or_init(|| {
+            let mut index = crate::fxhash::FxMap::default();
+            let mut depth = 0usize;
+            for (j, &(kind, start, end)) in toks[..toks.len().saturating_sub(3)].iter().enumerate() {
+                if kind == 1 && end == start + 1 {
+                    match self.src[start] {
+                        b'{' => depth += 1,
+                        b'}' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                } else if kind == 0 && end == start + 4 && tok(j) == b"type" && toks[j + 1].0 == 0
+                    && sym(j + 2, b'=') && toks[j + 3].0 == 0
+                {
+                    let (_, top) = index.entry(tok(j + 1)).or_insert((j + 3, None));
+                    if depth == 0 {
+                        top.get_or_insert(j + 3);
+                    }
+                }
+            }
+            index
+        });
+        let &(first, top) = index.get(name.as_bytes())?;
+        let target = if top_level { top? } else { first };
+        Some((std::str::from_utf8(tok(target)).ok()?, sym(target + 1, b';')))
+    }
 }
 
 /// Whether name is declared as a bounded type parameter somewhere in src: `<U: From<T>>`, `, U: Into<f64>`, or a
@@ -960,7 +1008,7 @@ fn bounded_type_param(src: &str, name: &str) -> bool {
     }
     let b = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices(name).any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, name).any(|(i, _)| {
         let end = i + name.len();
         if i > 0 && word(b[i - 1]) || end < b.len() && word(b[end]) {
             return false;
@@ -1022,7 +1070,7 @@ fn names_own_type(s: &[u8], toks: &[(u8, usize, usize)], name: &str) -> bool {
 
 fn declares_type(src: &str, name: &str) -> bool {
     ["struct ", "enum ", "union "].iter().any(|kw| {
-        src.match_indices(&format!("{kw}{name}")).any(|(i, m)| {
+        crate::lexer::match_indices_mm(src, &format!("{kw}{name}")).any(|(i, m)| {
             let b = src.as_bytes();
             (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
                 && b.get(i + m.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
@@ -1031,14 +1079,14 @@ fn declares_type(src: &str, name: &str) -> bool {
 }
 
 /// Whether name is a program's alias of str, `type A = str;`, or of one, `type B = A;`
-fn str_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], name: &'a str) -> bool {
+fn str_alias(aliases: &Aliases<'_>, name: &str) -> bool {
     // (the tokens are read only where a `type` of the name may be: most names of a path are none)
-    if memchr::memmem::find(s, format!("type {name}").as_bytes()).is_none() {
+    if memchr::memmem::find(aliases.src, format!("type {name}").as_bytes()).is_none() {
         return false;
     }
     let mut name = name;
     for _ in 0..8 {
-        match alias_of(s, toks, name, true) {
+        match aliases.get(name, true) {
             Some(("str", true)) => return true,
             Some((target, true)) if target != name => name = target,
             _ => return false,
@@ -1048,7 +1096,8 @@ fn str_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], name: &'a str) -> boo
 }
 
 /// Follow simple aliases after nested items are hoisted and modules flattened.
-fn primitive_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], mut name: &'a str) -> Option<crate::types::Ty> {
+fn primitive_alias(aliases: &Aliases<'_>, name: &str) -> Option<crate::types::Ty> {
+    let mut name = name;
     let mut visited = Vec::new();
     loop {
         if let Some(ty) = crate::types::Ty::prim(name) {
@@ -1058,7 +1107,7 @@ fn primitive_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], mut name: &'a s
             return None;
         }
         visited.push(name);
-        let (target, true) = alias_of(s, toks, name, true)? else { return None };
+        let (target, true) = aliases.get(name, true)? else { return None };
         name = target;
     }
 }
@@ -1119,6 +1168,16 @@ mod tests {
     }
 
     #[test]
+    fn qualified_standard_variant_callbacks_keep_their_paths() {
+        for path in ["core::result::Result::Ok", "std::result::Result::Err", "::core::option::Option::Some"] {
+            let src = format!("fn f() {{ x.and_then({path}); }}");
+            let expected = src.replace(path, &format!("|__c0| {path}(__c0)"));
+            assert_eq!(rewrite_ctor_values(&src, true), Some(expected));
+        }
+        assert_eq!(rewrite_ctor_values("fn f() { x.and_then(other::result::Result::Ok); }", true), None);
+    }
+
+    #[test]
     fn variant_values_of_a_let_and_an_array() {
         // (with no `struct` nor `(Some)` in the source for the quick check to find)
         let source = "fn main() { let f = Some; let x = f(5); let g: [fn(u8) -> Result<u8, ()>; 2] = [Ok, Ok]; }";
@@ -1161,6 +1220,19 @@ mod tests {
         let imported = "use std::borrow::Cow;\nfn f(a: Vec<&str>) -> Vec<Cow<str>> { a.into_iter().map(Cow::from).collect() }";
         let expected = imported.replace("map(Cow::from)", "map((|__fv| Cow::from(__fv)))");
         assert_eq!(rewrite_ctor_values(imported, true), Some(expected));
+    }
+
+    #[test]
+    fn alias_index_preserves_scope_and_first_definition() {
+        let s = b"trait T { type A = Inner; type B = Local; } type A = First<u8>; type A = Last; type C = A;";
+        let toks = crate::lexer::tokenize(s);
+        let aliases = super::Aliases::new(s, &toks);
+        assert_eq!(aliases.get("A", true), Some(("First", false)));
+        assert_eq!(aliases.get("A", false), Some(("Inner", true)));
+        assert_eq!(aliases.get("B", true), None);
+        assert_eq!(aliases.get("B", false), Some(("Local", true)));
+        assert_eq!(aliases.get("C", true), Some(("A", true)));
+        assert_eq!(aliases.get("D", false), None);
     }
 
     #[test]

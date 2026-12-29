@@ -1,5 +1,6 @@
 // The proc_macro library linked into the zustc-built host worker.
 use std::io::Write;
+use std::sync::Arc;
 
 pub fn is_available() -> bool { true }
 
@@ -68,6 +69,32 @@ impl std::fmt::Display for TokenStream {
     }
 }
 
+// Span records are ASCII. Write the decimal fields backwards into one
+// buffer so emitting a token does not allocate a temporary String.
+fn __zpm_decimal(bytes: &mut [u8], mut at: usize, mut n: usize) -> usize {
+    loop {
+        at -= 1;
+        bytes[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { return at; }
+    }
+}
+
+fn __zpm_span(spans: &mut String, output: usize, span: Span) {
+    // Three usize fields (up to 20 digits each) plus ":b::;".
+    let mut record = [0u8; 65];
+    record[64] = b';';
+    let end = __zpm_decimal(&mut record, 64, span.end);
+    record[end - 1] = b':';
+    let start = __zpm_decimal(&mut record, end - 1, span.start);
+    record[start - 1] = b':';
+    record[start - 2] = if span.attr { b'a' } else { b'b' };
+    record[start - 3] = b':';
+    let first = __zpm_decimal(&mut record, start - 3, output);
+    // SAFETY: the only bytes written are ASCII digits, 'a', 'b', ':' and ';'.
+    spans.push_str(unsafe { std::str::from_utf8_unchecked(&record[first..]) });
+}
+
 fn render(stream: &TokenStream, text: &mut String, request: u64, spans: &mut String) {
     let mut space = false;
     for tree in &stream.0 {
@@ -76,11 +103,7 @@ fn render(stream: &TokenStream, text: &mut String, request: u64, spans: &mut Str
         if request != 0 {
             let span = tree.span();
             if span.request == request && !matches!(tree, TokenTree::Group(group) if group.delimiter() == Delimiter::None) {
-                let output = text.len();
-                let input = if span.attr { "a" } else { "b" };
-                let start = span.start;
-                let end = span.end;
-                spans.push_str(&format!("{output}:{input}:{start}:{end};"));
+                __zpm_span(spans, text.len(), span);
             }
         }
         match tree {
@@ -122,26 +145,20 @@ impl IntoIterator for TokenStream {
 
 impl std::iter::FromIterator<TokenTree> for TokenStream {
     fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> Self {
-        let mut tokens = Vec::new();
-        for tree in trees {
-            tokens.push(tree);
-        }
-        Self(tokens)
+        Self(trees.into_iter().collect())
     }
 }
 
 impl Extend<TokenTree> for TokenStream {
     fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
-        for tree in trees {
-            self.0.push(tree);
-        }
+        self.0.extend(trees);
     }
 }
 
 impl Extend<TokenStream> for TokenStream {
     fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
         for stream in streams {
-            self.extend(stream);
+            self.0.extend(stream.0);
         }
     }
 }
@@ -210,6 +227,9 @@ impl Span {
     }
 }
 
+// quote and syn clone token trees frequently. Keep spans and spacing local to
+// each token, sharing only immutable text and the contents of nested groups.
+// This also keeps the parsed token cache usable across threads.
 #[derive(Clone, Debug)]
 pub enum TokenTree { Group(Group), Ident(Ident), Punct(Punct), Literal(Literal) }
 
@@ -260,12 +280,12 @@ impl From<Literal> for TokenTree {
 }
 
 #[derive(Clone, Debug)]
-pub struct Ident(pub(crate) String, Span);
+pub struct Ident(pub(crate) Arc<str>, Span);
 
 impl Ident {
-    pub fn new(text: &str, span: Span) -> Self { Self(text.to_string(), span) }
-    pub fn new_raw(text: &str, span: Span) -> Self { Self(format!("r#{text}"), span) }
-    pub fn to_string(&self) -> String { self.0.clone() }
+    pub fn new(text: &str, span: Span) -> Self { Self(Arc::from(text), span) }
+    pub fn new_raw(text: &str, span: Span) -> Self { Self(Arc::from(format!("r#{text}")), span) }
+    pub fn to_string(&self) -> String { self.0.to_string() }
     pub fn span(&self) -> Span { self.1 }
     pub fn set_span(&mut self, span: Span) { self.1 = span; }
 }
@@ -277,21 +297,23 @@ impl std::fmt::Display for Ident {
 }
 
 #[derive(Clone, Debug)]
-pub struct Literal(pub(crate) String, Span);
+pub struct Literal(pub(crate) Arc<str>, Span);
 
 macro_rules! integer {
     ($ty:ty, $plain:ident, $suffixed:ident) => {
         pub fn $plain(value: $ty) -> Self {
-            Self(value.to_string(), Span::call_site())
+            Self::generated(value.to_string())
         }
 
         pub fn $suffixed(value: $ty) -> Self {
-            Self(format!("{value}{}", stringify!($ty)), Span::call_site())
+            Self::generated(format!("{value}{}", stringify!($ty)))
         }
     };
 }
 
 impl Literal {
+    fn generated(text: String) -> Self { Self(Arc::from(text), Span::call_site()) }
+
     integer!(u8, u8_unsuffixed, u8_suffixed);
     integer!(u16, u16_unsuffixed, u16_suffixed);
     integer!(u32, u32_unsuffixed, u32_suffixed);
@@ -305,17 +327,17 @@ impl Literal {
     integer!(i128, i128_unsuffixed, i128_suffixed);
     integer!(isize, isize_unsuffixed, isize_suffixed);
 
-    pub fn f32_unsuffixed(value: f32) -> Self { Self(format!("{value:?}"), Span::call_site()) }
-    pub fn f64_unsuffixed(value: f64) -> Self { Self(format!("{value:?}"), Span::call_site()) }
-    pub fn f32_suffixed(value: f32) -> Self { Self(format!("{value:?}f32"), Span::call_site()) }
-    pub fn f64_suffixed(value: f64) -> Self { Self(format!("{value:?}f64"), Span::call_site()) }
+    pub fn f32_unsuffixed(value: f32) -> Self { Self::generated(format!("{value:?}")) }
+    pub fn f64_unsuffixed(value: f64) -> Self { Self::generated(format!("{value:?}")) }
+    pub fn f32_suffixed(value: f32) -> Self { Self::generated(format!("{value:?}f32")) }
+    pub fn f64_suffixed(value: f64) -> Self { Self::generated(format!("{value:?}f64")) }
 
-    pub fn string(value: &str) -> Self { Self(format!("{value:?}"), Span::call_site()) }
-    pub fn character(value: char) -> Self { Self(format!("{value:?}"), Span::call_site()) }
-    pub fn byte_character(value: u8) -> Self { Self(byte_literal("b", b'\'', &[value]), Span::call_site()) }
-    pub fn byte_string(value: &[u8]) -> Self { Self(byte_literal("b", b'"', value), Span::call_site()) }
-    pub fn c_string(value: &std::ffi::CStr) -> Self { Self(byte_literal("c", b'"', value.to_bytes()), Span::call_site()) }
-    pub fn to_string(&self) -> String { self.0.clone() }
+    pub fn string(value: &str) -> Self { Self::generated(format!("{value:?}")) }
+    pub fn character(value: char) -> Self { Self::generated(format!("{value:?}")) }
+    pub fn byte_character(value: u8) -> Self { Self::generated(byte_literal("b", b'\'', &[value])) }
+    pub fn byte_string(value: &[u8]) -> Self { Self::generated(byte_literal("b", b'"', value)) }
+    pub fn c_string(value: &std::ffi::CStr) -> Self { Self::generated(byte_literal("c", b'"', value.to_bytes())) }
+    pub fn to_string(&self) -> String { self.0.to_string() }
     pub fn span(&self) -> Span { self.1 }
     pub fn set_span(&mut self, span: Span) { self.1 = span; }
 }
@@ -350,7 +372,7 @@ impl std::str::FromStr for Literal {
     type Err = LexError;
 
     fn from_str(source: &str) -> Result<Literal, LexError> {
-        Ok(Literal(source.to_string(), Span::call_site()))
+        Ok(Literal(Arc::from(source), Span::call_site()))
     }
 }
 
@@ -359,7 +381,10 @@ pub struct Punct(pub(crate) char, pub(crate) Spacing, Span);
 
 impl Punct {
     pub fn new(ch: char, spacing: Spacing) -> Self {
-        assert!("!#$%&'*+,-./:;<=>?@^|~".contains(ch), "invalid proc-macro punctuation");
+        assert!(matches!(ch,
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | ',' | '-' | '.' | '/' |
+            ':' | ';' | '<' | '=' | '>' | '?' | '@' | '^' | '|' | '~'
+        ), "invalid proc-macro punctuation");
         Self(ch, spacing, Span::call_site())
     }
     pub fn as_char(&self) -> char { self.0 }
@@ -387,12 +412,12 @@ impl std::fmt::Display for Punct {
 }
 
 #[derive(Clone, Debug)]
-pub struct Group(pub(crate) Delimiter, pub(crate) TokenStream, Span, bool);
+pub struct Group(pub(crate) Delimiter, pub(crate) Arc<TokenStream>, Span, bool);
 
 impl Group {
-    pub fn new(delimiter: Delimiter, stream: TokenStream) -> Self { Self(delimiter, stream, Span::call_site(), false) }
+    pub fn new(delimiter: Delimiter, stream: TokenStream) -> Self { Self(delimiter, Arc::new(stream), Span::call_site(), false) }
     pub fn delimiter(&self) -> Delimiter { self.0 }
-    pub fn stream(&self) -> TokenStream { self.1.clone() }
+    pub fn stream(&self) -> TokenStream { (*self.1).clone() }
     pub fn span(&self) -> Span { self.2 }
     pub fn span_open(&self) -> Span {
         let mut span = self.2;
@@ -416,11 +441,21 @@ impl std::fmt::Display for Group {
     }
 }
 
+fn __zpm_hex(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => panic!("invalid proc-macro worker hex digit"),
+    }
+}
+
 fn __zpm_decode(text: &str) -> String {
-    let mut bytes = Vec::new();
+    let text = text.as_bytes();
+    let mut bytes = Vec::with_capacity(text.len() / 2);
     let mut i = 0;
     while i < text.len() {
-        bytes.push(u8::from_str_radix(&text[i..i + 2], 16).unwrap());
+        bytes.push((__zpm_hex(text[i]) << 4) | __zpm_hex(text[i + 1]));
         i += 2;
     }
     String::from_utf8(bytes).unwrap()
@@ -446,12 +481,12 @@ fn __zpm_tokens(parts: &[&str], at: &mut usize, request: u64, attr: bool) -> Tok
             _ => None,
         };
         if let Some(delimiter) = delimiter {
-            trees.push(TokenTree::Group(Group(delimiter, __zpm_tokens(parts, at, request, attr), span, delimiter != Delimiter::None)));
+            trees.push(TokenTree::Group(Group(delimiter, Arc::new(__zpm_tokens(parts, at, request, attr)), span, delimiter != Delimiter::None)));
         } else {
             let text = __zpm_decode(text);
             match tag {
-                b'i' => trees.push(TokenTree::Ident(Ident(text, span))),
-                b'l' => trees.push(TokenTree::Literal(Literal(text, span))),
+                b'i' => trees.push(TokenTree::Ident(Ident(Arc::from(text), span))),
+                b'l' => trees.push(TokenTree::Literal(Literal(Arc::from(text), span))),
                 b'j' => trees.push(TokenTree::Punct(Punct(text.chars().next().unwrap(), Spacing::Joint, span))),
                 b'p' => trees.push(TokenTree::Punct(Punct(text.chars().next().unwrap(), Spacing::Alone, span))),
                 _ => panic!("invalid proc-macro worker token"),
@@ -480,6 +515,13 @@ fn __zpm_encode(source: &str) -> String {
 pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    // The host runtime writes formatted output through putchar. Send large
+    // replies to the same pipe in bulk, keeping stdout for macro diagnostics.
+    #[cfg(unix)]
+    let mut pipe = {
+        use std::os::fd::AsFd;
+        stdout.as_fd().try_clone_to_owned().ok().map(std::fs::File::from)
+    };
     let mut line = String::new();
     let mut request_id = 0u64;
     loop {
@@ -507,12 +549,19 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
         let mut source = String::new();
         render(&output, &mut source, request_id, &mut spans);
         // The last tab separates spans, so single-line source can be sent without encoding.
-        if source.contains('\n') {
-            let encoded = __zpm_encode(&source);
-            println!("ZPM4\t{nanos}\t{encoded}\t{spans}");
+        let (prefix, payload) = if source.contains('\n') {
+            ("ZPM4", __zpm_encode(&source))
         } else {
-            println!("ZPM4_TEXT\t{nanos}\t{source}\t{spans}");
+            ("ZPM4_TEXT", source)
+        };
+        let reply = format!("{prefix}\t{nanos}\t{payload}\t{spans}\n");
+        #[cfg(unix)]
+        if let Some(file) = pipe.as_mut() {
+            stdout.flush().unwrap();
+            file.write_all(reply.as_bytes()).unwrap();
+            continue;
         }
+        stdout.write_all(reply.as_bytes()).unwrap();
         stdout.flush().unwrap();
     }
 }

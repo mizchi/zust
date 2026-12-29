@@ -3,6 +3,124 @@
 use zustc::{Options, Session};
 
 #[test]
+fn extending_from_a_borrowed_iterator_keeps_only_the_items_loans() {
+    let src = r#"fn main() {
+    let values = vec![1, 2];
+    let mut it = values.iter();
+    let mut refs: Vec<&i32> = Vec::new();
+    refs.extend(it.by_ref());
+    let _ = it.next();
+    println!("{:?}", refs);
+}"#;
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let dangling = src.replace("let _ = it.next();", "drop(values);");
+    let errors = check(&dangling);
+    assert!(!errors.is_empty(), "{dangling}");
+    let temp = check("fn main() { let mut it = vec![1, 2].iter().copied(); let mut v = Vec::new(); v.extend(it.by_ref()); }");
+    assert!(temp.iter().any(|(_, msg)| msg.contains("temporary value dropped while borrowed")), "{temp:?}");
+    let wrong = check("fn main() { let mut values = vec![1i32]; let mut it = values.iter_mut(); let mut v: Vec<i32> = Vec::new(); v.extend(it.by_ref()); }");
+    assert!(wrong.iter().any(|(_, msg)| msg.contains("Extend")), "{wrong:?}");
+}
+
+#[test]
+fn matching_a_reference_reborrows_the_field_of_the_pointee() {
+    let src = r#"
+struct Input { data: Data }
+struct Entry { variants: Vec<u8> }
+enum Data { Enum(Entry), Other }
+fn make() -> Input { Input { data: Data::Enum(Entry { variants: vec![7] }) } }
+fn visit(ast: &mut Input) {
+    let variants = match &mut ast.data {
+        Data::Enum(ref mut entry) => &mut entry.variants,
+        Data::Other => return,
+    };
+    variants.push(8);
+}
+fn main() { visit(&mut make()); }
+"#;
+    for binding in ["ref mut entry", "entry"] {
+        let src = src.replace("ref mut entry", binding);
+        let errors = check(&src);
+        assert!(errors.is_empty(), "{src} {errors:?}");
+        let dangling = src.replace("ast.data", "make().data");
+        let errors = check(&dangling);
+        assert!(errors.iter().any(|(_, msg)| msg.contains("temporary value dropped while borrowed")), "{dangling} {errors:?}");
+    }
+}
+
+#[test]
+fn box_borrows_keep_lifetimes_inside_the_pointee() {
+    let src = r#"trait Parser: 'static {}
+enum Inner { Custom(Box<dyn Parser>) }
+struct Value(Inner);
+impl Value {
+    fn parser(&self) -> &dyn Parser {
+        match &self.0 { Inner::Custom(p) => p.as_ref() }
+    }
+}
+// An unrelated alias disables guessing that every omitted lifetime is elided.
+type Fixed = &'static str;
+trait View {}
+trait Get { fn get(&self) -> &(dyn View + 'static); }
+impl Get for Box<dyn View + Send> {
+    fn get(&self) -> &(dyn View + 'static) { self.as_ref() }
+}
+trait Lend { fn lend(&self) -> &dyn View; }
+impl<'a> Lend for Box<dyn View + 'a> {
+    fn lend(&self) -> &dyn View { self.as_ref() }
+}
+fn stored<'a, 'b>(p: &'a Box<&'b u8>) -> &'b u8 { *p.as_ref() }
+fn stored_mut<'a, 'b>(p: &'a mut Box<&'b u8>) -> &'b u8 { *p.as_mut() }
+fn main() {}
+"#;
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    for bad in [
+        "trait View {} fn bad<'a>(p: &'a Box<dyn View + 'a>) -> &'a (dyn View + 'static) { p.as_ref() }",
+        "fn bad<'a>(p: Box<u8>) -> &'a u8 { p.as_ref() }",
+        "fn bad<'a>(mut p: Box<u8>) -> &'a mut u8 { p.as_mut() }",
+        "fn bad<'a, 'b>(p: &'a Box<&'b u8>) -> &'b &'b u8 { p.as_ref() }",
+    ] {
+        let errors = check(&format!("{bad}\nfn main() {{}}\n"));
+        assert!(errors.iter().any(|(_, msg)| msg.contains("cannot return") || msg.contains("lifetime may not live long enough")), "{bad}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_named_splice_keeps_the_mutable_vector_loan() {
+    let src = include_str!("acg/named_vec_splice.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let conflicting = src.replace("drop(more);", "xs.push(6); drop(more);");
+    let errors = check(&conflicting);
+    assert!(errors.iter().any(|(_, m)| m.contains("mutably borrowed")), "{errors:?}");
+
+    let escaping = r#"fn bad<'a>() -> std::vec::Splice<'a, std::vec::IntoIter<u8>> {
+        let mut xs = vec![1u8, 2];
+        xs.splice(0..1, vec![7u8, 8])
+    }
+    fn main() {}"#;
+    let errors = check(escaping);
+    assert!(errors.iter().any(|(_, m)| m.contains("E0515")), "{errors:?}");
+}
+
+#[test]
+fn owned_cow_results_release_only_finished_borrows() {
+    for (src, msg) in [
+        (r#"fn main(){ let mut text=String::from("x"); let a=format!("{} {}",text,{text.clear(); 4}); println!("{}",a); }"#, "E0502"),
+        (r#"fn bad<'a>() -> &'a str { let s=String::from("x"); let r = loop { let _ = format!("{}", { if true {break s.as_str();} 0}); break "ok"; }; r } fn main(){}"#, "E0515"),
+        (r#"use std::borrow::Cow; fn bad<'a>()->Cow<'a,str>{ let s=String::from("x"); let result=Cow::Borrowed(s.as_str()); result } fn main(){}"#, "E0515"),
+        (r#"use std::borrow::Cow; fn pair(s:&str)->(Cow<'static,str>,&str) { (Cow::Owned(s.to_string()),s) } fn main() { let mut s=String::from("abcd"); let (a,b)=pair(s.as_str()); s.clear(); println!("{} {}",a,b); }"#, "E0502"),
+        (r#"use std::borrow::Cow; fn pair(s:&str)->(Cow<'_,str>,bool) { (Cow::Borrowed(s),true) } fn main() { let mut s=String::from("abcd"); let (a,b)=pair(s.as_str()); s.clear(); println!("{} {}",a,b); }"#, "E0502"),
+        (r#"use std::{borrow::Cow,iter::Peekable}; fn pair<'a>(x:Option<&'a String>)->(Cow<'a,str>,bool) { (Cow::Borrowed(x.unwrap().as_str()),true) } fn next(it:&mut Peekable<std::vec::IntoIter<String>>){ let (result,eat)=pair(it.peek()); if eat {it.next();} println!("{}",result); } fn main() {let mut it=vec![String::from("x")].into_iter().peekable();next(&mut it);}"#, "mutably borrowed"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|(_, m)| m.contains(msg)), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn copied_slice_keeps_the_element_lifetimes_and_loans() {
     for src in [
         r#"fn f<'a>(s: &[&'a str]) -> Vec<&'a str> { s.to_vec() }"#,
@@ -78,6 +196,112 @@ fn main() { println!("{:?}", word(b"abcd")); }
     ] {
         let diagnostics = check(&invalid);
         assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow") || d.contains("local variable") || d.contains("outlive")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn borrowed_slice_parameters_and_returned_references_keep_their_owners() {
+    for example in [
+        include_str!("acg/borrowed_slice_parameter.rs"),
+        include_str!("acg/iterator_borrowed_field.rs"),
+    ] {
+        let ds = check_ed(example, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    let source = r#"
+fn view(text: &str) -> &str { text }
+fn ret(x: &str) -> Option<&str> {
+    if x.len() > 2 { Some(&view(x)) } else { None }
+}
+fn main() { assert_eq!(ret("abc"), Some("abc")); }
+"#;
+    let ds = check_ed(source, 2024);
+    assert!(ds.is_empty(), "{ds:?}");
+    for invalid in [
+        source.replace("view(x)", "view(&String::from(x))"),
+        source.replace("view(x)", "String::from(x).as_str()"),
+        "fn view(s: &str) -> &str { s } fn ret(s: &str) -> Option<&&str> { Some(&view(s)) } fn main() {}".into(),
+    ] {
+        let ds = check_ed(&invalid, 2024);
+        assert!(ds.iter().any(|(_, msg)| msg.contains("E0515")), "{invalid}\n{ds:?}");
+    }
+    let ds = check_ed(r#"
+struct Field { ty: String }
+fn bad<'a>() -> Vec<&'a String> {
+    let fields = vec![Field { ty: "A".into() }];
+    fields.iter().map(|f| &f.ty).collect()
+}
+fn main() {}
+"#, 2024);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("E0515")), "{ds:?}");
+    for (parameter, call) in [("&[T], _: T", "&items, false"), ("&mut [T]", "&mut items")] {
+        let ds = check_ed(&format!(r#"
+fn slice<T>(_: {parameter}) {{}}
+fn main() {{
+    let mut items = std::sync::Arc::new(vec![1u32, 2]);
+    slice({call});
+}}
+"#), 2024);
+        assert!(ds.iter().any(|(_, msg)| msg.contains("mismatched types")), "{ds:?}");
+    }
+}
+
+#[test]
+fn iterator_items_can_carry_references_stored_in_the_receiver() {
+    let source = include_str!("acg/iterator_receiver_borrow.rs");
+    for case in [source.to_owned(), source.replace("out.extend(piece.parts());", "for t in piece.parts() { out.push(t); }")] {
+        let ds = check_ed(&case, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+        let bad = case.replace("Item = Piece<'a>> + 'b", "Item = Piece<'b>> + 'b");
+        let ds = check_ed(&bad, 2024);
+        assert!(ds.iter().any(|(_, m)| m.contains("E0515")), "{bad}\n{ds:?}");
+    }
+    let (definitions, _) = source.split_once("fn split").unwrap();
+    for (body, err) in [
+        (r#"fn bad<'a>() -> Vec<Piece<'a>> {
+            let s = String::from("foo");
+            let p = Piece { text: &s };
+            let mut v = Vec::new();
+            v.extend(p.parts());
+            v
+        }"#, "E0515"),
+        ("fn bad<'a>(piece: Piece<'a>) -> impl Iterator<Item = Piece<'a>> + 'a { piece.parts() }", "E0515"),
+        (r#"fn bad() {
+            let mut piece = Piece { text: "a" };
+            let it = piece.parts();
+            piece.text = "b";
+            for p in it { println!("{}", p.text); }
+        }"#, "E0506"),
+    ] {
+        let ds = check_ed(&format!("{definitions}\n{body}\nfn main() {{}}"), 2024);
+        assert!(ds.iter().any(|(_, m)| m.contains(err)), "{body}\n{ds:?}");
+    }
+}
+
+#[test]
+fn promoted_const_arrays_keep_their_bytes_and_require_static_inputs() {
+    let labels = include_str!("acg/const_table_labels.rs");
+    let ds = check_ed(labels, 2024);
+    assert!(ds.is_empty(), "{ds:?}");
+    let local = format!("{labels}\nfn bad(c: u8) -> &'static str {{ text(&[c, b'!']) }}");
+    let ds = check_ed(&local, 2024);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("temporary value dropped while borrowed")), "{ds:?}");
+}
+
+#[test]
+fn iterator_object_item_lifetimes_follow_the_call_argument() {
+    let src = include_str!("acg/boxed_iterator_output.rs");
+    for good in [src.to_owned(), src.replace("func(line)", "whole(line)")] {
+        let ds = check_ed(&good, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+        for invalid in [
+            good.replace(" + 'a>", " + 'static>"),
+            good.replace("Token<'a>>", "Token<'static>>"),
+            good.replace("words<'a>", "words<'a, 'b>").replace("Token<'a>>", "Token<'b>>"),
+        ] {
+            let ds = check_ed(&invalid, 2024);
+            assert!(ds.iter().any(|(_, m)| m.contains("mismatched types") || m.contains("lifetime may not live long enough")), "{invalid}\n{ds:?}");
+        }
     }
 }
 
@@ -450,7 +674,7 @@ fn main() {}
     let inherent = base.replace("impl Deref for Text {
     type Target = str;", "impl Text {");
     let errors = check(&format!("{inherent}fn bytes(owner: &Owner) -> usize {{ owner.text.len() }}"));
-    assert!(errors.iter().any(|(_, error)| error.contains("no method `len`")), "{errors:?}");
+    assert!(errors.iter().any(|(_, error)| error.contains("no method named `len` found")), "{errors:?}");
 
     for (source, message) in [
         ("fn bytes(text: Box<Text>) -> &'static [u8] { text.as_bytes() }", "cannot return value referencing local variable"),
@@ -634,7 +858,7 @@ fn conflict(data: &mut [u32]) {
 }
 fn main() {}
 "#);
-    assert!(errors.iter().any(|(_, message)| message.contains("mutably borrowed")), "{errors:?}");
+    assert!(errors.iter().any(|(_, message)| message.contains("cannot borrow `*data` as mutable more than once at a time")), "{errors:?}");
 }
 
 #[test]
@@ -765,6 +989,32 @@ fn main() {}
 fn check(src: &str) -> Vec<(usize, String)> {
     let mut s = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
     s.check(src).into_iter().map(|d| (d.line, d.msg)).collect()
+}
+
+#[test]
+fn callback_result_keeps_the_parsers_input_lifetime_separate_from_its_receiver() {
+    let src = r#"
+        struct Parser<'a> { input: &'a u32, value: u32 }
+        struct Item<'a>(&'a u32);
+        impl<'a> Parser<'a> {
+            fn next(&mut self) -> Item<'a> { self.value += 1; Item(self.input) }
+            fn parse(&mut self) -> Item<'a> {
+                let item = true.then(|| self.next());
+                self.value += 1;
+                item.unwrap()
+            }
+        }
+    "#;
+    let valid = "fn main() { let n=42; let item; { let mut p=Parser {input:&n,value:0}; item=p.parse(); } println!(\"{}\",item.0); }";
+    let ds = check(&format!("{src}{valid}"));
+    assert!(ds.is_empty(), "{ds:?}");
+    let local = "fn main() { let item; { let n=42; let mut p=Parser {input:&n,value:0}; item=p.parse(); } println!(\"{}\",item.0); }";
+    let ds = check(&format!("{src}{local}"));
+    assert!(ds.iter().any(|(_, msg)| msg.contains("does not live long enough")), "{ds:?}");
+
+    let receiver = src.replace("-> Item<'a>", "-> Item<'_>").replace("Item(self.input)", "Item(&self.value)");
+    let ds = check(&format!("{receiver}fn main() {{}}"));
+    assert!(ds.iter().any(|(_, msg)| msg.contains("borrowed")), "{ds:?}");
 }
 
 #[test]
@@ -8652,7 +8902,7 @@ fn part61_qualified_projections_review_cases() {
     errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Mid<B>: Sub<B> {}\ntrait Plain: Mid<u8> {}\nfn h<T: Plain>(_: Option<<T as Get<u16>>::Out>) {}\nfn main() {}\n", &[(5, "the trait bound `T: Get<u16>` is not satisfied (E0277)")], "plain through levels differs");
     errors_at("trait Get<A> { type Out; }\ntrait Sub<A>: Get<A> {}\ntrait Mid<B>: Sub<B> {}\ntrait Top<C>: Mid<Vec<C>> {}\ntrait Plain: Mid<u8> {}\nfn f<T: Mid<u8>>(_: Option<<T as Get<u8>>::Out>) {}\nfn g<T: Top<u8>>(_: Option<<T as Get<Vec<u8>>>::Out>) {}\nfn h<T: Plain>(_: Option<<T as Get<u8>>::Out>) {}\nfn main() {}\n", &[], "levels match");
     // (a blanket impl's constant by its const arguments too: `PickN<(), 4>` is not `impl<T> PickN<T, 3> for T`'s)
-    errors_at("trait PickN<A, const N: usize> { const Q: u32; }\nimpl<T> PickN<T, 3> for T { const Q: u32 = 3; }\nfn main() { println!(\"{}\", <() as PickN<(), 4>>::Q); }\n", &[(3, "cannot find value")], "const argument differs");
+    errors_at("trait PickN<A, const N: usize> { const Q: u32; }\nimpl<T> PickN<T, 3> for T { const Q: u32 = 3; }\nfn main() { println!(\"{}\", <() as PickN<(), 4>>::Q); }\n", &[(3, "the trait bound `(): PickN<(), 4>` is not satisfied (E0277)")], "const argument differs");
 }
 
 #[test]
@@ -9138,6 +9388,29 @@ fn part80_static_from_supertraits_and_trait_object_arguments() {
     errors_at("trait Animal<X>: 'static {}\nfn baz<T: 'static + ?Sized>() {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn b1<'a>(_arg: &'a i32) {\n    baz::<&'a i32>();\n}\nfn b2<'a>(_arg: &'a i32) {\n    baz::<dyn Animal<&'a i32>>();\n}\nfn b3<'a>(_arg: &'a i32) {\n    foo::<dyn Animal<&'a i32>, &'a i32>();\n}\nfn main() {}\n", &[(5, "lifetime may not live long enough"), (8, "lifetime may not live long enough"), (11, "lifetime may not live long enough")], "traits/object/issue-44454-1.rs and its parts");
     errors_at("trait Animal<X>: 'static {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn g<'a>(x: &'a u8) { foo::<dyn Animal<&'a u8>, &'a u8>(); let _ = x; }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "a `'static` supertrait at a call of a function's lifetime");
     errors_at("use std::any::Any;\ntrait Animal<X>: 'static {}\ntrait Pet<X>: Animal<X> {}\nfn foo<Y: Animal<X> + ?Sized, X>() {}\nfn pet<Y: Pet<X> + ?Sized, X>() {}\nfn g1<T: Animal<u8> + ?Sized>() { foo::<T, u8>() }\nfn g2<T>() where T: Animal<u8> + ?Sized { foo::<T, u8>() }\nfn g3<'a, T: Animal<&'a u8> + ?Sized>() { foo::<T, &'a u8>() }\nfn g4<T: Pet<u8> + ?Sized>() { pet::<T, u8>(); foo::<T, u8>() }\nstruct S;\nimpl Animal<u8> for S {}\nfn g5() { foo::<S, u8>(); foo::<dyn Animal<u8>, u8>(); foo::<dyn Animal<&'static u8>, &'static u8>() }\nfn h<T: Any>(_t: T) {}\nfn g6<'a>(x: &'a u8) { h(5u8); let _ = x; }\nfn main() {}\n", &[], "type parameters with such a bound, 'static arguments, a std bound");
+}
+
+#[test]
+fn static_blankets_account_for_all_impls_in_either_order() {
+    let source = r#"
+        trait Only {}
+        impl<T: 'static> Only for T {}
+        trait Early<A> {}
+        impl Early<u16> for u32 {}
+        impl<T: 'static> Early<u8> for T {}
+        trait Late<A> {}
+        impl<T: 'static> Late<u8> for T {}
+        impl<'a> Late<u16> for &'a u32 {}
+        trait Mixed<A> {}
+        impl<T: 'static> Mixed<u8> for T {}
+        impl<T> Mixed<u16> for T {}
+        fn main() {}
+    "#;
+    let a = Session::new(Options { jobs: 1, ..Options::default() }).analyze(source).unwrap();
+    assert_eq!(a.prog.static_blankets.get("Only"), Some(&true));
+    for name in ["Early", "Late", "Mixed"] {
+        assert_eq!(a.prog.static_blankets.get(name), Some(&false), "{name}");
+    }
 }
 
 #[test]
@@ -9921,8 +10194,20 @@ fn part99_returned_borrows_through_overloaded_derefs() {
     // rustc 1.97 at lines 10, 13, 16 and 19); through a reference parameter it does not)
     errors_at("use std::ops::Deref;\npub struct W(u8);\nimpl Deref for W {\n    type Target = u8;\n    fn deref(&self) -> &u8 {\n        &self.0\n    }\n}\npub fn a(w: W) -> &'static u8 {\n    &*w\n}\npub fn b(w: W) -> &'static u8 {\n    return &*w;\n}\npub fn c(w: W) -> Option<&'static u8> {\n    Some(&*w)\n}\npub fn d(w: std::rc::Rc<u8>) -> &'static u8 {\n    &*w\n}\npub fn e<'a>(w: &'a W) -> &'a u8 {\n    &**w\n}\npub fn f(w: W) -> &'static u8 {\n    &(*w)\n}\nfn main() {}\n", &[(10, "function parameter `w` (E0515)"), (13, "function parameter `w` (E0515)"), (16, "function parameter `w` (E0515)"), (19, "function parameter `w` (E0515)"), (25, "function parameter `w` (E0515)")], "derefs");
     // (a temporary Box's content reached through its `as_ref`, and a local Vec's element through `first`, are still
-    // the temporary's and the local's (E0515, rustc 1.97 at lines 3 and 8); through a reference parameter it is not)
-    errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value"), (8, "`v` is dropped")], "owners");
+    // the temporary's and the local's (E0515, rustc 1.101 at lines 3 and 8); through a reference parameter it is not)
+    errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return value referencing temporary value (E0515)"), (8, "`v` is dropped")], "owners");
+}
+
+#[test]
+fn references_to_box_contents_stay_tied_to_the_owner() {
+    let d = check(r#"fn temporary() -> &'static i32 { Box::new(42).as_ref() }
+fn owned(x: Box<u8>) -> &'static u8 { x.as_ref() }
+fn owned_mut(mut x: Box<u8>) -> &'static mut u8 { x.as_mut() }
+fn borrowed(x: &Box<u8>) -> &u8 { x.as_ref() }
+fn borrowed_mut(x: &mut Box<u8>) -> &mut u8 { x.as_mut() }
+fn main() {}"#);
+    assert_eq!(d.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [1, 2, 3], "{d:?}");
+    assert!(d.iter().all(|(_, msg)| msg.contains("E0515")), "{d:?}");
 }
 
 #[test]
@@ -24859,7 +25144,7 @@ fn part228_method_calls_that_no_impl_or_inherent_method_fits() {
         // (g1 p13)
         ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { 1 } }\nfn run() { let a = [1u32, 2]; println!(\"{}\", a.m()); }\n", Some((3, "mismatched types: expected `&[u8]`, found `&[u32]`")), Some((3, "mismatched types: expected `&[u8]`, found `&[u32]`"))),
         // (g1 p14)
-        ("trait M { fn m(&self) -> u32; }\nimpl M for Option<u8> { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", Some(1u32).m()); }\n", Some((3, "mismatched types: expected `&Option<u8>`, found `&Option<u32>`")), Some((3, "mismatched types: expected `&Option<u8>`, found `&Option<u32>`"))),
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Option<u8> { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", Some(1u32).m()); }\n", Some((3, "no method named `m` found for enum `Option<u32>`")), Some((3, "no method named `m` found for enum `Option<u32>`"))),
         // (g1 p15)
         ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 3i64.m()); }\n", Some((3, "no method `m` on type `i64`")), Some((3, "no method `m` on type `i64`"))),
         // (g1 p16)
@@ -26648,6 +26933,38 @@ where
 }
 
 #[test]
+fn option_tuple_keeps_disjoint_input_lifetimes_through_if_let() {
+    let source = r#"struct Reader { byte:u8 }
+impl Reader {
+ fn split<'d>(&mut self,data:&'d [u8])->Option<(Result<&u8,&u8>, &'d [u8])>{
+     Some((Ok(&self.byte),data))
+ }
+}
+fn get(tail:&[u8])->usize{
+ let mut input=tail;
+ if let Some(mut r)= Some(Reader{byte:5}){
+     if let Some((result,rest))=r.split(input) {
+         input=rest;
+         if let Ok(b)=result { println!("{}",b); }
+     }
+ }
+ input.len()
+}
+"#;
+    let local = Some((10, "does not live long enough"));
+    let escapes = Some((12, "cannot return a reference to a local variable"));
+    part118_cases(&[
+        (source, None, None),
+        (&source.replace("Result<&u8,&u8>, &'d [u8]", "&'d [u8], Result<&u8,&u8>")
+            .replace("Ok(&self.byte),data", "data,Ok(&self.byte)").replace("(result,rest)", "(rest,result)"), None, None),
+        (&source.replace("&mut self", "&'d mut self"), local, local),
+        (&source.replace(", &'d [u8])>", ", &[u8])>")
+            .replace(",data))", ",std::slice::from_ref(&self.byte)))"), local, local),
+        (&source.replace("->usize", "->&u8").replace("println!(\"{}\",b);", "return b;").replace("input.len()", "&tail[0]"), escapes, escapes),
+    ]);
+}
+
+#[test]
 fn method_cannot_infer_trait_input_from_associated_output() {
     let source = r#"trait Source { type Value; }
 trait Consume<S: Source> { fn consume(&self, x: &S::Value); }
@@ -26661,6 +26978,110 @@ fn invoke<S: Source>(x: &S::Value) {
         (source, ambiguity, ambiguity),
         (&source.replace("1u8.consume(x)", "<u8 as Consume<S>>::consume(&1, x)"), None, None),
     ]);
+}
+
+#[test]
+fn multiple_paths_to_a_supertrait_do_not_select_an_impl_argument() {
+    let src = r#"
+        trait Consumer<T> { fn width(&self) -> usize; }
+        trait Mid<I>: Consumer<I> {}
+        trait Child<I>: Mid<I> + Consumer<u16> {}
+        struct Sink;
+        impl<T> Consumer<T> for Sink { fn width(&self) -> usize { 0 } }
+        impl<T> Mid<T> for Sink {}
+        impl<T> Child<T> for Sink {}
+        fn report<C: Child<u8>>(arg: C) -> usize { arg.width() }
+        fn main() { let _ = report(Sink); }
+    "#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(_, m)| m.contains("cannot infer") || m.contains("annotations")), "{ds:?}");
+}
+
+#[test]
+fn forwarding_closure_separates_a_label_from_a_generic_result() {
+    let source = r#"fn select<T>(name: &str, value: Option<T>) -> Result<Option<T>, String> {
+    if value.is_some() { Ok(value) } else { Err(format!("{name} missing")) }
+}
+fn pass<'a>(v: &'a str) -> Result<Option<&'a str>, String> {
+    let s = String::from("name");
+    let n = s.as_str();
+    let f = |val| select(n, val);
+    f(Some(v))
+}
+"#;
+    let escape = Some((8, "cannot return a reference to a local variable"));
+    let captured = Some((9, "cannot return a reference to a local variable"));
+    part118_cases(&[
+        (source, None, None),
+        (&source.replace("f(Some(v))", "f(Some(n))"), escape, escape),
+        (&source.replace("let f = |val| select(n, val);", "let val = Some(n);\n    let f = |name| select(name, val);")
+            .replace("f(Some(v))", "f(v)"), captured, captured),
+        (&source.replace("let f =", "let select = |x, _y: Option<&str>| Ok(Some(x)); let f ="), escape, escape),
+    ]);
+}
+
+#[test]
+fn type_id_function_item_requires_static() {
+    let src = "use std::any::TypeId;\nfn id<T>() -> fn() -> TypeId { TypeId::of::<T> }\n";
+    let bound = Some((2, "may not live long enough"));
+    part118_cases(&[
+        (src, bound, bound),
+        (&src.replace("id<T>", "id<T: 'static>"), None, None),
+        (&src.replace("id<T>", "id<'a>").replace("::<T>", "::<&'a u8>"), bound, bound),
+    ]);
+}
+
+#[test]
+fn shared_block_argument_does_not_conflate_inner_and_outer_loans() {
+    let ok = r#"fn choose<'a, T>(_: &T, keep: &'a T) -> &'a T { keep }
+    fn view<F: Fn()->u32 + Copy>(f: &F) -> &dyn Fn()->u32 {
+        let tmp = *f;
+        let value = choose({ &tmp }, f);
+        value
+    }
+    fn main() { let n = 9; let f = move || n; println!("{}", view(&f)()); }"#;
+    assert!(check(ok).is_empty(), "{:?}", check(ok));
+    for (src, code) in [
+        (r#"fn inner<'a>(x: &&'a str) -> &'a str { *x }
+        fn escape() -> &'static str {
+            let s = String::from("local");
+            let r = s.as_str();
+            inner({ &r })
+        }
+        fn main() { println!("{}", escape()); }"#, "E0515"),
+        (r#"fn select<'a, T>(a: &'a T, _: &T) -> &'a T { a }
+        fn escape(x: &u32) -> &u32 { let local = 1; select({ &local }, x) }
+        fn main() { println!("{}", escape(&2)); }"#, "E0515"),
+        (r#"fn use_both(x: &i32, y: &mut i32) { *y = *x; }
+        fn main() { let mut value = 5; use_both({ &value }, &mut value); }"#, "E0502"),
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|(_, m)| m.contains(code)), "{errors:?}");
+    }
+}
+
+#[test]
+fn consuming_a_nested_mutable_capture_releases_its_borrow() {
+    let src = include_str!("acg/nested_parser_capture.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let during = src.replace("p.parse2(3)?;", "let _ = targets.take(); p.parse2(3)?;");
+    let errors = check(&during);
+    assert!(errors.iter().any(|(_, m)| m.contains("borrowed")), "{errors:?}");
+    let twice = src.replace("p.parse2(3)?;", "p.parse2(3)?; p.parse2(4)?;");
+    let errors = check(&twice);
+    assert!(errors.iter().any(|(_, m)| m.contains("moved")), "{errors:?}");
+
+    let owned = r#"fn main() {
+        let mut n = 0;
+        let mut f = move || { n += 1; n };
+        let mut g = move || f();
+        let mut h = g;
+        println!("{} {}", g(), h());
+    }"#;
+    let errors = check(owned);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -27437,8 +27858,356 @@ fn main() { Worker { sizes: Size(1) }.run(&[1]); }"#;
 }
 
 #[test]
+fn a_collected_result_keeps_returned_captures_and_input_loans() {
+    for source in [
+        r#"fn bad(data: &[String]) -> Result<Vec<&String>, ()> {
+            let key = &String::from("key");
+            let out = data.iter().map(|x| {
+                if x.len() > key.len() { return Err(()); }
+                Ok(key)
+            }).collect::<Result<Vec<_>, ()>>()?;
+            Ok(out)
+        }
+        fn main() { let _ = bad(&[String::from("one")]); }"#,
+        r#"fn bad() -> Result<Vec<&'static String>, ()> {
+            let data = [String::from("item")];
+            let key = &String::from("key");
+            let out = data.iter().map(|x| {
+                if x.len() > key.len() { return Err(()); }
+                Ok(x)
+            }).collect::<Result<Vec<_>, ()>>()?;
+            Ok(out)
+        }
+        fn main() { let _ = bad(); }"#,
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|(_, m)| m.contains("E0515") || m.contains("E0597")), "{errors:?}");
+    }
+}
+
+#[test]
+fn borrowed_table_len_checks_the_elements() {
+    let src = include_str!("acg/const_tuple_slice_len.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = src.replace("Feature(0)", "Feature(1 / 0)");
+    assert!(!check(&invalid).is_empty());
+}
+
+#[test]
 fn variance_after_a_concrete_cycle_and_tuple_fields() {
     let src = "struct Link(*const Link);\nstruct Pair<'a>((Link, u32), &'a u32);\nfn narrow<'a, 'b: 'a>(p: Pair<'b>) -> Pair<'a> {\n    p\n}\nfn main() {}\n";
     assert_eq!(check(src), vec![]);
     one_error(&src.replace(", &'a u32", ", *mut &'a u32"), 4);
+}
+
+/// Part 319: an Option's (a Result's) `map` / `and_then` whose callback uses none of the bindings that hold the
+/// receiver's references: its result holds no loan of the receiver, as rustc's (rustls 0.23.49's client/tls13.rs:303,
+/// `kx.hybrid_component().and_then(|(name, _)| config.find_kx_group(name, ..))`, then kx moved into a key share)
+#[test]
+fn an_option_callback_that_skips_the_borrowed_bindings_holds_no_loan_of_the_receiver() {
+    let src = r#"trait Kx { fn hybrid(&self) -> Option<(u16, &[u8])> { None } }
+struct K(Vec<u8>);
+impl Kx for K { fn hybrid(&self) -> Option<(u16, &[u8])> { Some((1, &self.0)) } }
+trait G { fn name(&self) -> u16; }
+struct G1;
+impl G for G1 { fn name(&self) -> u16 { 1 } }
+static G1S: G1 = G1;
+struct Cfg { gs: Vec<&'static dyn G> }
+impl Cfg { fn find(&self, n: u16) -> Option<&'static dyn G> { self.gs.iter().copied().find(|g| g.name() == n) } }
+struct Share { kx: Box<dyn Kx>, c: Option<&'static dyn G> }
+fn f(cfg: &Cfg) -> Vec<Share> {
+    let mut v = vec![];
+    let kx: Box<dyn Kx> = Box::new(K(vec![1]));
+    let c = match kx.hybrid().and_then(|(n, _)| cfg.find(n)) { Some(c) if c.name() > 0 => Some(c), _ => None };
+    v.push(Share { kx, c });
+    v
+}
+fn main() { let cfg = Cfg { gs: vec![&G1S] }; let v = f(&cfg); println!("{}", v.len()); }
+"#;
+    let line = "    let c = match kx.hybrid().and_then(|(n, _)| cfg.find(n)) { Some(c) if c.name() > 0 => Some(c), _ => None };";
+    assert!(src.contains(line));
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for ok in [
+        "    let c = kx.hybrid().map(|(n, _)| cfg.find(n)).flatten();",
+        "    let c = kx.hybrid().and_then(|_| cfg.find(1));",
+        "    let r: Result<(u16, &[u8]), u8> = kx.hybrid().ok_or(0); let c = r.and_then(|(n, _)| cfg.find(n).ok_or(1)).ok();",
+    ] {
+        let ds = check(&src.replace(line, ok));
+        assert!(ds.is_empty(), "{ok}\n{ds:?}");
+    }
+    // (rustc's E0505: the result holds the slice, or a capture that borrows kx)
+    let moved = "let c: Option<&'static dyn G> = None; drop(kx); println!(\"{:?}\", s); let kx: Box<dyn Kx> = Box::new(K(vec![1]));";
+    for bad in [
+        "let s = kx.hybrid().and_then(|(_, s)| Some(s));",
+        "let s = kx.hybrid().map(|(_, s)| s);",
+        "let s2 = kx.hybrid().unwrap().1; let s = kx.hybrid().and_then(|(n, _)| Some((n, s2)));",
+    ] {
+        let ds = check(&src.replace(line, &format!("    {bad} {moved}")));
+        assert!(ds.len() == 1 && ds[0].0 == 14 && ds[0].1.contains("cannot move out of `kx`"), "{bad}\n{ds:?}");
+    }
+}
+
+#[test]
+fn recursive_variance_shares_descendants_across_back_edges() {
+    // Every definition reads the provisional root and the next one.
+    // Restarting each child for its parent's next round grows exponentially.
+    for (pointer, invariant) in [("const", false), ("mut", true)] {
+        let mut source = String::new();
+        for i in 0..28 {
+            let next = (i + 1) % 28;
+            let kind = if next == 0 { pointer } else { "const" };
+            source.push_str(&format!(
+                "struct Link{i}<'a> {{ head: *const Link0<'a>, next: *const Link{next}<'a>, value: *{kind} &'a u8 }}\n"
+            ));
+        }
+        source.push_str("fn shrink<'a, 'b: 'a>(x: Link0<'b>) -> Link0<'a> {\n    x\n}\nfn main() {}\n");
+        if invariant {
+            one_error(&source, 30);
+        } else {
+            assert_eq!(check(&source), vec![]);
+        }
+    }
+}
+
+#[test]
+fn recursive_variance_propagates_through_all_rotated_lifetime_slots() {
+    // Only the first lifetime is used directly. The mutable pointer
+    // forces invariance through more than sixteen substitutions.
+    let names = (0..20).map(|i| format!("'a{i}")).collect::<Vec<_>>();
+    let mut shifted = names.clone();
+    shifted.rotate_left(1);
+    let mut input = vec!["'x"; names.len()];
+    input[19] = "'y";
+    let source = format!(
+        "struct Shift<{}> {{ head: *mut &'a0 u8, next: *const Shift<{}> }}\n\
+         fn shrink<'x, 'y: 'x>(v: Shift<{}>) -> Shift<{}> {{\n    v\n}}\nfn main() {{}}\n",
+        names.join(","), shifted.join(","), input.join(","), vec!["'x"; names.len()].join(",")
+    );
+    one_error(&source, 3);
+}
+
+#[test]
+fn updating_from_a_shared_argument_keeps_explicit_lifetime_constraints() {
+    let src = include_str!("acg/callback_update_argument.rs");
+    assert_eq!(check(src), vec![]);
+    let tied = src.replace("other: &Dwarf<'a>", "other: &'a Dwarf<'a>");
+    assert_ne!(src, tied);
+    assert!(!check(&tied).is_empty());
+}
+
+#[test]
+fn copied_field_callback_cannot_extend_a_borrow_of_the_field() {
+    let src = r#"
+        #[derive(Clone, Copy)]
+        struct Builder<'a>(&'a u32);
+        struct Node<'a>(&'a u32);
+        impl<'a> Builder<'a> { fn get(&self) -> Node<'a> { Node(self.0) } }
+        struct Parser<'a> { ast: Builder<'a>, index: u32 }
+        impl<'a> Parser<'a> {
+            fn advance(&mut self) { self.index += 1; }
+            fn parse(&mut self) -> u32 {
+                let child = true.then(|| self.ast.get());
+                self.advance();
+                *child.unwrap().0
+            }
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    let borrowed = src.replace("-> Node<'a>", "-> Node<'_>");
+    let ds = check(&borrowed);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("borrowed")), "{ds:?}");
+}
+
+#[test]
+fn direct_associated_type_alias_can_repeat_the_trait_method_lifetime_bound() {
+    let src = r#"
+        trait Readable {
+            type Target;
+            fn read(&self) where Self::Target: 'static;
+        }
+        struct Signal<T, U>(T, U);
+        impl<T, U> Readable for Signal<T, U> {
+            type Target = T;
+            fn read(&self) where T: 'static {}
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    assert_eq!(check(&src.replace("Self::Target", "<Self as Readable>::Target")), vec![]);
+    for ty in ["U", "Option<T>", "(T, U)"] {
+        let d = check(&src.replace("type Target = T;", &format!("type Target = {ty};")));
+        assert!(d.len() == 1 && d[0].1.contains("E0276"), "{ty}: {d:?}");
+    }
+}
+
+#[test]
+fn inherited_associated_lifetime_bounds_require_a_matching_projection() {
+    let src = r#"
+        trait Source { type Target; }
+        trait Reader { type Target; }
+        trait Writer: Reader {
+            fn write(&self) where Self::Target: 'static;
+        }
+        struct Wrapper<W>(W);
+        struct Other<W>(W);
+        impl<W: Source> Reader for Other<W> { type Target = W::Target; }
+        impl<W: Source> Reader for Wrapper<W> { type Target = W::Target; }
+        impl<W: Source> Writer for Wrapper<W> {
+            fn write(&self) where W::Target: 'static {}
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    for invalid in [
+        src.replace("Wrapper<W> { type Target = W::Target;", "Wrapper<W> { type Target = u32;"),
+        src.replace("where W::Target: 'static", "where W::Target: 'static + Clone"),
+        src.replace("where W::Target: 'static", "where W: 'static"),
+    ] {
+        let d = check(&invalid);
+        assert!(d.len() == 1 && d[0].1.contains("E0276"), "{d:?}");
+    }
+}
+
+#[test]
+fn forwarding_an_associated_lifetime_bound_keeps_its_projection() {
+    let src = r#"
+        trait Source { type Target; type Other; }
+        trait Reader {
+            type Target;
+            fn read(&self) where Self::Target: 'static;
+        }
+        struct Wrapper<W>(W);
+        impl<W: Source> Reader for Wrapper<W> {
+            type Target = W::Target;
+            fn read(&self) where W::Target: 'static {}
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    for bound in ["W::Other: 'static", "W: 'static", "W::Target: 'static + Clone"] {
+        let d = check(&src.replace("W::Target: 'static", bound));
+        assert!(d.len() == 1 && d[0].1.contains("E0276"), "{bound}: {d:?}");
+    }
+}
+
+#[test]
+fn callback_reborrowing_a_parser_requires_an_output_independent_of_the_receiver() {
+    let src = include_str!("acg/callback_method_output.rs");
+    assert_eq!(check(src), vec![]);
+    let bad = src.replace("-> Node<'a>", "-> Node<'_>").replace("Node(self.input)", "Node(&self.n)");
+    assert_ne!(src, bad);
+    assert!(!check(&bad).is_empty());
+}
+
+#[test]
+fn nested_option_callback_keeps_the_data_borrow_independent_of_the_getter() {
+    let src = include_str!("acg/capture_section_data.rs");
+    assert_eq!(check(src), vec![]);
+    let reborrow = src.replace("-> Option<&'data [u8]>", "-> Option<&[u8]>");
+    let local = src.replace("let object = Object(bytes);", "let local = vec![0, 1]; let object = Object(&local);");
+    for bad in [reborrow, local] {
+        assert_ne!(src, bad);
+        assert!(!check(&bad).is_empty());
+    }
+}
+
+
+/// An impl's constant of a fn pointer type may assume that the impl's types are well formed (`Evil<'a, 'b>` of a `struct
+/// Evil<'a, 'b: 'a>`): a use makes sure that they are
+#[test]
+fn a_use_of_an_impls_constant_has_its_types_well_formed() {
+    let table = "struct Evil<'a, 'b: 'a>(Option<&'a &'b ()>);\ntrait Foo<'a, 'b, T> { const C: fn(&'b u32) -> &'a u32; }\n\
+                 impl<'a, 'b> Foo<'a, 'b, Evil<'a, 'b>> for () { const C: fn(&'b u32) -> &'a u32 = |u| u; }\n\
+                 impl<'a, 'b> Evil<'a, 'b> { const D: fn(&'b u32) -> &'a u32 = |u| u; const N: &'a u32 = &4; }\n";
+    for body in [
+        "<()>::C(b)", "<Evil>::D(b)", "Evil::D(b)", "(Evil::<'a, 'b>::D)(b)", "{ let f = <Evil<'a, 'b>>::D; f(b) }", "{ let f = <() as Foo<'a, 'b, _>>::C; f(b) }",
+    ] {
+        let errors = check(&format!("{table}fn f<'a, 'b>(b: &'b u32) -> &'a u32 {{ {body} }}\nfn main() {{}}\n"));
+        assert!(errors.len() == 1 && errors[0].0 == 5 && errors[0].1.contains("may not live long enough"), "{body} {errors:?}");
+        let errors = check(&format!("{table}fn f<'a, 'b: 'a>(b: &'b u32) -> &'a u32 {{ {body} }}\nfn main() {{ let x = 5; let _ = *f(&x) + *Evil::N; }}\n"));
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+}
+
+/// A call of a method that a type parameter's bound with arguments gives, by its path (`<T as Tr<'r, X>>::m(t)`,
+/// `T::m(t)`): what it takes and gives is as the trait's declaration says for the bound's lifetimes
+#[test]
+fn a_path_call_of_a_bounds_method_has_the_lifetimes_of_the_bound() {
+    let table = "trait Get<'r, X> { fn get(&'r self, x: X) -> &'r u8; }\n";
+    let plain = "trait Get<X> { fn get(&self, x: X) -> &u8; }\n";
+    for (tr, bounds, params, ret, call, ok) in [
+        (table, "'r, T: Get<'r, u8>", "t: &'r T", "&'r u8", "T::get(t, 1)", true),
+        (table, "'r, T: Get<'r, u8>", "t: &'r T", "&'r u8", "<T as Get<'r, u8>>::get(t, 1)", true),
+        (table, "'r, T: Get<'r, u8>", "t: &'r T", "&'r u8", "<T as Get<u8>>::get(t, 1)", true),
+        (table, "'r, X, T: Get<'r, X>", "t: &'r T, x: X", "&'r u8", "<T as Get<'r, X>>::get(t, x)", true),
+        (table, "'r, T: Get<'r, u8>", "t: &T", "u8", "*T::get(t, 1)", false),
+        (table, "'r, T: Get<'r, u8>", "t: &T", "u8", "*<T as Get<'r, u8>>::get(t, 1)", false),
+        (table, "'r, T: Get<'r, u8>", "t: &'r T", "&'static u8", "T::get(t, 1)", false),
+        (table, "'r, 'a, T: Get<'r, u8>", "t: &'a T", "&'a u8", "<T as Get<u8>>::get(t, 1)", false),
+        (plain, "T: Get<u8>", "t: &T", "&u8", "T::get(t, 1)", true),
+        (plain, "X, T: Get<X>", "t: &T, x: X", "&u8", "<T as Get<X>>::get(t, x)", true),
+        (plain, "T: Get<u8>", "t: &T", "&'static u8", "T::get(t, 1)", false),
+        (plain, "X, T: Get<X>", "t: &T, x: X", "&'static u8", "<T as Get<X>>::get(t, x)", false),
+    ] {
+        let src = format!("{tr}fn f<{bounds}>({params}) -> {ret} {{ {call} }}\nfn main() {{}}\n");
+        let errors = check(&src);
+        if ok {
+            assert!(errors.is_empty(), "{src} {errors:?}");
+        } else {
+            assert!(errors.len() == 1 && errors[0].0 == 2 && errors[0].1.contains("may not live long enough"), "{src} {errors:?}");
+        }
+    }
+}
+
+/// A closure in a closure: what the outer one leaves to its caller to relate (its parameters' lifetimes, those of the
+/// function it is in) the inner one leaves to it, and what neither may assume is an error of the inner one
+#[test]
+fn a_closure_in_a_closure_leaves_the_same_lifetimes_to_its_caller() {
+    let table = "fn call<A, R>(a: A, f: impl FnOnce(A) -> R) -> R { f(a) }\nfn hr<R>(f: impl for<'x> FnOnce(&'x u8) -> R) -> R { f(&1) }\nfn stat(_: &'static str) {}\n";
+    for body in [
+        "<'a>(v: &mut &'a u8, w: &'a u8) { call(v, |x| { call(1, |_| { *x = w; }); }); }",
+        "<'a>(v: &mut &'a u8, w: &'a u8) { call(v, |x| { call(1, |_| { call(2, |_| { *x = w; }); }); }); }",
+        "() { call(\"a\", |x| { call(1, |_| stat(x)); }); }",
+        "() { let mut v: Vec<&'static str> = vec![]; call(\"a\", |x| { call(1, |_| v.push(x)); }); }",
+        "<T>(p: T, next: &mut Option<T>) { call(next, |next| { call(1, |_| { *next = Some(p); }); }); }",
+        "<T: ?Sized>(p: std::ptr::NonNull<T>, next: &mut Option<std::ptr::NonNull<T>>) { call(next, |next| { call(1, |_| { *next = Some(p); }); }); }",
+    ] {
+        let errors = check(&format!("{table}pub fn f{body}\nfn main() {{}}\n"));
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    for body in [
+        "(v: &mut &u8) { hr(|x| { call(1, |_| { *v = x; }); }); }",
+        "<'a, 'b>(v: &mut &'a u8, w: &'b u8) { call(1, |_| { call(1, |_| { *v = w; }); }); }",
+        "() { let mut z: Vec<&u8> = vec![]; hr(|x| { call(1, |_| { z.push(x); }); }); }",
+        "<'a, 'b>(v: &mut &'a u8, w: &'b u8, u: &u8) { call(u, |x| { call(1, |_| { let _ = x; *v = w; }); }); }",
+    ] {
+        let errors = check(&format!("{table}pub fn f{body}\nfn main() {{}}\n"));
+        assert!(errors.len() == 1 && errors[0].0 == 4 && errors[0].1.contains("may not live long enough"), "{body} {errors:?}");
+    }
+}
+
+/// `self: Pin<&mut Self>` in an impl for a type of which one argument projects another (`Two<F, F::Output>`): the two have
+/// the lifetimes that they have in every other type
+#[test]
+fn a_pinned_receiver_of_a_type_with_a_projected_argument() {
+    let table = "use std::future::Future;\nuse std::pin::Pin;\npub struct Two<A, B>(A, B);\npub struct Proj<'p, A, B>(&'p mut A, &'p mut B);\n\
+                 impl<A, B> Two<A, B> { fn project<'p>(self: Pin<&'p mut Self>) -> Proj<'p, A, B> { todo!() } }\n\
+                 pub trait Done<I> { type E; fn done<'s>(self: Pin<&'s mut Self>) -> Option<&'s mut I>; }\n";
+    for (item, ok) in [
+        ("impl<F: Future> Two<F, F::Output> { pub fn g(mut self: Pin<&mut Self>) { let _x = self.as_mut().project(); } }", true),
+        ("impl<F: Future, I> Done<I> for Two<F, F::Output> where F::Output: Done<I> { type E = <F::Output as Done<I>>::E; fn done<'s>(mut self: Pin<&'s mut Self>) -> Option<&'s mut I> { let _x = self.as_mut().project(); None } }", true),
+        ("impl<F: Future> Two<F, F::Output> { pub fn g<'s>(self: Pin<&'s mut Self>) -> &'s mut F::Output { self.project().1 } }", true),
+        ("impl<F: Future> Two<F, F::Output> { pub fn g<'s, 'u>(self: Pin<&'s mut Self>, _: &'u u8) -> Pin<&'u mut Self> { self } }", false),
+        ("impl<F: Future> Two<F, F::Output> { pub fn g<'s, 'u>(self: &'s mut Self, _: &'u u8) -> &'u mut F::Output { &mut self.1 } }", false),
+    ] {
+        let errors = check(&format!("{table}{item}\nfn main() {{}}\n"));
+        if ok {
+            assert!(errors.is_empty(), "{item} {errors:?}");
+        } else {
+            assert!(errors.len() == 1 && errors[0].0 == 7 && errors[0].1.contains("may not live long enough"), "{item} {errors:?}");
+        }
+    }
 }

@@ -1,0 +1,1 @@
+24:5: the trait bound `fn(u8) -> u32: Callable<u16>` is not satisfied (for `F`) (E0277)

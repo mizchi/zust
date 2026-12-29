@@ -129,6 +129,17 @@ const CSTRING_PARSE: &str = {CSTRING_PARSE:?};").unwrap();
         // not live without looking its owner up)
         owner_buckets.push(header.and_then(|h| prelude_impl_owner(&src, &h.idents)).map_or(0, prelude_names::name_bucket));
         let (drop_impl, sequence_equality) = (is_drop(it), is_sequence_equality(it));
+        // (of headers only: prelude::iterator_names, is_cmp_trait and op_trait_name)
+        let (is_impl, is_trait) = (matches!(it.kind, lexer::ItemKind::ImplHeader), matches!(it.kind, lexer::ItemKind::TraitHeader));
+        let words_of = || it.idents.iter().map(|&(a, b)| &src[a as usize..b as usize]);
+        let iterator_names = words_of().filter(|_| is_impl || is_trait).fold(0u8, |m, w| match w {
+            "Iterator" | "IntoIter" => m | 1,
+            "DoubleEndedIterator" if is_impl => m | 2,
+            "ExactSizeIterator" if is_impl => m | 4,
+            _ => m,
+        });
+        let cmp_trait = is_trait && words_of().any(|w| matches!(w, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"));
+        let op_trait = words_of().filter(|_| is_trait).find(|w| prelude_names::OP_TRAITS.contains(w));
         let kind = match it.kind {
             lexer::ItemKind::Normal => "ItemKind::Normal".into(),
             lexer::ItemKind::ImplHeader => "ItemKind::ImplHeader".into(),
@@ -147,7 +158,7 @@ const CSTRING_PARSE: &str = {CSTRING_PARSE:?};").unwrap();
         // Use two u64 literals for the self-host.
         write!(
             out,
-            "(PItem {{ start: {}, end: {}, line: {}, kind: {kind}, owner: {owner:?}, trait_gate: {trait_gate:?}, impl_gate: {impl_gate:?}, drop_impl: {drop_impl}, sequence_equality: {sequence_equality}, more_than_name: {more_than_name}, hash: ({high}u64 as u128) << 64 | {low}u64 as u128, idents: &[",
+            "(PItem {{ start: {}, end: {}, line: {}, kind: {kind}, owner: {owner:?}, trait_gate: {trait_gate:?}, impl_gate: {impl_gate:?}, drop_impl: {drop_impl}, sequence_equality: {sequence_equality}, more_than_name: {more_than_name}, iterator_names: {iterator_names}, cmp_trait: {cmp_trait}, op_trait: {op_trait:?}, hash: ({high}u64 as u128) << 64 | {low}u64 as u128, idents: &[",
             it.start, it.end, it.line,
         ).unwrap();
         for (x, y) in &it.idents {
@@ -166,6 +177,7 @@ const CSTRING_PARSE: &str = {CSTRING_PARSE:?};").unwrap();
         }
     }
     out.push_str("];\n");
+    write_helpers(&mut out, &lookup_names);
     write_lookup_names(&mut out, lookup_names);
     // (the names the prelude gives a struct / enum / trait / union: prelude::rename_user_collisions)
     out.push_str("pub static PRELUDE_TYPE_NAMES: &[&str] = &[\n");
@@ -189,6 +201,31 @@ const CSTRING_PARSE: &str = {CSTRING_PARSE:?};").unwrap();
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("prelude_source.rs.in"), src).unwrap();
     std::fs::write(out_dir.join("prelude_items.rs"), out).unwrap();
+}
+
+/// PRELUDE_HELPERS: the `__exr_str_<m>` / `__exr_char_<m>` helpers by the first letter of the method name m
+/// (prelude::helpers_of_method). `trim_matches_fn` is the version taking a closure pattern: looked up by the method name
+/// `trim_matches`. So is `rsplit_char`, taking a char pattern by value.
+fn write_helpers(out: &mut String, names: &[&str]) {
+    let mut letters = vec![Vec::<(&str, Vec<&str>)>::new(); 26];
+    for name in names {
+        let Some(m) = name.strip_prefix("__exr_str_").or_else(|| name.strip_prefix("__exr_char_")).filter(|m| !m.is_empty()) else { continue };
+        let m = m.strip_suffix("_fn").or_else(|| m.strip_suffix("_char")).unwrap_or(m);
+        let Some(letter) = letters.get_mut(usize::from(m.as_bytes()[0].wrapping_sub(b'a'))) else { panic!("the helper {name}") };
+        match letter.iter_mut().find(|(n, _)| *n == m) {
+            Some((_, helpers)) => helpers.push(name),
+            None => letter.push((m, vec![name])),
+        }
+    }
+    out.push_str("static PRELUDE_HELPERS: &[&[(&str, &[&str])]] = &[\n");
+    for letter in &letters {
+        out.push_str("&[");
+        for (m, helpers) in letter {
+            write!(out, "({m:?}, &{helpers:?}),").unwrap();
+        }
+        out.push_str("],\n");
+    }
+    out.push_str("];\n");
 }
 
 /// Store the identifiers that selection will add when it includes this item.

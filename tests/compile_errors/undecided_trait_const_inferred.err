@@ -1,1 +1,1 @@
-7:26: type annotations needed: more impls than one of the trait give the constant (E0283)
+7:26: type annotations needed: `S` has more than one constant `SIZE` of a trait (E0283)

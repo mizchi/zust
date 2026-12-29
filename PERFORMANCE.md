@@ -1,6 +1,6 @@
 # Performance
 
-The KPIs were measured <!-- measured -->2026-12-26, 9bf84e8<!-- /measured --> by CI on each push to main (bench.yml runs
+The KPIs were measured <!-- measured -->2026-12-29, c19a983<!-- /measured --> by CI on each push to main (bench.yml runs
 `bench/ci_bench.py`, then `scripts/update_readme.py` writes them here and their summary in the
 [README](README.md#speed)). Times come from shared GitHub Actions runners and vary by about ±20%; the instruction
 counts (valgrind) do not. How to measure a change yourself: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -13,19 +13,19 @@ In parentheses: the instruction count (valgrind), which does not vary with the r
 <!-- auto:kpi -->
 | KPI | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 93 ms | 318 ms |
-| no-op build | 1.2 ms (0.5 M) | 1.0 ms (0.5 M) |
-| build after editing one function | 6.9 ms (161.4 M) | 10.1 ms (3.8 M) |
-| `check` | 1 ms (791.2 M) | 1 ms (3943.2 M) |
-| build cache on disk | 66.6 KiB | 284.2 KiB |
+| cold build | 46 ms | 127 ms |
+| no-op build | 0.6 ms (0.7 M) | 0.6 ms (0.3 M) |
+| build after editing one function | 1.4 ms (0.9 M) | 3.4 ms (1.8 M) |
+| `check` | 1 ms (0.6 M) | 1 ms (1.8 M) |
+| build cache on disk | 64.5 KiB | 282.1 KiB |
 | binary | 325.5 KiB | 1559.8 KiB |
-| cold build peak RSS | 47.6 MiB | 98.3 MiB |
+| cold build peak RSS | 48.0 MiB | 91.7 MiB |
 
 | zust-analyzer (zustc's own sources) | |
 |---|---:|
-| p50: definition, hover, completion, references, rename | 0.68 ms / 0.86 ms / 2.20 ms / 62.84 ms / 2.35 ms |
-| startup until indexed | 265 ms |
-| peak RSS | 406.8 MiB |
+| p50: definition, hover, completion, references, rename | 0.13 ms / 0.39 ms / 0.52 ms / 0.28 ms / 0.15 ms |
+| startup until indexed | 149 ms |
+| peak RSS | 400.7 MiB |
 <!-- /auto:kpi -->
 
 Every change is also measured on its own with `python3 bench/kpi_track.py`, so that small increases that add up stay
@@ -34,9 +34,11 @@ reference (Σ). The [benchmark history](https://mizchi.github.io/zust/benchmarks
 
 The dashboard measures repeated commands. A successful standalone `check` can reuse validated body summaries in
 `$XDG_CACHE_HOME/zust/check` (default `~/.cache/zust/check`, 256 slots). Use `--no-cache` to measure a full check.
-The build cache size above measures the `.cache` file. Large standalone builds can also store the prepared source and
-item boundaries in `<output>.front` (about 3 MiB for gen5000). A decimal initializer edit in an unchanged function
-structure can reuse that split. The crates edit changes a plain print literal. Native development builds can update
+The build cache size above measures the `.cache` file. To measure total disk use, include all output sidecars.
+Large standalone builds can save the prepared source and item boundaries in `<output>.front`, the program in
+`.prog`, and data for editing function bodies and integer literals in `.bodies` and `.literals`. The body cache
+can recover an unchanged source prefix from the edited input after verifying the full original source.
+A decimal initializer edit in an unchanged function structure can reuse the item split. The crates edit changes a plain print literal. Native development builds can update
 its private object data using `.messages` metadata and relink. Changes to formatting, other code or dependencies
 still go through the compiler.
 
@@ -68,6 +70,184 @@ valgrind --tool=cachegrind --cachegrind-out-file="$work/counts" "$compiler" "$wo
 
 The dashboard uses the standard release build in `target/release`. Its measurements include that build's startup costs.
 
+### Building with profile-guided optimization
+
+On an x86-64 GNU/Linux host, build all three tools from one checkout with the same
+Rust toolchain and a locked training application.
+
+```sh
+rustup component add llvm-tools-preview
+rustup target add x86_64-unknown-linux-musl
+python3 scripts/build_profiled.py --static-cli
+export PATH="$PWD/target/profiled/bin:$PATH"
+```
+
+The script instruments the compiler, package manager and language server. It builds
+a small catalog application with native proc macros, rebuilds it after an edit,
+checks the output and exercises standalone Rust programs and editor queries. LLVM
+merges the resulting counters for a second release build. The script keeps the
+training project and its caches separate from existing projects. It can also run
+with `--offline` once Cargo has downloaded the locked dependencies.
+
+`--static-cli` selects a non-PIE, statically linked musl `zustc` for short-lived invocations.
+The profiled GNU builds of `zago` and `zust-analyzer` include their compiler libraries.
+Omit the flag to build all three executables with the GNU profile. The published
+tools go in `target/profiled/bin` by default. `--output DIR` puts them in `DIR/bin`.
+
+To compare these executables using the dashboard's standard paths, use a clean
+worktree of the same commit. The benchmark commands below need the usual
+dependencies, including Cachegrind, and may fetch the real-world fixtures.
+
+```bash
+work=$(mktemp -d)
+git worktree add --detach "$work/tree" HEAD
+mkdir -p "$work/tree/target/release"
+cp target/profiled/bin/{zustc,zago,zust-analyzer} "$work/tree/target/release/"
+(
+    cd "$work/tree"
+    unset CARGO_TARGET_DIR ZAGO
+    mkdir -p out
+    python3 bench/rustc_ratio.py measure --reps 5 --out "$work/ratios.json"
+    python3 bench/kpi_track.py profiled --dry-run \
+        --only gen5000,traits,crates,patterns,lsp,line-edits,rw-errors,rw-derive,rw-async,rw-service
+)
+git worktree remove "$work/tree"
+```
+
+Keep the build variant, CPU allocation and baseline commit with each result.
+Compare instruction counts and disk usage separately from elapsed times.
+
+The [local dashboard snapshot](site/dashboard/profiled.json) from 2026-12-28
+compares the `--static-cli` build of [4067d52d0](https://github.com/mizchi/zust/commit/4067d52d0466ff415e986a230dae6eccf9887bff)
+with a standard release of `39b8953a0`. Both ran on a Ryzen 7 7700 with
+Rust 1.101.0 and Valgrind 3.22.0. All 29 metrics improved at least fivefold
+against this baseline. The smallest factor was 5.716× for a traits build after adding a line
+(270.575 million instructions down to 47.339 million). The service app edit
+went from 6,535.849 million instructions to 285.889 million. The LSP session
+went from 4.4465 billion to 0.5195 billion, and the gen5000 cache shrank
+from 2015.0 to 282.1 KiB.
+Counts include process startup and reflect the change in CLI linkage.
+Both measurements used the benchmark scripts from `1cc0ba84d` and the
+same four cores with both hardware threads enabled.
+
+The [CI history](bench/kpi_log.md) uses standard releases. At `4067d52d0`,
+20 of the 23 measurements with a baseline at `39b8953a0` improved at least fivefold.
+The other three were the gen5000 no-op build (1.14×), the cratebench no-op builds
+(1.11×) and the cratebench app edits (3.37×). Six line-edit measurements were added
+later. The optimized comparison includes fresh runs of those six workloads
+on both revisions.
+For the three builds after inserting a line, the local static CLI used
+62.547, 47.339 and 44.812 million instructions for gen5000, traits and patterns.
+The standard release on CI used 61.398, 44.722 and 42.333 million respectively.
+The two series use different hosts and linkages.
+
+The profiled zago built all 300 crates in the local survey from an empty
+artifact store with both proc macros and build scripts restricted to zustc.
+The [rustc comparison](site/compare/data/rustc_ratio.json) uses the
+standard release on CI. Each application has just one cold sample per
+tool. For example, earlier local runs on `15fc684dd` reached 147 of 147
+paths in isolation and 144 of 147 during a competing build.
+
+To refresh the local table, run the same `kpi_track.py` command above twice
+in the same benchmark worktree. Use the three standard release binaries from
+the baseline checkout first, then the three optimized binaries. Use the same
+CPU allocation, Cachegrind version and `ZUST_KPI_WORK` path for both runs.
+Save the outputs as `baseline.log` and `optimized.log`. From the repository root,
+supply the measured commits, date and host details. The command below uses
+the metadata from this run.
+
+```sh
+python3 scripts/retro/profiled.py --date 2026-12-28 \
+    --env 'Ryzen 7 7700 · Rust 1.101.0 · Valgrind 3.22.0' \
+    --baseline 39b8953a0 baseline.log --optimized 4067d52d0 optimized.log \
+    > profiled.json && mv profiled.json site/dashboard/
+```
+
+### Building similarity-rs
+
+The [application snapshot](site/dashboard/similarity.json) compares Cargo with
+a profiled zago on the same WSL2 host. Each round builds the
+[pinned CLI](https://github.com/mizchi/similarity/commit/8fa7879ac88e80f2c98c00e331f8ad19aa1a33bc)
+offline from fresh source, target and tool cache directories. The registry
+and OS page cache stay warm. The harness alternates which tool runs first.
+It checks all 25 build scripts and 8 proc macros for native compilation,
+checks for unexpected rebuilds and compares the CLI output after each edit.
+
+Use a local checkout of `mizchi/similarity` containing the pinned revision.
+Fetch its locked dependencies there before timing. From the zust worktree
+used to build the profiled tools, run the following commands on Linux.
+Set the environment description to match the host and build you used.
+
+```sh
+taskset -c 0-3,8-11 python3 bench/similarity_bench.py /path/to/similarity \
+    --jobs 4 --reps 6 --zago target/profiled/bin/zago --json samples.json
+jq --arg commit "$(git rev-parse HEAD)" --arg date "$(date -u +%F)" \
+    --arg env 'Ryzen 7 7700 · Rust 1.101.0 · PGO zago' \
+    '{date: $date, commit: $commit, env: $env} + .' samples.json \
+    > similarity.json && mv similarity.json site/dashboard/
+```
+
+The table shows medians of six paired runs. No other benchmarks ran
+at the same time. Starting with this snapshot, both tools record the
+first repeat after a cold build separately, as in the Dioxus benchmark.
+Cargo took a median of 80.85 ms on that repeat and rebuilt code in 0 of
+6 runs. zago took 21.35 ms and rebuilt code in 0 of 6 runs. Each no-change
+measurement uses the median of the next three builds. The benchmark
+fails if any of those three builds recompiles code.
+
+At [4067d52d0](https://github.com/mizchi/zust/commit/4067d52d0466ff415e986a230dae6eccf9887bff)
+zago matched or beat Cargo on 5 of 5 steps. Both tools ran with
+four jobs on a Ryzen 7 7700.
+
+| similarity-rs step | Cargo (ms) | zago (ms) | Cargo / zago |
+| --- | ---: | ---: | ---: |
+| Cold build | 14,457.67 | 13,900.12 | 1.04× |
+| No change | 79.30 | 20.80 | 3.81× |
+| Message edit | 419.35 | 89.40 | 4.69× |
+| Threshold edit | 427.08 | 373.45 | 1.14× |
+| Undo | 419.33 | 79.90 | 5.25× |
+
+### Building the Dioxus counter
+
+The [Dioxus snapshot](site/dashboard/dioxus.json) measures a native release
+build of the [0.7.10 counter](cratebench/ui/apps/dioxus) with the web
+feature enabled. The harness replaces the browser launch with a headless
+VirtualDom render and compares its output with Cargo after each step.
+The timings cover builds only. They exclude rendering, browser startup,
+WebAssembly generation and JavaScript bindings.
+
+Each of the six alternating pairs starts with fresh sources, target
+directories and tool caches. The registry and OS page cache stay warm.
+The first repeat after the cold build took a median of 135.25 ms with
+Cargo and 32.12 ms with zago. Cargo rebuilt code in 1 of 6 repeats,
+zago in 0 of 6. The no-change measurement takes the median of the next
+three builds, all without recompilation. All 25 build scripts and 20 proc
+macros used zustc.
+
+Fetch the fixture's locked dependencies first, then use the same
+profiled tools and CPU allocation as for similarity-rs.
+
+```sh
+taskset -c 0-3,8-11 python3 bench/dioxus_bench.py \
+    --jobs 4 --reps 6 --zago target/profiled/bin/zago --json samples.json
+jq --arg commit "$(git rev-parse HEAD)" --arg date "$(date -u +%F)" \
+    --arg env 'Ryzen 7 7700 · Rust 1.101.0 · PGO zago' \
+    '{date: $date, commit: $commit, env: $env} + .' samples.json \
+    > dioxus.json && mv dioxus.json site/dashboard/
+```
+
+At [4067d52d0](https://github.com/mizchi/zust/commit/4067d52d0466ff415e986a230dae6eccf9887bff)
+zago matched or beat Cargo on 3 of 5 steps. Both tools ran with
+four jobs on a Ryzen 7 7700.
+
+| Dioxus counter step | Cargo (ms) | zago (ms) | Cargo / zago |
+| --- | ---: | ---: | ---: |
+| Cold build | 21,089.44 | 35,503.49 | 0.59× |
+| No change | 127.11 | 31.78 | 4.00× |
+| Label edit | 356.82 | 116.21 | 3.07× |
+| Initial value edit | 355.62 | 562.77 | 0.63× |
+| Undo | 351.96 | 85.45 | 4.12× |
+
 ## Against rustc, every week (real crates and apps included)
 
 The KPIs hold zustc to its own past. The `rustc ratio` workflow (`.github/workflows/rustc-ratio.yml`, weekly) holds it
@@ -80,38 +260,42 @@ of the development loop on real code, zago against cargo:
 - `bench/realworld.py`: apps on crates.io (errors, derive, async, service, and the service as a workspace with a library
   and a proc-macro crate of its own).
 
-The edits: the body of a plain or a generic function, a new public function, a comment, a function's signature with its
-calls, a struct's field, the app's `main`, a type error and the build that fixes it, `check` and `test` after an edit;
-on the apps also a function in another module (built, checked, and with a type error), `check` after a build, a rename
-across files, a derive added, a dependency's feature turned on and off, build and test after each other with a
-dev-dependency's feature, the workspace's own proc-macro, and its library built alone.
-The workflow's summary counts the paths where zustc is ahead.
+The [live dashboard](https://mizchi.github.io/zust/compare/) shows the most recent measurements.
+The [run on 2026-12-28](https://github.com/mizchi/zust/actions/runs/52208763098) measured the standard release of
+[`4067d52d`](https://github.com/mizchi/zust/commit/4067d52d) against rustc 1.101.0.
+The runner had 4 logical CPUs on an Intel Xeon Platinum 8573C. The generated program and repeated edits
+use medians of 3 runs. Each application has one cold build per tool.
 
-Measured 2026-12-10 in a 4-core container (rustc 1.100.1, ld.lld; medians of 3). **zustc is ahead on 45 of 100
-paths.** cargo / zago, above 1 zustc is ahead:
+**zustc and zago matched or beat rustc and Cargo on 147 of 147 timed paths.**
+Each ratio divides rustc or Cargo time by zustc or zago time. The lowest ratio was the
+async cold build at 1.052× (4,565.6 ms for zago and 4,804.7 ms for Cargo).
+Small margins can change on shared runners.
 
-| | cold | no-op | body | generic | sig | field | app | error | fix | check | test |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| base64 (8k lines) | 3.4x | 1.8x | 2.5x | 2.8x | 2.7x | 3.1x | 1.9x | 2.0x | 5.0x | 1.6x | 2.3x |
-| hashbrown (23k lines) | 1.4x | 1.9x | 1.1x | 1.3x | 1.5x | 1.5x | **0.70x** | **0.91x** | 2.9x | **0.30x** | 1.1x |
-| rand (10k lines) | **0.89x** | 2.2x | **0.87x** | **0.96x** | **0.99x** | **0.86x** | **0.50x** | **0.42x** | 2.1x | **0.13x** | **0.86x** |
-| syn (50k lines) | **0.89x** | 2.7x | **0.43x** | **0.45x** | **0.50x** | **0.58x** | **0.44x** | **0.21x** | **0.62x** | **0.20x** | **0.56x** |
-| errors (4 crates) | **0.85x** | 2.1x | | | | 2.0x | 2.2x | 1.2x | 14x | **0.71x** | **0.76x** |
-| derive (serde) | **0.63x** | 3.4x | | | | **0.56x** | **0.51x** | **0.23x** | 7.9x | **0.04x** | **0.28x** |
-| async (tokio) | **0.36x** | 2.6x | | | | **0.21x** | **0.09x** | **0.04x** | **0.61x** | **0.01x** | **0.06x** |
-| service (26 crates) | **0.24x** | 2.4x | | | | **0.17x** | **0.06x** | **0.03x** | **0.79x** | **0.01x** | **0.06x** |
+The [regression check](bench/rustc_ratio.py) passed. It uses a minimum
+of 10 ms for zago in the denominator when checking historical floors.
+The table and dashboard use the measured times.
 
-Generated code: gen1000 (one file, rustc `-Cincremental`) cold 4.1x, no-op 23x, edit 9.5x; 56 crates, 50 of them
-generated (`bench/deps_bench.py`) cold 2.2x, no-op 5.2x, an edit 2.1-14x.
+| Scenario | Paths | Cold | No-op | Edit app | Enable feature | Disable feature | Check | Test |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| gen1000 | 3 | 10.67× | 230.31× | — | — | — | — | — |
+| deps | 5 | 1.64× | 21.00× | 5.09× | — | — | — | — |
+| base64 | 14 | 2.95× | 9.51× | 4.58× | — | — | 5.02× | 7.12× |
+| hashbrown | 14 | 1.69× | 11.28× | 9.07× | — | — | 3.57× | 4.58× |
+| rand | 14 | 1.10× | 12.26× | 5.41× | — | — | 3.82× | 5.22× |
+| syn | 14 | 1.30× | 11.37× | 4.12× | — | — | 4.13× | 7.00× |
+| async | 11 | 1.05× | 13.48× | 9.48× | — | — | 7.54× | 1.28× |
+| derive | 16 | 1.08× | 11.20× | 16.81× | 4.69× | 4.78× | 36.16× | 2.70× |
+| errors | 11 | 1.27× | 11.40× | 13.98× | — | — | 13.87× | 4.77× |
+| service | 21 | 1.11× | 14.52× | 8.12× | 4.11× | 4.02× | 9.62× | 2.69× |
+| workspace | 24 | 1.06× | 14.68× | 6.55× | 3.69× | 3.68× | 4.43× | 2.32× |
 
-Where zustc is behind ([the report](docs/reports/2026-12-10-01-dev-loop-bench.md)):
+The path count includes all measured operations in each scenario. The table shows selected operations.
+A dash means the scenario does not exercise that operation. The [published data](site/compare/data/rustc_ratio.json)
+also covers generic and non-generic body changes, signature and field edits, type errors and fixes, renames,
+derive additions, build and test transitions, and changes to the workspace's own proc macro.
 
-- `zago check` checks every crate again: its cache lives only in a Session's memory.
-- A build with a type error costs nearly what an edit build does; cargo stops at the crate with the error.
-- An edit of an app re-reads each library it depends on to hash its interface (`interface_hash`: lexing, flattening
-  modules, expanding macros), which is most of that build.
-
-The floors keep these from falling further while they are worked on.
+The [December 10 development-loop report](docs/reports/2026-12-10-01-dev-loop-bench.md) documents the earlier
+100-path suite and the bottlenecks it exposed.
 
 ## Against rustc, relax and rust-analyzer (snapshots)
 

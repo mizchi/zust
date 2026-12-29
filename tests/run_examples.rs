@@ -47,6 +47,49 @@ fn private_dir(prefix: &str) -> PrivateDir {
     panic!("no new directory under {}", base.display());
 }
 
+// A generic callback and a qualified call both have to select an impl using
+// the entire Self type. A different Result instantiation has its own method.
+#[test]
+fn qualified_result_chooses_between_concrete_and_blanket_impls() {
+    let dir = private_dir("zust_blanket_result");
+    let source = dir.join("main.rs");
+    let binary = dir.join("main");
+    std::fs::write(&source, r#"
+trait Deliver<Marker, Out = ()>: Sized { fn deliver(self) -> Out; }
+impl<T> Deliver<(), T> for T { fn deliver(self) -> T { self } }
+impl Deliver<()> for Result<(), u8> {
+    fn deliver(self) { assert_eq!(self, Err(7)); }
+}
+// The shared name makes the generic call require a trait lookup.
+struct Other;
+impl Other { fn deliver(self) {} }
+
+struct Hook<A, R>(Box<dyn FnMut(A) -> R>);
+impl<A: 'static, R: 'static> Hook<A, R> {
+    fn new<T: Deliver<M, R>, M>(mut f: impl FnMut(A) -> T + 'static) -> Self {
+        Hook(Box::new(move |x: A| f(x).deliver()))
+    }
+}
+fn main() {
+    let mut echo: Hook<u32, Result<u32, u16>> = Hook::new(|x| Ok::<u32, u16>(x));
+    let mut consume: Hook<u8, ()> = Hook::new(|x| Err::<(), u8>(x));
+    assert_eq!((echo.0)(42).unwrap(), 42);
+    (consume.0)(7);
+    let v = <Result<u32, u16> as Deliver<(), Result<u32, u16>>>::deliver(Ok::<u32, u16>(11));
+    assert_eq!(v.unwrap(), 11);
+    <Result<(), u8> as Deliver<()>>::deliver(Err::<(), u8>(7));
+    let other = <Result<(), u8> as Deliver<(), Result<(), u8>>>::deliver(Err::<(), u8>(9));
+    assert_eq!(other.unwrap_err(), 9);
+    Other.deliver();
+}
+"#).unwrap();
+    let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+        .arg(&source).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    let run = std::process::Command::new(&binary).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
 #[test]
 fn panic_any_reports_string_and_opaque_payloads() {
     let dir = private_dir("zust_panic_any");

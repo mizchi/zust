@@ -59,7 +59,7 @@ impl Cx<'_> {
         let accepts_refs = matches!(bname.as_str(), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque") && self.prog.method(sid, "__extend_ref").is_some();
         // (other collections and String: make the argument an iterator, then go to the prelude's extend)
         let other = matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String" | "VecDeque" | "LinkedList")
-            && self.prog.method(sid, "extend").is_some();
+            && self.prog.std_method(sid, "extend").is_some();
         if !accepts_refs && !other {
             return Ok(None);
         }
@@ -71,10 +71,12 @@ impl Cx<'_> {
         let arg = &margs[0];
         let at = self.peek(arg);
         let move_array = matches!(at, Some(Ty::Array(e, _)) if self.needs_drop(*e) || !self.prog.implements(*e, "Copy"));
+        let iterator = |cx: &Self, t| cx.is_iterator_ty(t)
+            || matches!(t, Ty::Ref(true, inner) if cx.is_iterator_ty(*inner));
         let paren = |e: &Expr| Expr::Paren(Box::new(e.clone()));
         let iter_e: Option<Expr> = match at {
             None => None,
-            Some(t) if self.is_iterator_ty(t) => None,
+            Some(t) if iterator(self, t) => None,
             Some(Ty::Ref(_, Ty::Array(..))) if matches!(strip_paren(arg), Expr::Ref(..)) => {
                 Some(mcall(path_expr("__exr_arr"), "iter", vec![]))
             }
@@ -98,6 +100,7 @@ impl Cx<'_> {
             Some(_) => Some(mcall(paren(arg), "into_iter", vec![])),
         };
         let iter_e: Option<&'static Expr> = iter_e.map(|e| self.keep_expr(e));
+        if let (Some(e), Some(t)) = (iter_e, at) { self.keep_to_std(e, t); }
         self.scopes.push(vec![]);
         // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
         let array = match (at, strip_paren(arg)) {
@@ -134,7 +137,7 @@ impl Cx<'_> {
         }
         // (an argument whose type the inference did not know, syn's `self.messages.extend(another.messages)`: once
         // lowered, a collection's `into_iter()` (a reference's `iter()`), as for a known one)
-        if at.is_none() && iter_e.is_none() && !self.is_iterator_ty(t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
+        if at.is_none() && iter_e.is_none() && !iterator(self, t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
             self.bind("__exr_ext0".into(), t, v);
             let m = match t {
                 Ty::Ref(true, _) => "iter_mut",
@@ -142,12 +145,21 @@ impl Cx<'_> {
                 _ => "into_iter",
             };
             let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
+            self.keep_to_std(e, t);
             let (v2, t2) = self.expr(e, None)?;
             v = v2;
             t = t2;
         }
         let item = self.prog.assoc_of(t, "Item");
-        let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);
+        // Extend matches the iterator's item type. Only Extend<&T>
+        // copies items, and it needs T: Copy.
+        let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(false, i)) if *i == elem);
+        if accepts_refs && matches!(t, Ty::Ref(true, _)) && let Some(actual) = item
+            && actual != elem && !(by_ref && self.prog.implements(elem, "Copy"))
+            && [elem, actual].into_iter().all(|a| !self.prog.has_param(a) && !has_hole(self.prog, a) && !self.prog.names_placeholder(a, 0))
+        {
+            return err(SP, format!("the trait bound `{}: Extend<{}>` is not satisfied (E0277)", self.prog.tn(rt), self.prog.tn(actual)));
+        }
         // (a map's key and value: its first two arguments, before a HashMap's hasher)
         let pair_refs = matches!(bname.as_str(), "HashMap" | "BTreeMap") && matches!(item, Some(Ty::Struct(pair))
             if self.prog.is_tuple(pair) && matches!(self.prog.structs[pair as usize].args.as_slice(), [Ty::Ref(false, k), Ty::Ref(false, v)]
@@ -589,6 +601,8 @@ impl Cx<'_> {
             return Ok(None);
         }
         let receiver_ty = self.peek(receiver);
+        // (a call that names std's Clone is not of the type's own `clone`)
+        let names_clone = self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == "clone" && tr == "Clone") && !self.prog.user_traits.contains("Clone");
         // A derived Clone takes &S before autoderef can reach S::clone(self).
         let derived_first = receiver_ty.is_some_and(|ty| self.prog.derived_clone_first(ty));
         // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
@@ -617,7 +631,17 @@ impl Cx<'_> {
             // (neither when a trait of the program gives S a `clone` (a default fn of `impl Duplicate for S {}`): that is
             // the method called)
             // (a method: an associated `fn clone() -> S` is not called by `r.clone()`)
-            let user_clone = |sid: u32| self.prog.trait_clone_fns && self.prog.default_method(sid, "clone").is_some_and(|d| self.prog.sigs[d as usize].has_self);
+            // (nor by one that names Clone, or where the trait has no impl for S or is not in scope)
+            let user_clone = |sid: u32| self.prog.trait_clone_fns && !names_clone
+                && self.prog.applicable_self_default_method(sid, "clone")
+                    .is_some_and(|d| self.explicit_trait.is_some() || !self.user_code || !self.struct_trait_out_of_scope(d, sid, "clone"));
+            if let Ty::Box(inner @ Ty::Struct(sid)) = pt
+                && self.prog.lacks_clone_trait(*inner)
+                && self.prog.std_method(*sid, "clone").is_some()
+                && self.prog.boxed_clone_impl(pt).is_none()
+            {
+                return Ok(None);
+            }
             // A box can use Clone only when its payload supports it. Leave
             // user-defined methods to ordinary trait and autoderef lookup.
             if let Ty::Box(payload) = pt
@@ -658,7 +682,7 @@ impl Cx<'_> {
             // bounds an argument does not meet (`Bar<NotClone>`), or a type of the program's with no clone)
             if let (Ty::Struct(sid), true) = (pt, self.user_code) {
                 let b = self.prog.base_of(sid);
-                if self.not_clone(pt, 0) && self.prog.method(sid, "deref").is_none() && self.prog.method(b, "deref").is_none() && !user_clone(sid) {
+                if self.not_clone(pt, 0) && self.prog.std_method(sid, "deref").is_none() && self.prog.std_method(b, "deref").is_none() && !user_clone(sid) {
                     if let Some(m) = closure_err(sid) {
                         return err(SP, m);
                     }
@@ -723,7 +747,7 @@ impl Cx<'_> {
                 t = *i;
             }
             if let Ty::Struct(sid) = t {
-                if !derived_first && (self.prog.method(sid, "clone").is_some() || user_clone(sid)) {
+                if !derived_first && (self.called_method(sid, "clone").is_some() || user_clone(sid)) {
                     return Ok(None);
                 }
             }
@@ -744,7 +768,7 @@ impl Cx<'_> {
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)
         if let Ty::Struct(sid) = t {
-            if !derived_first && let Some(id) = self.prog.clone_method(sid) {
+            if !derived_first && let Some(id) = self.called_method(sid, "clone").map(|id| self.prog.clone_impl_for(sid, id)) {
                 for source in sources {
                     self.bk.src(source);
                 }
@@ -759,7 +783,8 @@ impl Cx<'_> {
                 self.bk.src(source);
             }
         }
-        if !self.needs_drop(t) {
+        // (a type that needs no drop but has a hand-written Clone in it is cloned by it, as derive(Clone) calls it)
+        if self.clone_trivial(t, 0) {
             if t.is_agg() {
                 // An aggregate value is represented by its address. The clone needs its
                 // own storage so a mutable borrow of it cannot write to the original.
@@ -843,7 +868,11 @@ impl Cx<'_> {
             return Ok(());
         }
         let explicit = match t {
-            Ty::Struct(sid) => self.prog.clone_method(sid),
+            // Cloning a field uses its Clone implementation. An
+            // inherent method of the same name can return another type.
+            Ty::Struct(sid) if self.prog.derived.get(&self.prog.base_of(sid))
+                .is_some_and(|traits| traits.iter().any(|name| name == "Clone")) => None,
+            Ty::Struct(sid) => self.prog.std_method(sid, "clone").map(|id| self.prog.clone_impl_for(sid, id)),
             Ty::Box(_) => self.prog.boxed_clone_impl(t),
             _ => None,
         };
@@ -994,7 +1023,7 @@ impl Cx<'_> {
         }
         match t {
             Ty::Struct(sid) => {
-                if self.prog.method(sid, "clone").is_some() {
+                if self.prog.std_method(sid, "clone").is_some() {
                     return false;
                 }
                 let sd = &self.prog.structs[sid as usize];
@@ -1178,6 +1207,8 @@ impl Cx<'_> {
                     let from_exp = || {
                         exp.filter(|&e| {
                             self.prog.aliases.contains_key(x.as_str())
+                                || (x == "Cow" && self.prog.struct_index.get(x.as_str())
+                                    .and_then(|&sid| self.prog.specialized_cow_variant(sid, Some(e))).is_some())
                                 || matches!(e, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == *x)
                                 // (`huff: Box::default()` / `let b: Box<S> = Box::default();` (miniz_oxide))
                                 || (x == "Box" && matches!(e, Ty::Box(_)))
@@ -1310,11 +1341,13 @@ impl Cx<'_> {
             let key = format!("{bname}::{}default", "__ref_".repeat(refs));
             // (of std's several, `impl<T: Default> Default for Rc<T>` beside `impl Default for Rc<str>`: the one whose
             // bounds hold for t)
+            // (never the type's own `default`, or another trait's)
+            let std = |c: &u32| self.prog.may_be_std_method(*c, "default");
             let id = match self.prog.overloads.get(&key) {
-                Some(group) if group.len() > 1 && refs == 0 => group.iter().copied().find(|&c| self.prog.impl_bounds_hold(c, t)),
+                Some(group) if group.len() > 1 && refs == 0 => group.iter().copied().filter(std).find(|&c| self.prog.impl_bounds_hold(c, t)),
                 _ => None,
             };
-            if let Some(id) = id.or_else(|| self.prog.index.get(&key).copied()) {
+            if let Some(id) = id.or_else(|| self.prog.index.get(&key).copied().filter(std)) {
                 let sig0 = self.prog.sigs[id as usize].clone();
                 let (fid, sig) = if sig0.is_generic() {
                     let mut sol = vec![None; sig0.generics.len()];
@@ -1330,6 +1363,36 @@ impl Cx<'_> {
                     let call = self.call_abi(f, &sig, &[]);
                     if let Some(&v) = self.b.inst_results(call).first() {
                         self.b.ins().store(mf(), v, dst, 0);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        // (the program's impl for a Box of its own object or type, `impl Default for Box<dyn Shape>`: its `default`, not
+        // a Box of the contents' default)
+        if let Ty::Box(_) = t {
+            let own = self.prog.overloads.get("Box::default").cloned().unwrap_or_default().into_iter()
+                .chain(self.prog.index.get("Box::default").copied())
+                .find(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    // (its impl of Default, not another trait's `default`, `impl Other for Box<dyn Shape>`)
+                    (sig.trait_of.as_deref() == Some("Default") || sig.impl_trait.as_deref() == Some("Default"))
+                        && sig.self_ty == Some(t) && !sig.is_generic() && sig.params.is_empty() && sig.ret == t
+                });
+            if let Some(id) = own {
+                let sig = self.prog.sigs[id as usize].clone();
+                let f = self.fref(id, &sig);
+                if is_sret(&sig) {
+                    self.call_abi(f, &sig, &[dst]);
+                } else {
+                    let call = self.call_abi(f, &sig, &[]);
+                    let results = self.b.inst_results(call).to_vec();
+                    match results.as_slice() {
+                        [v] => {
+                            self.b.ins().store(mf(), *v, dst, 0);
+                        }
+                        [data, meta] => self.store_fat_parts(dst, *data, *meta),
+                        _ => {}
                     }
                 }
                 return Ok(());
@@ -1367,6 +1430,13 @@ impl Cx<'_> {
                 // (zeros are the variant of discriminant 0, but not in an Option whose None is a niche's value: zeros
                 // are a Some there)
                 let sd = &self.prog.structs[sid as usize];
+                // Cow::default() is Owned(B::Owned::default()). A zeroed
+                // Borrowed variant would contain an invalid reference.
+                if let Some((vi, owned, offset)) = self.cow_owned_field(sid) {
+                    self.store_tag(dst, sid, vi);
+                    let field = self.addr_plus(dst, offset);
+                    return self.default_into(field, owned);
+                }
                 let vi = self.prog.structs[self.prog.base_of(sid) as usize].default_variant
                     .or_else(|| sd.niche.and_then(|_| sd.variants.iter().position(|v| v.discr == 0)));
                 if let Some(vi) = vi {
@@ -1408,74 +1478,11 @@ impl Cx<'_> {
         {
             return err(path.pos, "multiple applicable items in scope (E0034)");
         }
-        if self.user_code && let Expr::Path(q, path) = p && (q.is_some() || path.segs.len() >= 2) && self.undecided_const_impl(q.as_deref(), path) {
-            return err(path.pos, "type annotations needed: more impls than one of the trait give the constant (E0283)");
-        }
+        self.check_const_path(p)?;
         let saved = std::mem::replace(&mut self.const_initializer, true);
         let r = self.const_value_in(p, ci, hint);
         self.const_initializer = saved;
         r
-    }
-
-    /// Whether impls of a trait for other trait arguments (`impl Len<()> for u16`, `impl Len<i32> for u16`) give the type
-    /// a path names one constant each, and the path does not say which (`u16::SIZE`, `<u16 as Len<_>>::SIZE`). Not where
-    /// the constant's type names the arguments: the type expected chooses (pick_const). Nor of an alias of a projection,
-    /// whose bounds name the impl (`type Bits: Select<(Self, A)>`, pick_const_of_path)
-    fn undecided_const_impl(&self, q: Option<&crate::parse::Ty>, path: &crate::parse::Path) -> bool {
-        let (Some(member), tr) = (path.segs.last(), path.segs.len().checked_sub(2).map(|k| &path.segs[k]).filter(|_| q.is_some())) else { return false };
-        // (the trait's arguments the path writes: none where it names no trait)
-        let written = match tr {
-            None => vec![],
-            Some(tr) if tr.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(crate::parse::Ty::Infer))) => {
-                tr.args.iter().filter(|a| !matches!(a, crate::parse::GArg::Lifetime(_) | crate::parse::GArg::Bind(..))).map(|a| match a {
-                    crate::parse::GArg::Ty(crate::parse::Ty::Infer) => None,
-                    crate::parse::GArg::Ty(t) => self.parse_ty(t).ok(),
-                    _ => None,
-                }).collect()
-            }
-            Some(_) => return false,
-        };
-        let candidates = self.prog.const_by_last.get(&member.name).map_or(&[][..], Vec::as_slice);
-        let mut traits = candidates.iter().filter_map(|&ci| {
-            let constant = &self.prog.consts[ci as usize];
-            let (owner, _) = constant.name.rsplit_once("::")?;
-            // (the trait's declaration of it, or those of its impls for one type, whose types are one)
-            let name = if self.prog.impl_targs.contains_key(owner) { owner } else {
-                let group = &self.prog.const_groups[*self.prog.const_group.get(&ci)? as usize];
-                self.prog.trait_of_const_impl(ci).filter(|_| group.iter().all(|&c| self.prog.consts[c as usize].ty == constant.ty))?
-            };
-            let several = self.prog.impl_targs.get(name).is_some_and(|impls| impls.len() > 1);
-            (several && tr.is_none_or(|tr| tr.name == name) && !self.prog.has_param(constant.ty)).then_some(name)
-        }).peekable();
-        if traits.peek().is_none() {
-            return false;
-        }
-        let owner = match q {
-            Some(q) => self.parse_ty(q).ok(),
-            None if self.alias_projection_bounds(&path.segs[0]).is_some() => None,
-            None if path.segs[0].name == "Self" || self.env.params.iter().any(|(name, _)| *name == path.segs[0].name) => None,
-            None => self.prog.path_self(path, &self.env),
-        };
-        let Some(owner) = owner.filter(|&t| !self.prog.has_param(t)) else { return false };
-        // (a constant of the type's own goes first)
-        let own = self.prog.const_index.get(&format!("{}::{}", self.ty_key(owner), member.name)).copied();
-        traits.any(|name| {
-            let of_trait = |ci: u32| self.prog.trait_of_const_impl(ci) == Some(name)
-                || self.prog.const_index.get(&format!("{} as {name}::{}", self.ty_key(owner), member.name)) == Some(&ci);
-            if tr.is_none() && (own.is_some_and(|ci| !of_trait(ci)) || self.prog.prim_assoc_const(owner, &member.name).is_some()
-                || Self::float_inherent_const(owner, &member.name).is_some())
-            {
-                return false;
-            }
-            let bounds = self.prog.impl_targ_bounds.get(name);
-            let fitting = self.prog.impl_targs[name].iter().enumerate().filter(|(k, (subject, arguments, n))| {
-                let mut solved = vec![None; *n];
-                crate::traits::mtch(self.prog, *subject, owner, &mut solved, false, 0)
-                    && bounds.and_then(|b| b.get(*k)).is_some_and(|b| b.iter().all(Vec::is_empty))
-                    && written.iter().zip(arguments).all(|(w, &a)| w.is_none_or(|w| crate::traits::mtch(self.prog, a, w, &mut solved, false, 0)))
-            });
-            fitting.count() > 1
-        })
     }
 
     /// A generic associated constant's instance at a use: the self type the use names (`Holder::<u8>::C`, or the one
@@ -1573,7 +1580,13 @@ impl Cx<'_> {
         }
         let prog = self.prog;
         let c = &prog.consts[ci as usize];
-        let (mut t, src) = (c.ty, c.expr.clone());
+        let (mut t, mut src) = (c.ty, c.expr.clone());
+        // (of a trait with parameters: the constant of the impl for these arguments, or the trait's default for them)
+        let of_trait = self.trait_const_at(p).filter(|of_trait| of_trait.index == ci);
+        if let Some(of_trait) = &of_trait {
+            t = of_trait.value_ty.unwrap_or(t);
+            src = prog.trait_const_source(of_trait);
+        }
         if matches!(t, Ty::Fn(_)) && prog.has_param(t)
             && c.name.rsplit_once("::").is_some_and(|(tr, _)| prog.trait_decls.contains(tr))
         {
@@ -1586,7 +1599,7 @@ impl Cx<'_> {
         if !prog.const_regions.is_empty() { self.rg_const_regions(p, ci, t); }
         if matches!(t, Ty::Ref(false, Ty::Struct(_) | Ty::Dyn(_)))
             && !has_hole(prog, t) && !prog.has_param(t)
-            && !prog.const_generics.contains_key(&ci)
+            && !prog.const_generics.contains_key(&ci) && of_trait.is_none()
             && let Ok(data) = crate::ast_consteval::eval_promoted_src(prog, &src, t)
         {
             // Loading a shared constant reference must keep its pointee out of the stack frame.
@@ -1597,8 +1610,8 @@ impl Cx<'_> {
         }
         // Integer consts are folded (`u8::MAX.ilog10() as usize + 1` is not computed at every use). The evaluation is typed, so `!` is also
         // at the type's width (`!0u8` is 255). Out-of-range results (u128 bit patterns) and expressions that cannot be evaluated are computed at run time
-        if t.is_int() && !prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params) {
-            match prog.const_int(&c.name, 0) {
+        if t.is_int() && (of_trait.is_some() || !prog.const_generics.get(&ci).is_some_and(|decl| decl.init_uses_params)) {
+            match of_trait.as_ref().map_or_else(|| prog.const_int(&c.name, 0), |of_trait| prog.trait_const_int(of_trait, 0).map(|(value, _)| value)) {
                 Ok(v) => {
                     let (lo, hi) = (crate::program::prim_assoc_const(t, "MIN").unwrap_or(0), crate::program::prim_assoc_const(t, "MAX").unwrap_or(0));
                     let in_range = if t == Ty::U128 { v >= 0 } else { lo <= v && v <= hi };
@@ -1608,7 +1621,12 @@ impl Cx<'_> {
                 }
                 // (an overflow is the constant's error at compile time, as rustc's E0080: not a wrap or a panic at run
                 // time)
-                Err(e) if crate::program::const_eval_err(&e) => return Err(format!("{}:1: in constant `{}`: {e}", SP.line, c.name)),
+                // (a trait's default, or an impl's for its parameters, has a value for each type: only a build needs it)
+                Err(e) if crate::program::const_eval_err(&e)
+                    && !(self.inl.check_only && of_trait.as_ref().is_some_and(|of_trait| prog.trait_const_is_generic(of_trait))) =>
+                {
+                    return Err(format!("{}:1: in constant `{}`: {e}", SP.line, c.name));
+                }
                 Err(_) => {}
             }
         }
@@ -1649,7 +1667,10 @@ impl Cx<'_> {
             Expr::Path(None, path) => prog.path_self(path, &this.env),
             _ => None,
         };
-        let inst = self.generic_const_inst(p, ci, hint);
+        let inst = match of_trait {
+            Some(of_trait) => Some((of_trait.self_ty, Some(t), of_trait.params)),
+            None => self.generic_const_inst(p, ci, hint),
+        };
         // Different instances of a generic associated constant can refer to each other without forming a cycle.
         thread_local! {
             static EVALUATING: std::cell::RefCell<Vec<(u32, Option<Ty>, Vec<Ty>)>> = const { std::cell::RefCell::new(Vec::new()) };

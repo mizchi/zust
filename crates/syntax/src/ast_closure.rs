@@ -328,7 +328,8 @@ fn each_child(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-fn block_exprs(b: &Block, f: &mut dyn FnMut(&Expr)) {
+/// Visit a block's expressions in the same order as the children of Expr::Block.
+pub fn block_exprs(b: &Block, f: &mut dyn FnMut(&Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let(_, _, init, els, ..) => {
@@ -2069,6 +2070,7 @@ pub enum CaptureBorrow {
     MutableArgument(usize),
     ValueArgument(usize),
     Comparison,
+    EagerCallback,
     Callee,
     /// A nested closure (the expression asked about), whose uses count as the outer closure's own: one the outer
     /// closure's result cannot hold
@@ -2212,6 +2214,20 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
             for operand in [left, right] {
                 if !is_path(operand, n, fs) { value_walk(operand, n, fs, by_value, short_borrow, ok, seen, d + 1); }
             }
+        }
+        // A nested callback may escape with its captures. Only walk a
+        // callback consumed by a known eager adapter, keeping the same
+        // checks on which borrows its body can return.
+        Expr::MethodCall(receiver, method, _, args, _) if matches!(method.as_str(), "map" | "and_then")
+            && let [Expr::Closure(_, params, _, body, _)] = args.as_slice()
+            && !params.iter().any(|(pat, _)| pat_binds_name(pat, n))
+            && !binds_name(body, n, 0) && !let_ref_of(body, n, fs, 0)
+            && short_borrow(e, CaptureBorrow::EagerCallback) =>
+        {
+            value_walk(receiver, n, fs, by_value, short_borrow, ok, seen, d + 1);
+            value_walk(body, n, fs, false, &|call, mode| {
+                matches!(mode, CaptureBorrow::Receiver) && short_borrow(call, mode)
+            }, ok, seen, d + 1);
         }
         // A comparison closure may itself escape. Only look through a
         // call known to consume it and yield a boolean.
@@ -2547,6 +2563,33 @@ pub fn each_child_pub(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     each_child(e, f)
 }
 
+/// Whether the body of the closure c calls a method of, or reads a field of, one of its parameters that is a plain
+/// binding with no type written (`|x| x.count_ones()`, `|v| v.0`): rustc needs that parameter's type when it checks
+/// the body, so one that only a later coercion gives it (to an object of a trait the program implements for
+/// callables) is rustc's E0282
+pub fn probes_untyped_param(c: &Expr) -> bool {
+    fn probes(e: &Expr, names: &[&str]) -> bool {
+        if let Expr::MethodCall(r, ..) | Expr::Field(r, ..) = e {
+            let mut r = r.as_ref();
+            while let Expr::Paren(x) = r {
+                r = x;
+            }
+            if let Expr::Path(None, p) = r && let [seg] = p.segs.as_slice() && names.contains(&seg.name.as_str()) {
+                return true;
+            }
+        }
+        let mut found = false;
+        each_child(e, &mut |x| found = found || probes(x, names));
+        found
+    }
+    let Expr::Closure(_, params, _, body, _) = c else { return false };
+    let names: Vec<&str> = params.iter().filter_map(|(p, t)| match p {
+        Pat::Ident(_, _, name, None) if t.is_none() => Some(name.as_str()),
+        _ => None,
+    }).collect();
+    !names.is_empty() && probes(body, &names)
+}
+
 fn assign_base(e: &Expr) -> Option<String> {
     match e {
         Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => Some(p.segs[0].name.clone()),
@@ -2610,6 +2653,14 @@ pub fn expr_hash(e: &Expr) -> u64 {
     let mut h = EHash { h: 0xcbf2_9ce4_8422_2325, memo: false };
     let mut m = crate::fxhash::FxMap::default();
     h.expr_in(e, &mut m);
+    h.h
+}
+
+/// The hash of a block, as expr_hash's of an expression
+pub fn block_hash(b: &Block) -> u64 {
+    let mut h = EHash { h: 0xcbf2_9ce4_8422_2325, memo: false };
+    let mut m = crate::fxhash::FxMap::default();
+    h.block(b, &mut m);
     h.h
 }
 

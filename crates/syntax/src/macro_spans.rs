@@ -72,6 +72,23 @@ mod tests {
         assert_eq!((spans.proc_location(14), spans.occurrence(10)), (None, Some((5, 1))));
     }
 
+    #[test]
+    fn uniform_input_checks_interior_boundaries() {
+        let mut spans = MacroSpans::new(2021);
+        let root = spans.root;
+        let nested: TokenOrigin = spans.expansion(2024, true).into();
+        let captured = TokenOrigin { context: nested.context, metavariable: Some(root.context) };
+        spans.push_origin(3, nested);
+        spans.push_origin(6, captured);
+        spans.push_origin(8, root);
+        assert_eq!(spans.uniform_origin(0, 2), Some(root));
+        assert_eq!(spans.uniform_origin(3, 5), Some(nested));
+        assert_eq!(spans.uniform_origin(3, 6), None);
+        assert_eq!(spans.uniform_origin(0, 9), None);
+        assert_eq!(spans.uniform_origin(6, 7), Some(captured));
+        assert_eq!(spans.uniform_origin(8, 9), Some(root));
+    }
+
     /// A range's key does not follow its place in the source nor the expansions numbered before it, only the origins
     /// of its own text (a fn's cache key: an edit before a dependency's fn leaves its key as it was)
     #[test]
@@ -264,13 +281,16 @@ fn rewrite_locations(locations: &mut Locations, edits: &[(usize, usize, usize)])
     *locations = rewritten_locations(locations, edits);
 }
 
-/// rewrite_locations, into a new list
+/// rewrite_locations, into a new list. Text put in the place of a token (a name changed) is at the token's place
 fn rewritten_locations(locations: &[(usize, u32, u32)], edits: &[(usize, usize, usize)]) -> Locations {
     let mut out = Vec::with_capacity(locations.len());
     let (mut index, mut old, mut new) = (0, 0, 0);
     for &(start, end, len) in edits {
         let stop = index + locations[index..].partition_point(|&(at, _, _)| at < start);
         out.extend(locations[index..stop].iter().map(|&(at, line, col)| (new + at - old, line, col)));
+        if len > 0 && start < end && let Some(&(_, line, col)) = locations.get(stop).filter(|l| l.0 == start) {
+            out.push((new + start - old, line, col));
+        }
         index = stop + locations[stop..].partition_point(|&(at, _, _)| at < end);
         new += start - old + len;
         old = end;
@@ -752,6 +772,17 @@ impl MacroSpans {
     pub(crate) fn at(&self, offset: usize) -> TokenOrigin {
         let end = self.changes.partition_point(|&(at, _)| at <= offset);
         end.checked_sub(1).map_or(self.root, |i| self.changes[i].1)
+    }
+
+    /// The origin at every offset from start through end, if the input
+    /// contains no context boundary. Equal endpoint origins alone are
+    /// insufficient when a nested expansion starts and finishes inside.
+    pub(crate) fn uniform_origin(&self, start: usize, end: usize) -> Option<TokenOrigin> {
+        let i = self.changes.partition_point(|&(at, _)| at <= start);
+        if self.changes.get(i).is_some_and(|&(at, _)| at <= end) {
+            return None;
+        }
+        Some(i.checked_sub(1).map_or(self.root, |j| self.changes[j].1))
     }
 
     pub fn truncate(&mut self, end: usize) {

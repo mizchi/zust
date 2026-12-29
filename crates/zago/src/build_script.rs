@@ -113,11 +113,16 @@ pub struct Runner<'a> {
     pub out: PathBuf,
     pub release: bool,
     pub compiler: Compiler,
+    /// The build's worker policy, also for host libraries and build.rs.
+    pub(crate) script_workers: Option<&'a crate::compile::BuildOpts>,
     pub jobs: Option<usize>,
     pub verbose: bool,
     /// the target directory: not part of a package's files, also when it is inside the package
     skip: PathBuf,
     done: BTreeMap<Node, Option<Output>>,
+    running: BTreeMap<Node, std::thread::JoinHandle<R<Output>>>,
+    /// A successful script workspace for each build dependency in this run.
+    script_libs: BTreeMap<Node, PathBuf>,
     /// the files of OUT_DIRs by content
     contents: std::cell::RefCell<Contents>,
     /// rustc's host libraries: what each was built from (`host_libs_rustc`), which its dependents' names hash
@@ -134,11 +139,87 @@ impl<'a> Runner<'a> {
     pub fn new(g: &'a Graph, r: &'a Resolved, target: &'a Target, host: &'a Target, out: PathBuf, release: bool, compiler: Compiler, jobs: Option<usize>, verbose: bool) -> Self {
         let skip = crate::compile::target_dir(g);
         let contents = std::cell::RefCell::new(Contents::new(out.join("build").join("content-hashes")));
-        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
+        Runner { g, r, target, host, out, release, compiler, script_workers: None, jobs, verbose, skip, done: BTreeMap::new(), running: BTreeMap::new(), script_libs: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
+    }
+
+    /// Start scripts with build dependencies early on a cold target.
+    /// Compile small host graphs first so scripts can execute while the
+    /// scheduler compiles the largest graph in the last available slot.
+    fn cold_script_order(&self, order: &[Node], jobs: usize) -> Vec<Node> {
+        let mut scripts: Vec<_> = order.iter().copied().filter(|n| self.g.pkgs[n.0].m.build.is_some()).collect();
+        let mut ranked: Vec<_> = scripts.iter().map(|&n| (n, self.host_closure(n).len())).collect();
+        ranked.sort_by_key(|&(_, size)| (size == 0, size));
+        let with_deps = ranked.partition_point(|&(_, size)| size != 0);
+        if with_deps > jobs && ranked[jobs - 1].1 < ranked[with_deps - 1].1 {
+            ranked[jobs - 1..with_deps].rotate_right(1);
+        }
+        // Each dependency inherits its earliest consumer's priority.
+        // Preserve dependency order within a priority so run() never
+        // has to start a later script synchronously to get its metadata.
+        let mut priority: BTreeMap<_, _> = ranked.iter().enumerate().map(|(i, &(n, _))| (n, i)).collect();
+        for &n in order.iter().rev() {
+            if let Some(&rank) = priority.get(&n) {
+                for (_, dep) in self.edges(n, DepKind::Normal) {
+                    priority.entry(dep).and_modify(|r| *r = rank.min(*r)).or_insert(rank);
+                }
+            }
+        }
+        scripts.sort_by_key(|n| priority[n]);
+        scripts
+    }
+
+    /// Start independent build scripts while the next script is being
+    /// compiled. Recursive requests for normal or host dependencies use
+    /// run(), which waits for their metadata before returning.
+    pub fn prebuild_scripts(&mut self, order: &[Node]) -> R<()> {
+        if self.jobs == Some(1) || order.iter().filter(|n| self.g.pkgs[n.0].m.build.is_some()).nth(1).is_none() {
+            return Ok(());
+        }
+        let jobs = self.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)).max(1);
+        let cold;
+        let order = if self.compiler != Compiler::Rustc && !self.out.join("build").exists() {
+            cold = self.cold_script_order(order, jobs);
+            cold.as_slice()
+        } else {
+            order
+        };
+        let (completed, ready) = std::sync::mpsc::channel();
+        let mut result = (|| {
+            for &node in order {
+                if self.g.pkgs[node.0].m.build.is_none() || self.done.contains_key(&node) {
+                    continue;
+                }
+                // Refill a slot as soon as any script finishes. A
+                // dependency may have already joined a reported task.
+                while self.running.len() >= jobs {
+                    let n = ready.recv().map_err(|_| "build script channel closed")?;
+                    if self.running.contains_key(&n) {
+                        self.run(n)?;
+                    }
+                }
+                self.run_inner(node, Some(&completed))?;
+            }
+            Ok(())
+        })();
+        // Join on failure too. No process may keep modifying OUT_DIR
+        // after this build has returned to its caller.
+        while let Some(&n) = self.running.keys().next() {
+            result = result.and(self.run(n).map(|_| ()));
+        }
+        result
     }
 
     /// The output of the build script of node n (None: the package has none). Its dependencies' scripts run first
     pub fn run(&mut self, n: Node) -> R<Option<Output>> {
+        self.run_inner(n, None)
+    }
+
+    fn run_inner(&mut self, n: Node, completed: Option<&std::sync::mpsc::Sender<Node>>) -> R<Option<Output>> {
+        if let Some(task) = self.running.remove(&n) {
+            let output = task.join().map_err(|_| "build script worker panicked")??;
+            self.done.insert(n, Some(output.clone()));
+            return Ok(Some(output));
+        }
         if let Some(o) = self.done.get(&n) {
             return Ok(o.clone());
         }
@@ -168,7 +249,7 @@ impl<'a> Runner<'a> {
         mkdir(&out_dir)?;
         // (one zago process at a time builds, runs and keeps a script's result: another one sharing the target
         //  directory waits, so a run's OUT_DIR and its stamp stay together)
-        let _lock = lock_dir(&dir)?;
+        let lock = lock_dir(&dir)?;
         // A local build script also scans its package tree.
         if g.pkgs[n.0].source.is_none() {
             crate::fresh::stop();
@@ -233,30 +314,58 @@ impl<'a> Runner<'a> {
         if self.verbose {
             eprintln!("     Running build script of `{} v{}`", pk.name, pk.version);
         }
-        let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "RUSTC") {
-            *v = rustc();
+        // The worker owns the lock until both OUT_DIR and the stamp
+        // are complete. It needs no further action by the scheduler to
+        // release it, even if another invocation is waiting for the lock.
+        let skip = self.skip.clone();
+        let package = pk.clone();
+        let execute = move || -> R<Output> {
+            let _lock = lock;
+            let pk = &package;
+            let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "RUSTC") {
+                *v = rustc();
+            }
+            let res = Command::new(&exe).current_dir(&pk.dir).envs(env.iter().map(|(k, v)| (k, v))).output().map_err(|e| format!("{}: {e}", exe.display()))?;
+            let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
+            let _ = std::fs::write(dir.join("stderr"), &res.stderr);
+            if !res.status.success() {
+                return Err(format!(
+                    "failed to run the build script of `{} v{}` ({})\n--- stdout\n{}\n--- stderr\n{}",
+                    pk.name,
+                    pk.version,
+                    res.status,
+                    tail(&stdout),
+                    tail(&String::from_utf8_lossy(&res.stderr))
+                ));
+            }
+            let o = parse(&stdout, pk, &out_dir, true)?;
+            // (kept only when what it depends on did not change while it ran; written whole, then renamed into place, so
+            //  two zago processes never leave one run's stdout beside the other's stamp)
+            if let Some(stamp) = stamp_text(&stdout, &exe_fp, &env_fp, &pk.dir, &skip, start) {
+                let tmp = dir.join(format!("run.{}", std::process::id()));
+                zust_core::fsw::replace(&tmp, &run_path, format!("{stamp}{RUN_SEP}{stdout}")).map_err(|e| format!("{}: {e}", run_path.display()))?;
+            }
+            Ok(o)
+        };
+        if let Some(completed) = completed {
+            // Wake the scheduler on a panic too. Joining the task
+            // reports the script's result or the panic as usual.
+            struct Completion(std::sync::mpsc::Sender<Node>, Node);
+            impl Drop for Completion {
+                fn drop(&mut self) {
+                    let _ = self.0.send(self.1);
+                }
+            }
+            let notify = Completion(completed.clone(), n);
+            let task = std::thread::Builder::new().spawn(move || {
+                let _notify = notify;
+                execute()
+            }).map_err(|e| format!("starting build script: {e}"))?;
+            self.running.insert(n, task);
+            return Ok(None);
         }
-        let res = Command::new(&exe).current_dir(&pk.dir).envs(env.iter().map(|(k, v)| (k, v))).output().map_err(|e| format!("{}: {e}", exe.display()))?;
-        let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
-        let _ = std::fs::write(dir.join("stderr"), &res.stderr);
-        if !res.status.success() {
-            return Err(format!(
-                "failed to run the build script of `{} v{}` ({})\n--- stdout\n{}\n--- stderr\n{}",
-                pk.name,
-                pk.version,
-                res.status,
-                tail(&stdout),
-                tail(&String::from_utf8_lossy(&res.stderr))
-            ));
-        }
-        let o = parse(&stdout, pk, &out_dir, true)?;
-        // (kept only when what it depends on did not change while it ran; written whole, then renamed into place, so
-        //  two zago processes never leave one run's stdout beside the other's stamp)
-        if let Some(stamp) = stamp_text(&stdout, &exe_fp, &env_fp, &pk.dir, &self.skip, start) {
-            let tmp = dir.join(format!("run.{}", std::process::id()));
-            zust_core::fsw::replace(&tmp, &run_path, format!("{stamp}{RUN_SEP}{stdout}")).map_err(|e| format!("{}: {e}", run_path.display()))?;
-        }
+        let o = execute()?;
         self.done.insert(n, Some(o.clone()));
         Ok(Some(o))
     }
@@ -409,18 +518,38 @@ impl<'a> Runner<'a> {
         })
     }
 
-    fn compile_zustc(&self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
+    fn compile_zustc(&mut self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
+        // The full closure above still fingerprints every source. A
+        // worker links its own dependencies, so do not also expose those
+        // as ordinary libraries in the script workspace.
+        let direct;
+        let closure = if closure.iter().any(|m| self.g.pkgs[m.0].m.is_proc_macro()) {
+            let roots = self.edges(n, DepKind::Build).into_iter().map(|(_, dep)| dep);
+            direct = self.normal_closure_until(roots, |m| self.g.pkgs[m.0].m.is_proc_macro());
+            direct.as_slice()
+        } else {
+            closure
+        };
+        let mut workers = BTreeMap::new();
         let mut crates: Vec<CrateSpec> = vec![];
         for &m in closure {
             let p = &self.g.pkgs[m.0].m;
             let lib = p.lib.as_ref().ok_or_else(|| format!("`{}` has no library", p.name))?;
-            if lib.is_proc_macro() {
-                return Err(format!("its build-dependency `{}` is a proc-macro crate", p.name));
-            }
             if crates.iter().any(|c| c.name == lib.name) {
                 return Err(format!("two versions of `{}` among its build-dependencies", p.name));
             }
-            crates.push(self.library_spec(m, outs.get(&m).and_then(Option::as_ref))?);
+            let mut spec = self.library_spec(m, outs.get(&m).and_then(Option::as_ref))?;
+            if lib.is_proc_macro() {
+                let options = self.script_workers.ok_or_else(|| format!("its build-dependency `{}` is a proc-macro crate", p.name))?;
+                let artifact = crate::compile::build_proc_macro_worker(self, options, m, &mut workers, None, &[])
+                    .map_err(|e| format!("build-dependency `{}`: {e}", p.name))?;
+                spec.root = artifact.path().with_file_name("stub.rs");
+                spec.display = spec.root.display().to_string();
+                spec.deps.clear();
+                spec.aliases.clear();
+                spec.proc_macro = Some(artifact);
+            }
+            crates.push(spec);
         }
         let pk = &self.g.pkgs[n.0].m;
         let (deps, aliases) = self.zustc_deps(n, DepKind::Build);
@@ -450,11 +579,24 @@ impl<'a> Runner<'a> {
         // As for the main build, keep Cranelift available for SIMD.
         let mut opts = Options { backend: crate::compile::native_backend(), prefer_minclif: !self.release, ..Options::default() };
         if let Some(j) = self.jobs {
-            opts.jobs = j;
+            opts.jobs = j.saturating_sub(self.running.len()).max(1);
+        }
+        // The same host library (for example cc) can be used by many
+        // scripts. A new script workspace can start with its sibling's
+        // objects. Session still verifies every fingerprint as usual.
+        if !self.script_libs.is_empty() && !zd.exists() && std::fs::create_dir(&zd).is_ok() {
+            for (node, spec) in closure.iter().zip(&crates) {
+                if let Some(previous) = self.script_libs.get(node) {
+                    crate::compile::seed_library(previous, &zd, &spec.name);
+                }
+            }
         }
         crate::fresh::workspace(&zd, &crates);
         if !Session::new(opts).build_workspace(&crates, &zd)?.from_stamp {
             crate::fresh::stop();
+        }
+        for &node in closure {
+            self.script_libs.entry(node).or_insert_with(|| zd.clone());
         }
         Ok(zd.join("build-script-build"))
     }
@@ -464,13 +606,15 @@ impl<'a> Runner<'a> {
     pub(crate) fn proc_macro_worker_specs(&mut self, pm: Node) -> R<Vec<(Node, CrateSpec)>> {
         let mut crates: Vec<(Node, CrateSpec)> = vec![];
         let inputs = self.normal_closure_until([pm], |node| node != pm && self.g.pkgs[node.0].m.is_proc_macro());
+        let mut duplicates = false;
         for node in inputs {
             let package = &self.g.pkgs[node.0].m;
             let output = self.run(node)?;
             let mut spec = self.library_spec(node, output.as_ref())?;
-            if spec.name == "proc_macro" || spec.aliases.iter().any(|(alias, _)| alias == "proc_macro") || crates.iter().any(|(_, c)| c.name == spec.name) {
+            if spec.name == "proc_macro" || spec.aliases.iter().any(|(alias, _)| alias == "proc_macro") {
                 return Err(format!("duplicate host library `{}`", spec.name));
             }
+            duplicates = duplicates || crates.iter().any(|(_, c)| c.name == spec.name);
             // Use the compiler wrapper with the worker's proc_macro API. The unstable probes
             // describe the installed rustc's libproc_macro, not the worker.
             if package.name == "proc-macro2" {
@@ -480,6 +624,16 @@ impl<'a> Runner<'a> {
                     && !(semver_exempt && name == "wrap_proc_macro"));
             }
             crates.push((node, spec));
+        }
+        if duplicates {
+            // A worker can depend on multiple versions, even of a nested
+            // proc macro. Rebuild the edges by package ID before writing
+            // worker sources, preserving the Cargo spelling of each import.
+            let (names, _) = crate::compile::library_names(self.g, crates.iter().map(|(n, _)| n));
+            for (node, spec) in &mut crates {
+                spec.name = names[&node.0].clone();
+                (spec.deps, spec.aliases) = crate::compile::deps_of(self.g, self.r, &names, *node, false);
+            }
         }
         Ok(crates)
     }
@@ -595,7 +749,8 @@ impl<'a> Runner<'a> {
         let _lock = lock_file(&deps_dir.join(".rustc-lock"))?;
         let mut art: BTreeMap<Node, PathBuf> = BTreeMap::new();
         // (in waves: those whose dependencies are built, at once, up to the jobs; rustc's processes run side by side)
-        let jobs = self.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1)).max(1);
+        let jobs = self.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1))
+            .saturating_sub(self.running.len()).max(1);
         let mut pending: Vec<Node> = closure.to_vec();
         while !pending.is_empty() {
             let in_closure = |t: &Node| closure.contains(t);

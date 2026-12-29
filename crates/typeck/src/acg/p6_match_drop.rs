@@ -632,9 +632,11 @@ impl Cx<'_> {
             // borrow needed by another arm's `ref` pattern ends with the temporary.
             if let Some(loan) = bk_storage_loan
                 && !borrowck::pat_binds_ref(pat)
+                && !(matches!(place.ty(), Ty::Ref(..)) && borrowck::pat_reborrows_fields(pat))
             {
                 self.bk.scrut.retain(|source| *source != borrowck::Src::Loan(loan));
             }
+            self.bk_peek_pattern(pat, scrut, place.ty());
             self.bk.scrut_fields.clone_from(&bk_fields);
             self.bk.scrut_place = bk_sp.clone();
             self.rg.scrut = rg_ss.clone();
@@ -1109,7 +1111,13 @@ impl Cx<'_> {
         self.bk_bind_begin();
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
         let next_item = self.next_item(lpat, lexpr);
+        self.bk.tuple_first_receiver = self.bk.tuple_call_receiver.take()
+            .filter(|(at, ..)| *at == strip_paren(lexpr) as *const Expr as usize
+                && matches!(&**lpat, Pat::TupleStruct(p, fields)
+                    if p.segs.last().is_some_and(|s| s.name == "Some") && matches!(fields.as_slice(), [Pat::Tuple(_)])))
+            .map(|(_, loan, fields)| (loan, fields));
         let r = self.pat_bind(lpat, place, BindMode::Move);
+        self.bk.tuple_first_receiver = None;
         self.bk_bind_end();
         r?;
         self.bk_bind_option_call_fields(lpat, lexpr);
@@ -1117,14 +1125,15 @@ impl Cx<'_> {
             self.record_concrete_pattern(0);
         } else if let Pat::TupleStruct(path, fields) = &**lpat
             && path.segs.last().is_some_and(|segment| segment.name == "Some")
-            && let [Pat::Ident(false, _, name, None)] = fields.as_slice()
+            && let [Pat::Ident(by_ref, mutable, name, None)] = fields.as_slice()
             && let Some(Ty::Struct(option)) = self.gen_ty(lexpr, 0)
             && self.std_struct_name(option) == "Option"
             && let [payload] = self.prog.structs[option as usize].args.as_slice()
             && self.prog.has_param(*payload)
             && let Some((_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().find(|(bound, _, _)| bound == name))
         {
-            self.gen_lets.push((*location, *payload));
+            let ty = if *by_ref { Ty::Ref(*mutable, intern(*payload)) } else { *payload };
+            self.gen_lets.push((*location, ty));
         } else {
             self.bind_next_item(lpat, next_item);
         }
@@ -1478,10 +1487,12 @@ impl Cx<'_> {
         let Some(cs) = self.prog.const_by_last.get(item) else { return false };
         let Ok(Ty::Struct(sid)) = self.parse_ty(q) else { return false };
         let base = self.prog.base_of(sid);
+        // (a trait written in a fn's block keeps the `__h<N>` that tells it from another block's of the same name)
         let tail = |s: &str| -> String {
             let s = s.split('<').next().unwrap_or(s).trim();
             let s = s.rsplit("::").next().unwrap_or(s);
-            s.rsplit("__").next().unwrap_or(s).to_string()
+            let plain = crate::lexer::unhoisted(s);
+            format!("{}{}", plain.rsplit("__").next().unwrap_or(plain), &s[plain.len()..])
         };
         let written = tail(&t.name);
         let depends = |c: u32| self.prog.const_generics.get(&c).is_some_and(|g| g.init_uses_params || g.value_ty.is_some());
@@ -1753,7 +1764,7 @@ impl Cx<'_> {
         let Ty::Struct(s) = t else { return Ok(()) };
         // (first its own `impl Drop`, with `&mut self` the (data, metadata) pair, then its fields)
         if self.prog.drop_impls.contains(&self.prog.base_of(s)) {
-            if let Some(m) = self.prog.method(s, "drop") {
+            if let Some(m) = self.prog.std_method(s, "drop") {
                 let recv = [Ty::Ref(true, intern(t))];
                 let mut fid = m;
                 let ms = &self.prog.sigs[m as usize];
@@ -2046,7 +2057,7 @@ impl Cx<'_> {
         // (a lowercase enum's variants the `use`s bring are known one by one (imported_variants): `use color::red as renamed;`
         // brings no `red`, so a `red` arm is still a binding)
         // (by the enum's own name, not a crate's flattened prefix: `cc__boundary__Boundary` is no lowercase enum)
-        let lower = name.rsplit("__").next().unwrap_or(name).starts_with(|c: char| c.is_ascii_lowercase());
+        let lower = crate::lexer::unhoisted(name).rsplit("__").next().unwrap_or(name).starts_with(|c: char| c.is_ascii_lowercase());
         // (a crate's enum under its flattened name, `cc__boundary__Boundary`, which a `use Boundary::*;` in a fn body
         // names by its own: convert_case's `Boundary::matches`)
         let named = |u: &String| u == name || name.strip_suffix(u.as_str()).is_some_and(|h| h.ends_with("__"));
@@ -3680,7 +3691,10 @@ impl Cx<'_> {
             Some(slot) => self.b.ins().stack_addr(PTR, slot, 0),
             None => self.b.ins().iconst(PTR, 0),
         };
-        self.b.ins().call(push, &[node, active, data, destroy, next]);
+        // Outside a checkpointed function (e.g. generated drop glue)
+        // keep the runtime lookup, as for an active but empty list.
+        let head = self.cleanup_head.unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
+        self.b.ins().call(push, &[node, active, data, destroy, next, head]);
     }
 
     /// 今のスコープのローカル変数として所有する
@@ -3844,6 +3858,8 @@ impl Cx<'_> {
         if let Some((po, lo, e)) = self.vec_fields(sid) {
             let p = self.load_pointer_word(a, po as i32);
             let n = self.load_pointer_word(a, lo as i32);
+            // (a Vec or a String with no allocation has a null pointer, which an `Option<&[T]>` has for its None)
+            let p = self.slice_non_null_data(p, e);
             return Some((self.make_fat_v(p, n), Ty::Ref(m, intern(Ty::Slice(intern(e))))));
         }
         let sd = &self.prog.structs[sid as usize];
@@ -3880,10 +3896,12 @@ impl Cx<'_> {
                 let sig = &self.prog.sigs[id as usize];
                 let mut sol = vec![None; sig.generics.len()];
                 match sig.self_ty {
-                    Some(st) if self.prog.match_ty(st, t, &mut sol) => match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
-                        Some(v) => v,
-                        None => self.prog.structs[sid as usize].args.clone(),
-                    },
+                    Some(st) if self.prog.match_ty(st, t, &mut sol) => {
+                        if sol.contains(&None) {
+                            self.solve_assoc_bounds(sig, &mut sol);
+                        }
+                        sol.into_iter().collect::<Option<Vec<Ty>>>().unwrap_or_else(|| self.prog.structs[sid as usize].args.clone())
+                    }
                     _ => self.prog.structs[sid as usize].args.clone(),
                 }
             }
@@ -5723,6 +5741,15 @@ impl Cx<'_> {
                 let guard = self.guard_allocation(ptr, *inner, Some(meta));
                 self.drop_dst_struct(ptr, meta, *inner)?;
                 if let Some(head) = guard { self.restore_cleanup_head(head); }
+                // (an empty one at the aligned dangling pointer of `Box<[T]>`'s Default owns no allocation: bstr's
+                // `Box<BStr>` of `Box::default()`)
+                let (size, align) = self.unsized_size_align(meta, *inner);
+                let empty = self.b.ins().icmp_imm(IntCC::Equal, size, 0);
+                let dangling = self.b.ins().icmp(IntCC::Equal, ptr, align);
+                let unallocated = self.b.ins().band(empty, dangling);
+                let release = self.b.create_block();
+                self.b.ins().brif(unallocated, out, &[], release, &[]);
+                self.b.switch_to_block(release);
                 self.free(ptr, *inner, Some(meta));
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
@@ -5773,7 +5800,7 @@ impl Cx<'_> {
             Ty::Struct(sid) => {
                 // 先に `impl Drop` の drop(&mut self)、それからフィールド
                 if self.prog.drop_impls.contains(&self.prog.base_of(sid)) {
-                    if let Some(m) = self.prog.method(sid, "drop") {
+                    if let Some(m) = self.prog.std_method(sid, "drop") {
                         let recv = [Ty::Ref(true, intern(t))];
                         let mut fid = m;
                         let ms = &self.prog.sigs[m as usize];

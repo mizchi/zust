@@ -833,6 +833,138 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 #[test]
+fn independent_build_scripts_overlap_before_their_consumer() {
+    let project = Scratch::new("script-jobs");
+    let script = r#"
+fn main() {
+    let name = env!("CARGO_PKG_NAME");
+    let peer = if name == "left" { "right" } else { "left" };
+    println!("cargo:rerun-if-changed=build.rs");
+    std::fs::write(format!("../{name}.ready"), "").unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !std::path::Path::new(&format!("../{peer}.ready")).exists() {
+        assert!(std::time::Instant::now() < until, "peer did not start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    println!("cargo:tag={name}");
+}
+"#;
+    project.write(&[
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nmiddle = { path = \"middle\" }\nright = { path = \"right\" }\n[build-dependencies]\nhelper = { path = \"helper\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("build.rs", r#"
+fn main() {
+    assert_eq!(std::env::var("DEP_LEFT_TAG").unwrap(), "left");
+    assert_eq!(std::env::var("DEP_RIGHT_TAG").unwrap(), "right");
+    println!("cargo:rerun-if-changed=build.rs");
+}
+"#),
+        ("left/Cargo.toml", "[package]\nname = \"left\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"left\"\n"),
+        // The consumer would rank first by build dependencies alone.
+        // Its normal dependencies must run before it needs their tags.
+        ("helper/Cargo.toml", "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n"),
+        ("helper/src/lib.rs", ""),
+        ("left/src/lib.rs", ""),
+        ("left/build.rs", script),
+        // With only two slots, completing the middle script must
+        // unblock the right one even while the left one waits.
+        ("middle/Cargo.toml", "[package]\nname = \"middle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("middle/src/lib.rs", ""),
+        ("middle/build.rs", "fn main() { std::thread::sleep(std::time::Duration::from_millis(80)); }"),
+        ("right/Cargo.toml", "[package]\nname = \"right\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"right\"\n"),
+        ("right/src/lib.rs", ""),
+        ("right/build.rs", script),
+    ]);
+    for compiler in ["rustc", "zustc"] {
+        let target = project.0.join(compiler);
+        let manifest = project.0.join("Cargo.toml");
+        let args = ["build", "--build-script-compiler", compiler, "-j", "2"];
+        let (ok, _, err) = zago(&args, &manifest, &target);
+        assert!(ok, "{err}");
+        for name in ["left", "right"] {
+            std::fs::remove_file(project.0.join(format!("{name}.ready"))).unwrap();
+        }
+        let (ok, _, err) = zago(&args, &manifest, &target);
+        assert!(ok, "{err}");
+        assert!(!project.0.join("left.ready").exists());
+        assert!(!project.0.join("right.ready").exists());
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn script_workspaces_reuse_only_valid_host_library_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let project = Scratch::new("script-host-cache");
+    let package = |name| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\ngen = {{ path = \"../gen\" }}\n");
+    let script = r#"fn main() { println!("cargo:rustc-env=VALUE={}", gen::value()); }"#;
+    let library = r#"pub fn value() -> &'static str { env!("VALUE") }"#;
+    project.write(&[
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n[workspace]\n"),
+        ("src/main.rs", r#"fn main() { println!("{} {}", left::value(), right::value()); }"#),
+        ("gen/Cargo.toml", "[package]\nname = \"gen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("gen/src/lib.rs", "pub fn value() -> u32 { 42 }"),
+        ("left/Cargo.toml", &package("left")),
+        ("left/src/lib.rs", library),
+        ("left/build.rs", script),
+        ("right/Cargo.toml", &package("right")),
+        ("right/src/lib.rs", library),
+        ("right/build.rs", script),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("target");
+    let build = |expected| {
+        let (ok, actual, log) = zago(&["run", "--offline", "--build-script-compiler", "zustc", "-j", "2"], &manifest, &target);
+        assert!(ok, "{log}");
+        assert_eq!(actual, expected, "{log}");
+    };
+    build("42 42\n");
+    let files: Vec<_> = std::fs::read_dir(target.join("zust/debug/build")).unwrap()
+        .filter_map(|e| e.unwrap().path().join("zust/gen.o").metadata().ok())
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].ino(), files[1].ino());
+    project.write(&[("gen/src/lib.rs", "pub fn value() -> u32 { 170 }")]);
+    build("170 170\n");
+}
+
+#[test]
+fn proc_macro_in_build_script_and_host_library() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let project = Scratch::new("script-worker");
+    let inner = |value| format!(r#"extern crate proc_macro;
+#[proc_macro]
+pub fn number(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+    "{value}u32".parse().unwrap()
+}}
+"#);
+    project.write(&[
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\nhelper = { path = \"helper\" }\nversion = { package = \"generator\", path = \"generator\" }\n[workspace]\n"),
+        ("build.rs", r#"fn main() { println!("cargo:rustc-env=ANSWER={}", version::number!() + helper::number()); }"#),
+        ("src/main.rs", r#"fn main() { println!("{}", env!("ANSWER")); }"#),
+        ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ngenerator = { path = \"../generator\" }\n"),
+        ("helper/src/lib.rs", "pub fn number() -> u32 { generator::number!() }"),
+        ("generator/Cargo.toml", "[package]\nname = \"generator\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("generator/src/lib.rs", &inner(21)),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("target");
+    let build = |expected| {
+        let args = ["run", "--offline", "--proc-macro-compiler", "zustc", "--build-script-compiler", "zustc"];
+        let (ok, actual, log) = zago_no_server(&args, &manifest, &target);
+        assert!(ok, "{log}");
+        assert_eq!(actual, expected, "{log}");
+    };
+    build("42\n");
+    build("42\n");
+    project.write(&[("generator/src/lib.rs", &inner(31))]);
+    build("62\n");
+}
+
+#[test]
 fn build_scripts_match_cargo() {
     let sc = Scratch::new("build-script");
     copy_dir(&fixture("build-script"), &sc.0);
@@ -1207,6 +1339,30 @@ fn main() {
     assert_eq!(got, want);
 }
 
+// Exercise the same wire format at sizes that do not fit in a real
+// macro fixture, including the longest possible decimal span record.
+#[allow(dead_code)]
+mod worker_encoding {
+    include!("../src/proc_macro_worker.rs.in");
+
+    #[test]
+    fn span_records_and_hex_input() {
+        let mut records = String::new();
+        let mut expected = String::new();
+        for attr in [false, true] {
+            let source = if attr { "a" } else { "b" };
+            for (offset, start, end) in [(0, 9, 10), (100, 0, 99), (usize::MAX, usize::MAX, usize::MAX)] {
+                __zpm_span(&mut records, offset, Span { request: 1, attr, start, end });
+                expected.push_str(&format!("{offset}:{source}:{start}:{end};"));
+            }
+        }
+        assert_eq!(records, expected);
+        assert_eq!(__zpm_decode("6142c39FE697a5E69CACe8aa9e"), "aBß日本語");
+        assert_eq!(__zpm_decode(""), "");
+        assert_eq!(__zpm_decode("000A09"), "\0\n\t");
+    }
+}
+
 #[test]
 fn zustc_proc_macro_worker_matches_cargo() {
     let sc = Scratch::new("proc-macro-worker");
@@ -1445,19 +1601,268 @@ pub fn answer(_: TokenStream) -> TokenStream {
     compile("20 31\n", false);
     sc.write(&[("first/src/lib.rs", "pub fn base() -> u32 { 33 }")]);
     compile("42 31\n", false);
+
+    // A build dependency has already created the worker directory.
+    // The two target macros must still share their release host graph.
+    let mut app = std::fs::read_to_string(&manifest).unwrap();
+    app.push_str("\n[build-dependencies]\nbootstrap = { path = \"bootstrap\" }\n");
+    sc.write(&[
+        ("Cargo.toml", &app),
+        ("build.rs", "fn main() { assert_eq!(bootstrap::number!(), 7u32); }"),
+        ("bootstrap/Cargo.toml", "[package]\nname = \"bootstrap\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("bootstrap/src/lib.rs", r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn number(_: TokenStream) -> TokenStream { "7u32".parse().unwrap() }
+"#),
+    ]);
+    for cold in [true, false] {
+        let (ok, got, log) = zago_no_server(
+            &["run", "--release", "--offline", "--time", "--proc-macro-compiler", "zustc", "--build-script-compiler", "zustc"],
+            &manifest, &sc.0.join("zust"),
+        );
+        assert!(ok, "{log}");
+        assert_eq!(got, "42 31\n", "{log}");
+        assert_eq!(log.matches("shared host graph").count(), if cold { 2 } else { 0 }, "{log}");
+        assert_eq!(log.matches("built by zustc").count(), if cold { 3 } else { 0 }, "{log}");
+    }
+}
+
+#[test]
+fn shared_workers_survive_nested_and_failed_siblings() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
+    let sc = Scratch::new("partial-worker-graph");
+    let worker = |name, dependency| format!(r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+{dependency} = {{ path = "../{dependency}" }}
+"#);
+    let app = |last: &str| format!(r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+left = {{ path = "left" }}
+right = {{ path = "right" }}
+outer = {{ path = "outer" }}
+{last}
+[workspace]
+"#);
+    let code = |value| format!(r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_: TokenStream) -> TokenStream {{
+    let n: u32 = {value};
+    format!("{{n}}u32").parse().unwrap()
+}}
+"#);
+    sc.write(&[
+        ("Cargo.toml", &app("")),
+        ("src/main.rs", r#"fn main() { println!("{} {} {}", left::value!(), right::value!(), outer::value!()); }"#),
+        ("shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("shared/src/lib.rs", "pub fn base() -> u32 { 7 }"),
+        ("left/Cargo.toml", &worker("left", "shared")),
+        ("left/src/lib.rs", &code("shared::base()")),
+        ("right/Cargo.toml", &worker("right", "shared")),
+        ("right/src/lib.rs", &code("shared::base() + 1")),
+        ("outer/Cargo.toml", &worker("outer", "left")),
+        ("outer/src/lib.rs", &code("left::value!() + 2")),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let args = ["run", "--offline", "-j", "1", "--time", "--proc-macro-compiler", "zustc"];
+    let target = sc.0.join("target-good");
+    let (ok, got, log) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{log}");
+    assert_eq!(got, "7 8 9\n");
+    assert_eq!(log.matches("shared host graph").count(), 2, "{log}");
+    assert!(log.contains("proc-macro worker outer built by zustc"), "{log}");
+    sc.write(&[("shared/src/lib.rs", "pub fn base() -> u32 { 17 }")]);
+    let (ok, got, log) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{log}");
+    assert_eq!(got, "17 18 19\n");
+
+    sc.write(&[
+        ("Cargo.toml", &app(r#"zzbroken = { path = "zzbroken" }"#)),
+        ("zzbroken/Cargo.toml", &worker("zzbroken", "shared")),
+        ("zzbroken/src/lib.rs", &code("false")),
+    ]);
+    let target = sc.0.join("target-bad");
+    let (ok, _, log) = zago_no_server(&args, &manifest, &target);
+    assert!(!ok && log.contains("zzbroken"), "{log}");
+    assert!(log.contains("completed proc-macro workers"), "{log}");
+    sc.write(&[("zzbroken/src/lib.rs", &code("1"))]);
+    let (ok, got, log) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{log}");
+    assert_eq!(got, "17 18 19\n");
+    assert!(log.contains("proc-macro worker left reused"), "{log}");
+}
+
+#[test]
+fn nested_workers_share_ready_dependencies_and_track_inner_edits() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
+    let sc = Scratch::new("nested-worker-waves");
+    let worker = |name, deps| format!(r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+{deps}
+"#);
+    let code = |expr| format!(r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_: TokenStream) -> TokenStream {{
+    let n: u32 = {expr};
+    format!("{{n}}u32").parse().unwrap()
+}}
+"#);
+    // Both waves depend on base 0.1. Only the inner workers also
+    // use another library named base, from a different package.
+    let left = "common = { path = \"../common\" }\nbase = { path = \"../base\" }";
+    let right = "common = { path = \"../common\" }\nlegacy = { path = \"../legacy\" }";
+    let nested = "left = { path = \"../left\" }\nright = { path = \"../right\" }\nbase = { path = \"../base\" }";
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+first = { path = "first" }
+second = { path = "second" }
+[workspace]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{} {}", first::value!(), second::value!()); }"#),
+        ("base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("base/src/lib.rs", "pub fn number() -> u32 { 7 }"),
+        ("legacy/Cargo.toml", "[package]\nname = \"legacy\"\nversion = \"0.2.0\"\nedition = \"2024\"\n[lib]\nname = \"base\"\n"),
+        ("legacy/src/lib.rs", "pub fn number() -> u32 { 8 }"),
+        ("common/Cargo.toml", "[package]\nname = \"common\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("common/src/lib.rs", "pub fn id(n: u32) -> u32 { n }"),
+        ("left/Cargo.toml", &worker("left", left)),
+        ("left/src/lib.rs", &code("common::id(base::number())")),
+        ("right/Cargo.toml", &worker("right", right)),
+        ("right/src/lib.rs", &code("common::id(base::number())")),
+        ("first/Cargo.toml", &worker("first", nested)),
+        ("first/src/lib.rs", &code("left::value!() + right::value!() + base::number()")),
+        ("second/Cargo.toml", &worker("second", nested)),
+        ("second/src/lib.rs", &code("left::value!() * right::value!()")),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let args = ["run", "--offline", "-j", "2", "--time", "--proc-macro-compiler", "zustc"];
+    let target = sc.0.join("target");
+    let run = || zago_no_server(&args, &manifest, &target);
+    let (ok, got, log) = run();
+    assert!(ok, "{log}");
+    assert_eq!(got, "22 56\n");
+    assert_eq!(log.matches("shared host graph").count(), 4, "{log}");
+    assert_eq!(log.matches("built 2 proc-macro workers together").count(), 2, "{log}");
+    let workers = target.join("zust/debug/proc-macro-workers");
+    assert!(workers.join("shared/base_v0_2_0.o").is_file(), "{log}");
+    for group in ["shared", "shared-1"] {
+        assert!(workers.join(group).join("base.o").is_file(), "{group}: {log}");
+    }
+    let (ok, got, log) = run();
+    assert!(ok && !log.contains("built by zustc"), "{log}");
+    assert_eq!(got, "22 56\n");
+    sc.write(&[("left/src/lib.rs", &code("base::number() + 2"))]);
+    let (ok, got, log) = run();
+    assert!(ok, "{log}");
+    assert_eq!(got, "24 72\n", "{log}");
+    sc.write(&[("base/src/lib.rs", "pub fn number() -> u32 { 8 }")]);
+    let (ok, got, log) = run();
+    assert!(ok, "{log}");
+    assert_eq!(got, "26 80\n", "{log}");
+}
+
+#[test]
+fn shared_workers_restore_individually_across_targets() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
+    let sc = Scratch::new("shared-worker-store");
+    let worker = |name| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n[dependencies]\nshared = {{ path = \"../shared\" }}\n");
+    let code = |offset| format!(r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_: TokenStream) -> TokenStream {{
+    let n = shared::base() + {offset};
+    format!("{{n}}u32").parse().unwrap()
+}}
+"#);
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+left = { path = "left" }
+right = { path = "right" }
+[workspace]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{} {}", left::value!(), right::value!()); }"#),
+        ("shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("shared/src/lib.rs", "pub fn base() -> u32 { 7 }"),
+        ("left/Cargo.toml", &worker("left")),
+        ("left/src/lib.rs", &code(0)),
+        ("right/Cargo.toml", &worker("right")),
+        ("right/src/lib.rs", &code(1)),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &tdir("shared-worker-store"));
+    assert!(ok, "{err}");
+    let build = |target: &str, expected: &str, restored: usize| {
+        let (ok, out, err) = run(Command::new(ZAGO)
+            .args(["run", "-j", "4", "--time", "--offline", "--locked", "--proc-macro-compiler", "zustc", "--manifest-path"])
+            .arg(&manifest).env("CARGO_TARGET_DIR", sc.0.join(target)).env("ZUST_STORE", sc.0.join("store"))
+            .env("ZUSTC_PROC_MACRO_SRV", ""));
+        assert!(ok, "{target}: {err}");
+        assert_eq!(out, expected, "{target}: {err}");
+        assert_eq!(err.matches("from the store").count(), restored, "{target}: {err}");
+        assert_eq!(err.matches("shared host graph").count(), 2 - restored, "{target}: {err}");
+    };
+    build("cold", "7 8\n", 0);
+    build("restored", "7 8\n", 2);
+    // A hit before the missing worker must not displace its executable.
+    sc.write(&[("right/src/lib.rs", &code(3))]);
+    build("mixed", "7 10\n", 1);
+    sc.write(&[("shared/src/lib.rs", "pub fn base() -> u32 { 9 }")]);
+    build("edited", "9 12\n", 0);
+    sc.write(&[
+        ("shared/build.rs", "fn main() {}"),
+        ("shared/src/lib.rs", r#"pub fn base() -> u32 {
+            if env!("OUT_DIR").contains("first-dir") { 3 } else { 5 }
+        }"#),
+    ]);
+    build("first-dir", "3 6\n", 0);
+    build("second-dir", "5 8\n", 0);
 }
 
 #[test]
 fn cold_workers_can_overlap_a_closed_set_of_target_libraries() {
-    check_target_overlap("worker-target-libraries", &["left", "right"]);
+    check_target_overlap("worker-target-libraries", &["left", "right"], false);
 }
 
 #[test]
 fn cold_single_worker_can_overlap_independent_target_libraries() {
-    check_target_overlap("single-worker-target-libraries", &["left"]);
+    check_target_overlap("single-worker-target-libraries", &["left"], false);
 }
 
-fn check_target_overlap(name: &str, workers: &[&str]) {
+#[test]
+fn cold_target_outnumbers_slots_with_worker_stubs() {
+    // Four worker stubs and the application share four target jobs.
+    check_target_overlap("worker-stub-refill", &["first", "second", "third", "fourth"], false);
+}
+
+#[test]
+fn prebuilt_libraries_survive_a_source_newer_than_the_build() {
+    check_target_overlap("worker-target-clock-skew", &["left", "right"], true);
+}
+
+fn check_target_overlap(name: &str, workers: &[&str], newer_source: bool) {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
     let project = Scratch::new(name);
     let mut lock = String::from("version = 4\n");
@@ -1528,8 +1933,21 @@ edition = "2024"
         assert_eq!(out, format!("{}\n", 12 + workers.len() * 5), "{log}");
         log
     };
+    if newer_source {
+        let file = project.0.join("home/registry/src/index.crates.io-1949cf8c6b5b557f/extra-1.0.0/src/lib.rs");
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::open(file).unwrap().set_modified(future).unwrap();
+    }
     let log = build("4");
     assert!(log.contains("3 independent libraries with 2 jobs alongside 2 host jobs"), "{log}");
+    if newer_source {
+        // No workspace stamp can be trusted here. The ordinary build still
+        // validates the object produced in parallel with the host graph.
+        let units = project.0.join("4/zust/debug/.zago-units");
+        assert!(std::fs::read_dir(units).unwrap().all(|p| !p.unwrap().path().join("zust-ws.stamp").exists()));
+        assert!(log.lines().any(|line| line.split_whitespace().eq(["total", "fresh"])), "{log}");
+        return;
+    }
     let units = project.0.join("4/zust/debug/.zago-units");
     let seeds = std::fs::read_dir(units).unwrap().map(|e| e.unwrap().path())
         .filter(|p| !p.join("app").exists() && p.join("zust-ws.stamp").is_file()).collect::<Vec<_>>();
@@ -1537,6 +1955,91 @@ edition = "2024"
     assert!(seeds[0].join("total.o").exists(), "{log}");
     assert!(!build("4").contains("independent libraries"));
     assert!(!build("1").contains("independent libraries"));
+}
+
+#[test]
+fn one_worker_keeps_both_versions_of_a_nested_macro() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("two-host-macro-versions");
+    let inner = |value| format!(r#"extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ "{value}u32".parse().unwrap() }}
+"#);
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+outer = { path = "outer" }
+[workspace]
+exclude = ["old", "new"]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{}", outer::both!()); }"#),
+        ("outer/Cargo.toml", r#"[package]
+name = "outer"
+version = "0.1.0"
+edition = "2021"
+[lib]
+proc-macro = true
+[dependencies]
+left = { path = "../left" }
+right = { path = "../right" }
+"#),
+        ("outer/src/lib.rs", r#"extern crate proc_macro;
+#[proc_macro]
+pub fn both(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    (left::get() * 100 + right::get()).to_string().parse().unwrap()
+}
+"#),
+        ("left/Cargo.toml", r#"[package]
+name = "left"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+old_macro = { package = "inner", path = "../old" }
+"#),
+        ("left/src/lib.rs", "pub fn get() -> u32 { old_macro::value!() }"),
+        ("right/Cargo.toml", r#"[package]
+name = "right"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+inner = { path = "../new" }
+"#),
+        ("right/src/lib.rs", "pub fn get() -> u32 { inner::value!() }"),
+        ("old/Cargo.toml", r#"[package]
+name = "inner"
+version = "1.0.0"
+edition = "2021"
+[lib]
+proc-macro = true
+"#),
+        ("new/Cargo.toml", r#"[package]
+name = "inner"
+version = "2.0.0"
+edition = "2021"
+[lib]
+proc-macro = true
+"#),
+        ("old/src/lib.rs", &inner(17)),
+        ("new/src/lib.rs", &inner(29)),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "--offline", "-q"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "1729\n");
+    let target = sc.0.join("zust");
+    let args = ["run", "--offline", "--time", "--proc-macro-compiler", "zustc"];
+    let (ok, got, err) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+    sc.write(&[("new/src/lib.rs", &inner(41))]);
+    let (ok, got, err) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, "1741\n");
 }
 
 #[test]
@@ -1639,6 +2142,7 @@ struct Example;
 fn main() {
     assert_eq!(worker::text!(), "quoted \"text\"\n");
     assert_eq!(worker::source!((a  + /* untouched */ b)), "(a  + /* untouched */ b)");
+    assert_eq!(worker::copies!((r#type "λ")), "λ");
     println!("{} {} {} {} {}", answer(), worker::input!(3), kept(), Example::value(), worker::constant!());
 }
 "#),
@@ -1656,6 +2160,28 @@ pub fn source(input: TokenStream) -> TokenStream {
     token.set_span(Span::mixed_site().located_at(span));
     let text = token.span().source_text().unwrap();
     TokenTree::from(Literal::string(&text)).into()
+}
+
+#[proc_macro]
+pub fn copies(input: TokenStream) -> TokenStream {
+    let mut copy = input.clone().into_iter().next().unwrap();
+    let original = input.into_iter().next().unwrap();
+    let span = original.span();
+    copy.set_span(Span::call_site());
+    assert_eq!(original.span().source_text().unwrap(), "(r#type \"λ\")");
+    let TokenTree::Group(group) = copy else { panic!() };
+    let mut changed = group.stream().into_iter();
+    let mut ident = changed.next().unwrap();
+    let mut literal = changed.next().unwrap();
+    ident.set_span(span);
+    literal.set_span(span);
+    assert_eq!(ident.span().source_text(), span.source_text());
+    assert_eq!(literal.span().source_text(), span.source_text());
+    let mut intact = group.stream().into_iter();
+    assert_eq!(intact.next().unwrap().span().source_text().unwrap(), "r#type");
+    let value = intact.next().unwrap();
+    assert_eq!(value.span().source_text().unwrap(), "\"λ\"");
+    value.into()
 }
 
 #[proc_macro]
@@ -2570,6 +3096,36 @@ pub fn abort(_: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn zustc_proc_macro_worker_keeps_large_replies_separate() {
+    let sc = Scratch::new("proc-macro-worker-bulk");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlarge = { path = \"macro\" }\n\n[workspace]\n"),
+        ("src/main.rs", r#"
+fn main() {
+    let first = large::bytes!(a);
+    let second = large::bytes!(b);
+    println!("{} {} {}", first.len(), second.len(), first != second);
+}
+"#),
+        ("macro/Cargo.toml", "[package]\nname = \"large\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("macro/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::{Literal, TokenStream, TokenTree};
+#[proc_macro]
+pub fn bytes(input: TokenStream) -> TokenStream {
+    println!("building a large reply");
+    let text = input.to_string().repeat(131072);
+    TokenStream::from(TokenTree::Literal(Literal::string(&text)))
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, actual, err) = zago_no_server(&["run", "--time"], &manifest, &sc.0.join("zust"));
+    assert!(ok && err.matches("expanded bytes:").count() == 2, "{err}");
+    assert_eq!(actual, "131072 131072 true\n");
+}
+
+#[test]
 fn zustc_proc_macro_worker_returns_empty_streams() {
     let sc = Scratch::new("proc-macro-worker-empty");
     sc.write(&[
@@ -3440,6 +3996,59 @@ fn workspace_cache_keeps_build_and_check_predictions_separate() {
 }
 
 #[test]
+fn workspace_cache_reuses_recent_sources_with_the_same_context() {
+    check_recent_sources(false);
+}
+
+#[test]
+fn release_cache_reuses_recent_sources_with_the_same_context() {
+    check_recent_sources(true);
+}
+
+fn check_recent_sources(release: bool) {
+    let p = Scratch::new(if release { "recent-release-sources" } else { "recent-sources" });
+    let target = p.0.join("target");
+    p.write(&[
+        ("Cargo.toml", "[workspace]\nmembers=['dep']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n"),
+        ("dep/src/lib.rs", "pub const OFFSET: i32 = 10;\n"),
+    ]);
+    let build = |n: i32, expected: i32, reused: bool, cached: bool| {
+        let src = format!("fn main() {{ let n = {n}; println!(\"{{}}\", dep::OFFSET + n); }}\n");
+        p.write(&[("src/main.rs", &src)]);
+        let mut args = vec!["build", "--offline", "--time"];
+        if release { args.push("--release"); }
+        if !cached { args.push("--no-cache"); }
+        let (ok, _, err) = zago(&args, &p.0.join("Cargo.toml"), &target);
+        assert!(ok, "{err}");
+        assert_eq!(err.contains("fresh (previous source)"), reused, "{err}");
+        let executable = target.join(if release { "zust/release/app" } else { "zust/debug/app" });
+        let (ok, out, err) = run(&mut Command::new(executable));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), expected.to_string());
+    };
+    build(1, 11, false, true);
+    build(2, 12, false, true);
+    build(3, 13, false, true);
+    build(1, 11, true, true);
+    build(3, 13, true, true);
+
+    // Corrupt the saved bytes without touching the fingerprint.
+    let saved = files_with(&target, "app.prev-obj").pop().unwrap();
+    let mut bytes = std::fs::read(&saved).unwrap();
+    // The object ends immediately before the 16-byte checksum.
+    let last = bytes.len() - 17;
+    bytes[last] ^= 1;
+    std::fs::write(saved, bytes).unwrap();
+    build(1, 11, false, true);
+    // Even a complete object for source 3 cannot supply an outdated constant.
+    p.write(&[("dep/src/lib.rs", "pub const OFFSET: i32 = 40;\n")]);
+    build(3, 43, false, true);
+    build(4, 44, false, true);
+    build(3, 43, false, false);
+}
+
+#[test]
 fn workspace_cache_tracks_lines_in_generic_dependency_panics() {
     let p = Scratch::new("dependency-lines");
     let target = p.0.join("target");
@@ -3798,6 +4407,7 @@ fn check_reports_every_error() {
     // (the check before the build found no error in them: they are fresh from it, not from the objects)
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(ok && err.matches(" fresh (checked)").count() == 3 && err.matches(" fresh").count() == 3, "{err}");
+    assert!(err.contains("check inputs from workspace stamp"), "{err}");
     // (without what the checks kept, <name>.chk and <name>.chk2: checked again)
     for p in files_with(&t, ".chk").into_iter().chain(files_with(&t, ".chk2")) {
         std::fs::remove_file(p).unwrap();

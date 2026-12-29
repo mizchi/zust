@@ -938,6 +938,7 @@ fn unraw(name: &str) -> &str {
 }
 
 fn display(name: &str) -> &str {
+    let name = crate::lexer::unhoisted(name);
     name.rsplit_once("__u_")
         .map_or_else(|| name.rsplit("__").next().unwrap_or(name), |(_, plain)| plain)
 }

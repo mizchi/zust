@@ -5,9 +5,12 @@ use zago::compile::{self, BuildOpts};
 use zago::platform::Target;
 use zago::resolve::{self, Mode, Opts};
 
+#[path = "../../../src/main_stack.rs"]
+mod main_stack;
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: zago::allocator::Allocator = zago::allocator::Allocator;
 
 const USAGE: &str = "usage: zago <command> [options]
 

@@ -15,8 +15,130 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("ZUSTC_SPLIT_VERIFY", "1")
+        .env("ZUSTC_PROG_ROUNDTRIP", "1")
         .output()
         .unwrap()
+}
+
+#[test]
+fn release_workspace_reuses_reach_and_tracks_new_dependency_calls() {
+    let dir = scratch("release-reach");
+    fs::write(dir.join("ws.txt"), "lib a a.rs\nlib b b.rs a\nbin app app.rs a b\n").unwrap();
+    fs::write(dir.join("a.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+    let dep = dir.join("b.rs");
+    fs::write(&dep, "pub fn two() -> i32 { a::one() + 1 }\n").unwrap();
+    let build = |expr: &str, expected: Option<&str>, verify: bool| {
+        fs::write(dir.join("app.rs"), format!(r#"fn main() {{ println!("{{}}", {expr}); }}"#)).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zustc"));
+        cmd.args(["build", "ws.txt", "-O", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_DEBUG_REACH", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY");
+        if verify {
+            cmd.env("ZUSTC_DEP_PART_VERIFY", "1");
+        }
+        let result = cmd.output().unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), expected.is_some(), "{trace}");
+        if let Some(value) = expected {
+            let output = Command::new(dir.join("out/app")).output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+        }
+        trace
+    };
+    assert!(build("a::one() + 2", Some("3"), false).contains("reach app:"));
+    assert!(!build("a::one() + 4", Some("5"), false).contains("reach app:"));
+    build("b::two() + 4", Some("6"), true);
+    build("b::two() + 5", Some("7"), true);
+    fs::write(&dep, "pub fn two() -> i32 { a::one() + 7 }\n").unwrap();
+    build("b::two() + 5", Some("13"), true);
+    build("b::missing()", None, true);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn optimized_format_updates_only_its_own_fixed_width_prefix() {
+    let dir = scratch("format-prefix");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 1;").unwrap();
+    #[derive(Debug, PartialEq)]
+    enum Reuse { None, Format, Previous }
+    let build = |fmt: &str, extra: &str, reuse: Reuse, expected: &str| {
+        let source = format!(r#"fn main() {{
+    let label = std::format!("{fmt}", dep::N);
+    println!("{{}}", label);
+    {extra}
+}}
+"#);
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let result = cli(&dir, &["build", "ws.txt", "-O", "-o", "out", "--time", "-j", "1"]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        let used = match (trace.contains("updated message data"), trace.contains("fresh (previous source)")) {
+            (true, false) => Reuse::Format,
+            (false, true) => Reuse::Previous,
+            (false, false) => Reuse::None,
+            (true, true) => panic!("{trace}"),
+        };
+        assert_eq!(used, reuse, "{fmt}\n{trace}");
+        assert!(!trace.contains("updated message data before expansion"), "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    };
+    build("Count: {}", "", Reuse::None, "Count: 1\n");
+    build("Value: {}", "", Reuse::Format, "Value: 1\n");
+    build("Count: {}", "", Reuse::Previous, "Count: 1\n");
+    // Restoring an object must keep its format slots usable by a new edit.
+    build("Tally: {}", "", Reuse::Format, "Tally: 1\n");
+    fs::write(dir.join("out/app.messages"), "bad").unwrap();
+    build("Label: {}", "", Reuse::None, "Label: 1\n");
+    build("Value: {}", "", Reuse::Format, "Value: 1\n");
+    let obj = dir.join("out/app.o");
+    let mut data = fs::read(&obj).unwrap();
+    data.push(0);
+    fs::write(obj, data).unwrap();
+    build("Title: {}", "", Reuse::None, "Title: 1\n");
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 2;").unwrap();
+    build("Label: {}", "", Reuse::None, "Label: 2\n");
+    build("Value: {:02}", "", Reuse::None, "Value: 02\n");
+    build("Longer: {:02}", "", Reuse::None, "Longer: 02\n");
+    build("Longer: {:03}", "", Reuse::None, "Longer: 002\n");
+    // The same bytes in a separate literal must stay untouched.
+    let again = r#"println!("{}", "Count: ");"#;
+    build("Count: {}", again, Reuse::None, "Count: 2\nCount: \n");
+    build("Value: {}", again, Reuse::None, "Value: 2\nCount: \n");
+    let escaped = r#"println!("{}", "\x43ount: ");"#;
+    build("Count: {}", escaped, Reuse::None, "Count: 2\nCount: \n");
+    build("Value: {}", escaped, Reuse::None, "Value: 2\nCount: \n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn standalone_backend_override_is_checked_before_cache_lookup() {
+    let dir = scratch("backend-override");
+    fs::write(dir.join("main.rs"), "fn main() {}").unwrap();
+    let check = |backend: &std::ffi::OsStr, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_BACKEND", backend)
+            .arg("check").args(args).arg("main.rs")
+            .output().unwrap()
+    };
+    assert!(check("cranelift".as_ref(), &[]).status.success());
+    let invalid = check("unknown".as_ref(), &[]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown backend"));
+    assert!(check("unknown".as_ref(), &["--backend=minclif"]).status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(check(std::ffi::OsStr::from_bytes(&[0xff]), &[]).status.success());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -80,7 +202,12 @@ fn large_file_decimal_edits_match_full_preparation() {
             fs::write(dir.join("a.front"), b"truncated").unwrap();
         }
     }
-    assert!(fs::metadata(dir.join("a.front")).unwrap().len() > 132_000);
+    // The truncated file must have been replaced by a complete table.
+    // The payload is compressed and starts after its fixed-size header.
+    let front = fs::read(dir.join("a.front")).unwrap();
+    assert!(front.len() < source.len());
+    let decoded = zust_core::cache_codec::unpack(&front[49..], 1 << 20).unwrap();
+    assert!(decoded.starts_with(source.replace("= 9;", "= 7;").as_bytes()));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -119,7 +246,12 @@ fn standalone_check_reuses_layouts_and_rechecks_changed_code() {
 #[test]
 fn standalone_layouts_recheck_bodies_and_validate_saved_bytes() {
     let dir = scratch("layout-edits");
-    let prefix = "// padding\n".repeat(6500);
+    let mut prefix = "// padding\n".repeat(6500);
+    // Exercise a packed program, including an unchanged key, a damaged
+    // payload, and a field type change which invalidates the layout.
+    for i in 0..800 {
+        prefix.push_str(&format!("fn unused{i}() {{}}\n"));
+    }
     let build = |field: &str, value: &str, output: &str| {
         let src = format!("{prefix}struct S {{ x: {field} }}\nfn main() {{ let _ = S {{ x: {value} }}; }}\n");
         fs::write(dir.join("app.rs"), src).unwrap();
@@ -133,6 +265,7 @@ fn standalone_layouts_recheck_bodies_and_validate_saved_bytes() {
     let path = dir.join("app.prog");
     assert!(build("u32", "1", "app"));
     let first = fs::read(&path).unwrap();
+    assert!(first.starts_with(b"zust-program-3\n"));
     assert!(build("u32", "2", "app"));
     assert_eq!(fs::read(&path).unwrap(), first);
     assert!(!build("u32", "false", "app"));
@@ -367,7 +500,11 @@ fn parallel_codegen_keeps_editable_message_slots() {
     for i in 0..40 {
         src.push_str(&format!("assert_eq!(f{i}(), {});\n", i + 1));
     }
-    for (message, hit) in [("before", false), ("after", true)] {
+    for (message, expected, hit) in [
+        ("before", "before", false), ("after", "after", true),
+        (r"first\n", "first\n", true), (r"next\trow\\end", "next\trow\\end", true),
+        (r"value\x21", "value!", false),
+    ] {
         fs::write(dir.join("app.rs"), format!("{src}    status();\n}}\n").replace("TEXT", message)).unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
             .args(["build", "ws.txt", "-o", "out", "--time", "-j", "4"])
@@ -383,7 +520,7 @@ fn parallel_codegen_keeps_editable_message_slots() {
         assert!(dir.join("out/app.fp2").exists());
         let output = Command::new(dir.join("out/app")).output().unwrap();
         assert!(output.status.success());
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{message}\n"));
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{expected}\n"));
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -448,6 +585,41 @@ fn successful_check_reuses_only_identical_self_contained_inputs() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn check_stamp_revalidates_replaced_files_by_raw_content() {
+    let dir = scratch("check-replaced");
+    let input = dir.join("a.rs");
+    let check = || cli(&dir, &["check", "--time", "a.rs"]);
+    let replace = |contents: &str| {
+        let next = dir.join("temp.rs");
+        fs::write(&next, contents).unwrap();
+        fs::rename(next, &input).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    };
+    let source = "#[cfg(bad)] fn bad() { let _: u8 = false; } fn main() {}";
+    replace(source);
+    assert!(check().status.success());
+    let witness = fs::read_dir(dir.join("cache/zust/check-stamps")).unwrap().next().unwrap().unwrap().path();
+    let before = fs::read(&witness).unwrap();
+    replace(source);
+    let out = check();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("fresh (unchanged check input)"), "{out:?}");
+    let after = fs::read(&witness).unwrap();
+    // Only the metadata digest changes for a new inode holding the same bytes.
+    assert_ne!(before[..16], after[..16]);
+    assert_eq!(before[16..], after[16..]);
+    let mut corrupt = after.clone();
+    corrupt[31] ^= 0x80;
+    fs::write(&witness, corrupt).unwrap();
+    assert!(check().status.success());
+    assert_eq!(fs::read(&witness).unwrap(), after);
+    // This edit keeps the size but enables the ill-typed item.
+    replace(&source.replace("cfg(bad)", "cfg(all())").replace("fn bad()", "fn b()"));
+    assert_eq!(fs::metadata(&input).unwrap().len() as usize, source.len());
+    assert!(!check().status.success());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Exercise the metadata shortcut, including timestamps outside the
 /// racy-write window and a damaged slot with its witness still in place.
 #[test]
@@ -462,8 +634,15 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
     std::thread::sleep(std::time::Duration::from_millis(40));
     assert!(check().status.success());
     assert!(hit(&check()));
+    for args in [
+        &["check", "-j", "1", "--time", "a.rs"][..],
+        &["check", "--time", "-j", "2", "a.rs", "-j", "3"],
+    ] {
+        let out = cli(&dir, args);
+        assert!(out.status.success() && hit(&out), "{out:?}");
+    }
     let witness = entry(stamp);
-    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 32);
     let slot = entry(dir.join("cache/zust/check"));
     fs::write(&slot, b"bad header").unwrap();
     let rebuilt = check();
@@ -471,7 +650,14 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
     assert!(fs::metadata(&slot).unwrap().len() > 10);
     fs::write(&witness, b"bad").unwrap();
     assert!(check().status.success());
-    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 32);
+    let mut bytes = fs::read(&witness).unwrap();
+    bytes.push(0);
+    fs::write(&witness, bytes).unwrap();
+    let extra = check();
+    // The content hit must replace the invalid witness, even when its prefix matched.
+    assert!(extra.status.success(), "{extra:?}");
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 32);
     assert!(!cli(&dir, &["check", "--time", "--cfg", "bad", "a.rs"]).status.success());
     for name in ["ZUSTC_NO_STAMP", "ACG_TEST_CACHE_VAR"] {
         let out = Command::new(env!("CARGO_BIN_EXE_zustc"))
@@ -484,6 +670,18 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
             .unwrap();
         assert!(out.status.success() && !hit(&out), "{out:?}");
     }
+    // Keep the length constant and change only the last byte.
+    for (suffix, fresh) in [('x', false), ('x', true), ('y', false), ('y', true)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["check", "--time", "a.rs"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_SPLIT_VERIFY", "1")
+            .env("ACG_TEST_CACHE_VAR", format!("{}{suffix}", "a".repeat(1024)))
+            .output()
+            .unwrap();
+        assert!(out.status.success() && hit(&out) == fresh, "{out:?}");
+    }
     assert!(check().status.success());
     fs::write(&source, "fn main(){let _: u8 = false;}").unwrap();
     assert!(!check().status.success());
@@ -494,6 +692,44 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
 
 // A dev build can retain immediate offsets in the object for simple
 // integer edits. Run the same cases with serial and forked lowering.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn repeated_recordings_bind_their_own_callees_and_edits() {
+    use std::fmt::Write;
+
+    let dir = scratch("repeated-recordings");
+    let mut src = String::new();
+    for i in 0..64 {
+        writeln!(src, "fn leaf{i}(n: u32) -> u32 {{ n + {i} }}").unwrap();
+        writeln!(src, "fn wrap{i}(n: u32) -> u32 {{").unwrap();
+        writeln!(src, "    let mut k: u32 = 5;").unwrap();
+        writeln!(src, "    for j in 0..n {{ k += j * j; }}").unwrap();
+        writeln!(src, "    leaf{i}(k) + 2\n}}").unwrap();
+    }
+    src.push_str("fn main() {\n");
+    for i in 0..64 {
+        writeln!(src, "    println!(\"{{}}\", wrap{i}(3));").unwrap();
+    }
+    writeln!(src, "}}\n// {}", "padding ".repeat(8300)).unwrap();
+    for jobs in ["1", "3"] {
+        let run = |src: &str, increment: u32| {
+            fs::write(dir.join("rep.rs"), src).unwrap();
+            let build = cli(&dir, &["rep.rs", "-j", jobs, "-o", jobs]);
+            assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+            let out = Command::new(dir.join(jobs)).output().unwrap();
+            assert!(out.status.success());
+            let values = String::from_utf8(out.stdout).unwrap();
+            let expected: String = (0..64).map(|i| format!("{}\n", 12 + i + if i == 47 { increment } else { 0 })).collect();
+            assert_eq!(values, expected);
+        };
+        run(&src, 0);
+        let (before, after) = src.split_once("fn wrap47").unwrap();
+        let edited = format!("{before}fn wrap47{}", after.replacen(" = 5;", " = 9;", 1));
+        run(&edited, 4);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn standalone_literal_edits_match_clean_objects() {
@@ -547,6 +783,9 @@ fn main() {
             ("= 6;", "= 8;"),
             ("6", "6"),
             ("= 6;", "= 15;"),
+            ("11;", "5;"),
+            ("= 6;", "= 98;"),
+            ("+ 6", "+ 100"),
         ]
         .iter()
         .enumerate()
@@ -555,9 +794,12 @@ fn main() {
             if i == 5 {
                 source = source.replace("+ 6", "+ 4").replace("(6)", "(2)");
             }
+            if i == 9 {
+                source = source.replace("+ 6", "+ 40").replace("(6)", "(25)").replace("11;", "2;");
+            }
             fs::write(dir.join("a.rs"), source).unwrap();
             let (hit, stdout) = invoke(&file, false);
-            assert_eq!(hit, (1..7).contains(&i), "{jobs} jobs: {i}");
+            assert_eq!(hit, (1..10).contains(&i), "{jobs} jobs: {i}");
             let fresh = format!("fresh-{jobs}-{i}");
             assert_eq!(invoke(&fresh, false), (false, stdout.clone()), "{i}");
             assert_eq!(invoke("uncached", true), (false, stdout), "{i}");
@@ -626,6 +868,237 @@ fn direct_object_reuse_requires_unmodified_single_file_input() {
     build("include!(\"dep.rs\");", "inc");
     build("const NAME: Option<&str> = option_env!(\"TEST_NAME\");", "env");
     build("#[cfg(any())] fn absent() {}", "cfg");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn optimized_workspace_snapshot_rechecks_edits_and_preserves_summary_cache() {
+    let dir = scratch("opt-bodies");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u32 { 9 }\n").unwrap();
+    let source = r#"#[inline(always)]
+fn value() -> u32 { let v = 1; dep::value() + v }
+fn main() { let count = value(); let text = format!("Count: {count}"); println!("{}", text); }
+"#;
+    let run = |src: &str, expected: Option<&str>, hit: bool| {
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let build = |dest: &str, extra: &[&str]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zustc"));
+            cmd.args(["build", "ws.txt", "-o", dest, "-j", "1", "-O"])
+                .args(extra)
+                .current_dir(&dir)
+                .env("XDG_CACHE_HOME", dir.join("cache"));
+            if dest == "out" {
+                cmd.env("ZUSTC_PROG_CACHE_LOG", "1").arg("--time");
+            }
+            cmd.output().unwrap()
+        };
+        let result = build("out", &[]);
+        let fresh = build("fresh", &["--no-cache"]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert_eq!(result.status.success(), expected.is_some(), "{trace}");
+        assert_eq!(trace.contains("program: restored body snapshot"), hit, "{trace}");
+        if let Some(value) = expected {
+            for path in ["out/app", "fresh/app"] {
+                let output = Command::new(dir.join(path)).output().unwrap();
+                assert!(output.status.success());
+                assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value, "{trace}");
+            }
+        } else {
+            assert!(trace.contains(String::from_utf8_lossy(&fresh.stderr).trim()), "{trace}");
+        }
+        trace
+    };
+    run(source, Some("Count: 10"), false);
+    let label = source.replace("Count", "Value");
+    run(&label.replace("1;", "3;"), Some("Value: 12"), true);
+    run(&label.replace("1;", "8;"), Some("Value: 17"), true);
+    // An ordinary edit after the fast path should still find the unchanged summaries.
+    let change = source.replace("1;", "4;").replace("+ v", "- v");
+    let trace = run(&change, Some("Count: 5"), false);
+    assert!(trace.contains("1 items parsed"), "{trace}");
+    run(&change.replace("4;", "5;"), Some("Count: 4"), true);
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u32 { 8 }\n").unwrap();
+    // Only the declaration of this non-inlined dependency enters the
+    // binary's analysis. Its new object must still be linked.
+    run(&change.replace("4;", "3;"), Some("Count: 5"), true);
+    fs::write(dir.join("dep.rs"), "pub fn value() -> bool { false }\n").unwrap();
+    run(&change.replace("4;", "6;"), None, false);
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u32 { 8 }\n").unwrap();
+    let cache = dir.join("out/app.bprog");
+    let mut bytes = fs::read(&cache).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&cache, bytes).unwrap();
+    run(&change.replace("4;", "2;"), Some("Count: 6"), false);
+    run(&change.replace("4;", "1;"), Some("Count: 7"), true);
+    run(&change.replace("4;", "false;"), None, false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn optimized_workspace_reuses_declarations_and_rebuilds_changed_bodies() {
+    let dir = scratch("opt-declarations");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const BASE: u32 = 9;\n").unwrap();
+    let source = r#"#[inline(always)]
+fn value() -> u32 { dep::BASE + 1 }
+fn main() { println!("{}", value()); }
+"#;
+    let run = |src: &str, expected: Option<&str>, reuse: bool| {
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1", "-O"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), expected.is_some(), "{trace}");
+        assert_eq!(trace.contains("program: read"), reuse, "{trace}");
+        if let Some(value) = expected {
+            let output = Command::new(dir.join("out/app")).output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+        }
+    };
+    run(source, Some("10"), false);
+    run(&source.replace("+ 1", "- 1"), Some("8"), true);
+    run(&source.replace("dep::BASE + 1", "false"), None, true);
+    run(&source.replace("u32 { dep::BASE + 1", "bool { false"), Some("false"), false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_declaration_checks_keep_headers_separate_from_body_errors() {
+    let dir = scratch("workspace-declaration-checks");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 9;\n").unwrap();
+    let source = r#"trait Marker {}
+struct Good;
+impl Marker for Good {}
+struct Wrap<T: Marker = Good>(T);
+trait Get { type Value; }
+impl Get for Good { type Value = u32; }
+fn main() { let x: u32 = dep::N + 1; println!("{}", x); }
+"#;
+    let run = |src: &str, reused: bool, error: &str| {
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(trace.contains("program: reused declaration checks"), reused, "{src}: {trace}");
+        assert_eq!(result.status.success(), error.is_empty(), "{trace}");
+        assert!(trace.contains(error), "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "-j", "1", "--no-cache"]);
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    run(source, false, "");
+    run(&source.replace("+ 1", "- 1"), true, "");
+    run(&source.replace("dep::N + 1", "false"), true, "mismatched types");
+    run(&source.replace("= Good>", "= u32>"), false, "E0277");
+    run(&source.replace("impl Marker for Good {}", ""), false, "E0277");
+    run(&source.replace("type Value = u32;", ""), false, "E0046");
+    run(&source.replace("fn main()", "fn main() /* { */"), false, "");
+    run(&source.replace("fn main()", "fn main() /* { */").replace("+ 1", "- 1"), false, "");
+    run(&source.replace("type Value =", "/* marker */ type Value ="), false, "");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_impl_members_revalidate_owners_declarations_and_cycles() {
+    let dir = scratch("workspace-impl-members");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 9;\n").unwrap();
+    let original = "trait Get { type Value; }\nstruct S;\nimpl Get for S { type Value = u32; }\nfn main() { let x: u32 = dep::N + 1; println!(\"{}\", x); }\n";
+    let check = |source: &str, reuse: bool, diagnostic: &str| {
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(trace.contains("program: reused impl member checks"), reuse, "{trace}");
+        assert_eq!(result.status.success(), diagnostic.is_empty(), "{trace}");
+        assert!(trace.contains(diagnostic), "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "-j", "1", "--no-cache"]);
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    check(original, false, "");
+    check(&original.replace("+ 1", "- 1"), true, "");
+    check(&original.replace("dep::N + 1", "false"), true, "mismatched types");
+    let extra = original.replace("type Value =", "type Extra =");
+    check(&extra, false, "E0437");
+    check(&extra.replace("+ 1", "+ 2"), false, "E0437");
+    check(&original.replace("type Value =", "type Value = u32; type Value ="), false, "E0201");
+    check(&original.replace("type Value;", "type Extra;"), false, "E0437");
+    let cycle = original.replace("impl Get for S {", "impl Get for S where Self::Value: Copy {");
+    check(&cycle, false, "E0275");
+    check(&cycle.replace("+ 1", "+ 2"), false, "E0275");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_impl_bounds_revalidate_declarations_and_changed_bodies() {
+    let dir = scratch("workspace-impl-bounds");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 9;\n").unwrap();
+    let original = r#"trait Marker {}
+trait Need: Marker {
+    type Value: Marker;
+}
+struct Good;
+struct Other;
+impl Marker for Good {}
+impl Need for Good {
+    type Value = Good;
+}
+fn main() {
+    let x: u32 = dep::N + 1;
+    println!("{}", x);
+}
+"#;
+    let check = |source: &str, success: bool, reuse: bool| {
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), success, "{trace}");
+        assert_eq!(trace.contains("program: reused impl bounds"), reuse, "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "-j", "1", "--no-cache"]);
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    check(original, true, false);
+    check(&original.replace("dep::N + 1", "dep::N - 1"), true, true);
+    check(&original.replace("dep::N + 1", "false"), false, true);
+    let wrong_super = original.replace("Need for Good", "Need for Other");
+    check(&wrong_super, false, false);
+    check(&wrong_super.replace("dep::N + 1", "dep::N - 1"), false, false);
+    check(&original.replace("Value = Good", "Value = Other"), false, false);
+    // A failure after checking the impl bounds must not record success.
+    let overlap = original.replace("struct Other;", "struct Other; impl Marker for Good {}");
+    check(&overlap, false, false);
+    check(&overlap.replace("dep::N + 1", "dep::N + 2"), false, false);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -843,4 +1316,125 @@ fn standalone_body_reuse_requires_matching_context_and_a_valid_edit() {
         try_build(&edit(bad), option, false);
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_insertions_preserve_caller_and_panic_locations_after_doc_edits() {
+    let dir = scratch("workspace-insert");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nlib num num.rs\nbin app app.rs dep num\n").unwrap();
+    fs::write(dir.join("dep.rs"), "#[track_caller]\npub fn at() -> u32 { std::panic::Location::caller().line() }\n").unwrap();
+    fs::write(dir.join("num.rs"), "pub fn sample() -> u32 { 41 }\n").unwrap();
+    let src = r#"
+pub struct Value;
+fn main() {
+    println!("{} {} {}", dep::at(), num::sample(), std::panic::Location::caller().line());
+    other();
+    panic!("stop");
+}
+pub struct After;
+fn other() {
+    println!("{}", dep::at());
+}
+"#;
+    let run = |out: &str, source: &str, body: bool, docs: bool| {
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let p = cli(&dir, &["build", "ws.txt", "-o", out, "--time"]);
+        let log = String::from_utf8_lossy(&p.stderr);
+        assert!(p.status.success(), "{log}");
+        assert_eq!(log.contains("recompiled edited function from workspace image"), body, "{log}");
+        assert_eq!(log.contains("updated source map for documentation"), docs, "{log}");
+        let p = Command::new(dir.join(out).join("app")).env_remove("RUST_BACKTRACE").output().unwrap();
+        assert!(!p.status.success());
+        assert!(String::from_utf8_lossy(&p.stderr).contains("app.rs:"), "{p:?}");
+        (p.stdout, p.stderr)
+    };
+    for (i, (function, item)) in [("main", "Value"), ("main", "After"), ("other", "Value")].iter().enumerate() {
+        let inc = format!("inc{i}");
+        assert_eq!(run(&inc, src, false, false).0, b"4 41 4\n10\n");
+        let header = format!("fn {function}() {{\n");
+        let edited = src.replace(&header, &format!("{header}    let _ = 1234u32;\n"));
+        assert_eq!(run(&inc, &edited, true, false), run(&format!("full{i}"), &edited, false, false));
+        let name = format!("pub struct {item}");
+        let documented = edited.replace(&name, &format!("/// Current name.\n{name}"));
+        assert_eq!(run(&inc, &documented, false, true), run(&format!("docs{i}"), &documented, false, false));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_insertions_reject_stale_images_and_invalid_statements() {
+    let dir = scratch("workspace-invalid");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nlib num num.rs\nbin app app.rs dep num\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub fn get() -> u32 { 3 }\n").unwrap();
+    fs::write(dir.join("num.rs"), "pub fn value() -> u32 { 10 }\n").unwrap();
+    let build = |out: &str, line: &str, error: Option<&str>| {
+        let code = format!("fn main() {{\n{line}    println!(\"{{}}\", dep::get() + num::value());\n}}\n");
+        fs::write(dir.join("app.rs"), code).unwrap();
+        let p = cli(&dir, &["build", "ws.txt", "-o", out, "--time"]);
+        let log = String::from_utf8_lossy(&p.stderr);
+        assert!(!log.contains("recompiled edited function from workspace image"), "{log}");
+        assert_eq!(p.status.success(), error.is_none(), "{log}");
+        if let Some(msg) = error {
+            assert!(log.contains(msg), "{log}");
+        }
+    };
+    build("inc", "", None);
+    build("inc", "    let _ = 300u8;\n", Some("out of range"));
+    build("inc", "    let _ = core::convert::missing(3u32);\n", Some("missing"));
+    build("cut", "", None);
+    let path = dir.join("cut/app.wimage");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    fs::write(path, bytes).unwrap();
+    build("cut", "    let _ = 1;\n", None);
+    build("dep", "", None);
+    fs::write(dir.join("num.rs"), "pub fn value(n: u32) -> u32 { n }\n").unwrap();
+    build("dep", "    let _ = 2;\n", Some("E0061"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_literal_edits_keep_previous_inodes_and_match_clean_links() {
+    let dir = scratch("integer-links");
+    let src = |value: &str| format!(
+        "fn main() {{\n    let n: u64 = {value};\n    println!(\"{{}}\", n);\n}}\n// {}\n",
+        "padding ".repeat(8350)
+    );
+    let build = |out: &str, cached: bool| {
+        let arg = if cached { "--time" } else { "--no-cache" };
+        let result = cli(&dir, &[arg, "sample.rs", "-o", out]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        trace
+    };
+    fs::write(dir.join("sample.rs"), src("8")).unwrap();
+    let initial = build("sample", true);
+    assert!(!initial.contains("cached link"), "{initial}");
+    fs::hard_link(dir.join("sample"), dir.join("first")).unwrap();
+    for value in ["24", "9", "8"] {
+        fs::write(dir.join("sample.rs"), src(value)).unwrap();
+        let trace = build("sample", true);
+        assert!(trace.contains("reused object with integer literals"), "{trace}");
+        if trace.contains("cached link") {
+            let before = fs::read(dir.join("first")).unwrap();
+            let after = fs::read(dir.join("sample")).unwrap();
+            assert_eq!(before.len(), after.len());
+            let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+            assert_eq!(changed, usize::from(value != "8"));
+        }
+        build("fresh", false);
+        for (name, expected) in [("sample", value), ("fresh", value), ("first", "8")] {
+            let o = Command::new(dir.join(name)).output().unwrap();
+            assert!(o.status.success());
+            assert_eq!(o.stdout, format!("{expected}\n").as_bytes(), "{trace}");
+        }
+        assert!(!dir.join("sample.o").exists());
+    }
+    fs::write(dir.join("sample.rs"), src("17")).unwrap();
+    let with_object = cli(&dir, &["--time", "--keep-obj", "sample.rs", "-o", "sample"]);
+    assert!(with_object.status.success());
+    assert!(!String::from_utf8_lossy(&with_object.stderr).contains("cached link"));
+    assert!(dir.join("sample.o").is_file());
+    fs::remove_dir_all(&dir).unwrap();
 }

@@ -130,21 +130,34 @@ fn prepare_workspace(units: &Path, seed: &[CrateSpec]) {
     // Start with a successful build's per-crate cache. These files are replaced,
     // never modified in place. Session checks their keys as usual. Never inherit
     // the whole-workspace stamp or binaries.
-    let Some((_, previous)) = caches.iter().take(3).find(|(_, p)| p.join("zust-ws.stamp").is_file()) else { return };
+    let Some((_, previous)) = caches.iter().take(3).find(|(_, p)| WorkspaceInputs::can_seed_libraries(p)) else { return };
     for c in seed {
-        let link = |ext: &str| {
-            let file = format!("{}.{ext}", c.name);
-            std::fs::hard_link(previous.join(&file), units.join(file))
-        };
-        // BodyRecord validates each dependency's interface and replaces the
-        // file on write. Seed it alongside the functions compiled with it.
-        for ext in ["cache", "prep", "load", "bodies"] {
-            let _ = link(ext);
-        }
-        if link("o").is_ok() && link("fp").is_ok() {
-            let _ = link("fp2");
-        }
+        seed_library(previous, units, &c.name);
     }
+}
+
+/// Seed only replace-on-write, fingerprinted per-crate files. Never
+/// copy the workspace stamp, executable or build script output.
+pub(crate) fn seed_library(previous: &Path, units: &Path, name: &str) {
+    let link = |ext: &str| {
+        let file = format!("{name}.{ext}");
+        std::fs::hard_link(previous.join(&file), units.join(file))
+    };
+    // BodyRecord validates each dependency's interface and replaces the
+    // file on write. Seed it alongside the functions compiled with it.
+    for ext in ["cache", "prep", "load", "bodies"] {
+        let _ = link(ext);
+    }
+    if link("o").is_ok() && link("fp").is_ok() {
+        let _ = link("fp2");
+    }
+}
+
+#[cfg(unix)]
+fn already_published(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let a = std::fs::metadata(src)?;
+    Ok(std::fs::symlink_metadata(dst).is_ok_and(|b| (a.dev(), a.ino()) == (b.dev(), b.ino())))
 }
 
 /// Publish the selected binary at its usual path, including on a cache hit.
@@ -152,12 +165,8 @@ fn prepare_workspace(units: &Path, seed: &[CrateSpec]) {
 /// over the previous binary in place: it may still belong to another build.
 fn publish_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let a = std::fs::metadata(src)?;
-        if let Ok(b) = std::fs::symlink_metadata(dst) && (a.dev(), a.ino()) == (b.dev(), b.ino()) {
-            return Ok(());
-        }
+    if already_published(src, dst)? {
+        return Ok(());
     }
     let tmp = dst.parent().unwrap().join(".zago-units/publish.tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -350,6 +359,9 @@ impl<'a> SharedWorker<'a> {
     }
 }
 
+// Keep release cfg and arithmetic semantics for host tools. The worker
+// runs only during compilation, so prefer fast code generation even when
+// emitting optimized code for the application.
 fn worker_options(o: &BuildOpts, deps: Option<&Store>) -> Options {
     let mut opts = Options {
         backend: native_backend(), prefer_minclif: true, no_cache: o.no_cache, opt: o.release, store: deps.cloned(), ..Options::default()
@@ -449,7 +461,7 @@ fn write_worker_sources(
     Ok(WorkerSource { entries, map, env, source_out_dir, nested_workers })
 }
 
-fn library_names<'a>(g: &Graph, nodes: impl Iterator<Item = &'a Node>) -> (BTreeMap<usize, String>, BTreeSet<String>) {
+pub(crate) fn library_names<'a>(g: &Graph, nodes: impl Iterator<Item = &'a Node>) -> (BTreeMap<usize, String>, BTreeSet<String>) {
     // The compiler namespace is unique per package. Preserve the Cargo
     // library name at each dependency edge, even when its target is renamed.
     let mut groups = BTreeMap::<&str, BTreeSet<usize>>::new();
@@ -503,7 +515,7 @@ fn compile_workers(
     o: &BuildOpts, opts: Options, all: &[CrateSpec], out: &Path,
     failed: Option<&mut Option<WorkspaceInputs>>, libraries: &[CrateSpec], profile: &Path,
 ) -> R<zust_core::session::WsReport> {
-    if opts.jobs >= 4 && !o.no_cache && !o.release && !libraries.is_empty() && !profile.join(".zago-units").exists()
+    if opts.jobs >= 4 && !o.no_cache && !libraries.is_empty() && !profile.join(".zago-units").exists()
         && let Ok(mut target) = session_opts(o, profile)
         && target.module_writer.is_none()
         && let early = independent_libraries(libraries)
@@ -524,6 +536,16 @@ fn compile_workers(
     }
 }
 
+type WorkerPlan = (PathBuf, Node, CrateSpec, Vec<(Node, CrateSpec)>);
+
+fn attach_worker(input: &mut CrateSpec, artifact: Artifact) {
+    input.root = artifact.path().with_file_name("stub.rs");
+    input.display = input.root.display().to_string();
+    input.deps.clear();
+    input.aliases.clear();
+    input.proc_macro = Some(artifact);
+}
+
 /// A single cold target can have many proc macros behind the same
 /// host libraries. Build their executables in the same session so the
 /// compiler only needs each resolved host node (and the bridge) once.
@@ -532,26 +554,67 @@ fn prebuild_workers(
     bs: &mut Runner<'_>, o: &BuildOpts, pms: &[Node], deps: &Store, built: &mut BTreeMap<Node, Artifact>, libraries: &[CrateSpec],
 ) -> R<()> {
     let parent = bs.out.join("proc-macro-workers");
-    if bs.store.is_some() || parent.exists() || o.release {
+    // A build script may already have built its own proc macros before
+    // we reach the target graph. Only skip those individual workers on
+    // a fresh target. Existing targets use the normal per-worker stamps.
+    let started_workers = parent.exists();
+    if started_workers && bs.out.join(".zago-units").exists() {
         return Ok(());
     }
-    let mut groups = Vec::new();
-    let mut nodes = BTreeSet::new();
-    let mut common = false;
-    for &pm in pms {
+    let mut pending = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<_> = pms.iter().rev().copied().collect();
+    while let Some(pm) = todo.pop() {
+        if !seen.insert(pm) { continue; }
         let mut inputs = bs.proc_macro_worker_specs(pm)?;
         let (_, spec) = inputs.pop().expect("the host graph contains the proc macro");
-        for (node, input) in &mut inputs {
-            // Workers which need another macro while compiling are
-            // handled recursively in build_proc_macro_worker.
-            if bs.g.pkgs[node.0].m.is_proc_macro() {
-                return Ok(());
+        let dir = worker_dir(bs, pm, &spec.name);
+        if started_workers && dir.exists() {
+            // A build script can have installed a worker required by
+            // one of this wave's host libraries. Validate its normal
+            // input stamp before counting it as available.
+            if dir.join("worker.inputs").is_file() {
+                build_proc_macro_worker(bs, o, pm, built, Some(deps), &[])?;
             }
-            input.shared = bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
+            continue;
+        }
+        // Include host-only proc macros that are absent from the target graph.
+        todo.extend(inputs.iter().map(|(node, _)| *node).filter(|node| bs.g.pkgs[node.0].m.is_proc_macro()));
+        pending.push((dir, pm, spec, inputs));
+    }
+    // A worker can call only previously installed macros. Release all
+    // locks between waves. A graph without a shared batch, or a failed
+    // dependency, still uses the ordinary recursive worker path.
+    for wave in 0.. {
+        let (groups, rest): (Vec<WorkerPlan>, _) = pending.into_iter().partition(|(_, _, _, inputs)| {
+            inputs.iter().all(|(node, _)| !bs.g.pkgs[node.0].m.is_proc_macro() || built.contains_key(node))
+        });
+        if groups.len() < 2 { break; }
+        let before = built.len();
+        let early = if wave == 0 { libraries } else { &[] };
+        prebuild_worker_wave(bs, o, deps, built, groups, early, wave, &rest)?;
+        if built.len() == before || rest.is_empty() { break; }
+        pending = rest;
+    }
+    Ok(())
+}
+
+fn prebuild_worker_wave(
+    bs: &Runner<'_>, o: &BuildOpts, deps: &Store, built: &mut BTreeMap<Node, Artifact>,
+    mut groups: Vec<WorkerPlan>, libraries: &[CrateSpec], wave: usize, rest: &[WorkerPlan],
+) -> R<()> {
+    let parent = bs.out.join("proc-macro-workers");
+    let mut nodes = BTreeSet::new();
+    let mut common = false;
+    for (_, _, _, inputs) in &mut groups {
+        for (node, input) in inputs {
+            if let Some(artifact) = built.get(node) {
+                attach_worker(input, artifact.clone());
+            }
+            input.shared = input.proc_macro.is_none()
+                && bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
             common |= !nodes.insert(*node);
         }
-        let dir = worker_dir(bs, pm, &spec.name);
-        groups.push((dir, pm, spec, inputs));
     }
     if !common {
         return Ok(());
@@ -559,7 +622,7 @@ fn prebuild_workers(
     // Acquire worker locks in a fixed order. A simultaneous ordinary
     // build may already have created a worker while we ran build scripts.
     groups.sort_by(|a, b| a.0.cmp(&b.0));
-    if groups.windows(2).any(|p| p[0].0 == p[1].0) || std::fs::create_dir(&parent).is_err() {
+    if groups.windows(2).any(|p| p[0].0 == p[1].0) || !parent.exists() && std::fs::create_dir(&parent).is_err() {
         return Ok(());
     }
     // Retain every lock until all the workers and stamps are installed.
@@ -577,19 +640,50 @@ fn prebuild_workers(
     let started = std::time::Instant::now();
     let loaded_at = std::time::SystemTime::now();
     let opts = worker_options(o, Some(deps));
-    let (names, _) = library_names(bs.g, nodes.iter().chain(pms));
+    let (mut names, _) = library_names(bs.g, nodes.iter().chain(groups.iter().map(|g| &g.1)));
+    // When only one version is needed in later waves, give it its
+    // public name here too. A different name misses the object store
+    // and nested macro expansions can refer to the public name.
+    // library_names reserves all public names before adding suffixes.
+    let (later, _) = library_names(bs.g, rest.iter().flat_map(|(_, pm, _, inputs)| {
+        inputs.iter().map(|(node, _)| node).chain(std::iter::once(pm))
+    }));
+    for (id, name) in later {
+        if let Some(current) = names.get_mut(&id)
+            && bs.g.pkgs[id].m.lib.as_ref().is_some_and(|lib| lib.name == name)
+        {
+            *current = name;
+        }
+    }
     if names.values().any(|name| name == "proc_macro") {
         return Ok(());
     }
     let mut workers = Vec::new();
     let mut all = Vec::new();
     let mut seen = BTreeSet::new();
-    for (index, (dir, pm, spec, inputs)) in groups.into_iter().enumerate() {
+    for (dir, pm, spec, inputs) in groups {
         let (ordered, mut crates): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
         let configuration = worker_configuration(&opts, &crates, &spec);
-        let source = write_worker_sources(&dir, &opts, &mut crates, spec, false, true)?;
+        // Restore individual workers before assigning shared graph
+        // indices. A hit must not leave a hole in the executable list.
+        // Never restore a worker that executes another macro from the global store.
+        let shared = bs.store.as_ref().filter(|_| crates.iter().all(|c| c.proc_macro.is_none()))
+            .map(|st| SharedWorker::new(st, &opts, &crates, &spec, &dir));
+        if let Some(cache) = &shared
+            && let Some(artifact) = cache.restore(&dir.join("worker"), &dir.join("worker.inputs"), &dir.join("stub.rs"), configuration)
+        {
+            if o.time {
+                eprintln!("  proc-macro worker {} from the store", spec.name);
+            }
+            built.insert(pm, artifact);
+            continue;
+        }
+        let index = workers.len();
+        let source = write_worker_sources(&dir, &opts, &mut crates, spec, shared.is_some(), true)?;
+        let shared = shared.filter(|_| !source.source_out_dir && source.nested_workers.is_empty());
         let mut inputs = WorkspaceInputs::default();
         inputs.add_source_map(&source.map);
+        inputs.files.extend(source.nested_workers);
         inputs.env = source.env;
         let exports = source.entries.iter().map(|e| e.kind.worker_export(&e.name)).collect::<Vec<_>>().join(" ");
         let mut exe = crates.pop().unwrap();
@@ -632,32 +726,76 @@ fn prebuild_workers(
         exe.name = names[&pm.0].clone();
         exe.exe = Some(format!("worker-{index}"));
         all.push(exe);
-        workers.push((pm, name, dir, configuration, inputs, exports));
+        workers.push((pm, name, dir, configuration, inputs, exports, shared));
     }
-    let out = parent.join("shared");
+    if workers.is_empty() { return Ok(()); }
+    let out = if wave == 0 { parent.join("shared") } else { parent.join(format!("shared-{wave}")) };
     std::fs::create_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    compile_workers(o, opts, &all, &out, None, libraries, &bs.out)?;
+    let mut ready = None;
+    let compile = || compile_workers(o, opts.clone(), &all, &out, None, libraries, &bs.out);
+    let track = workers.iter().any(|(.., cache)| cache.is_some());
+    let ((result, env), used_out_dir) = zust_core::cfg::recording_out_dir_read(track, || {
+        if track { zust_core::cfg::recording_env_reads(compile) } else { (compile(), vec![]) }
+    });
+    if let Err(error) = result {
+        // Linking follows compilation. One bad macro can leave many
+        // complete workers waiting for the linker. Retry the closed
+        // subset once, letting the session validate the fingerprints
+        // and regenerate the input manifest for this smaller graph.
+        let mut available = BTreeSet::new();
+        let mut exes = BTreeSet::new();
+        all.retain(|c| {
+            if !c.deps.iter().all(|d| available.contains(d)) || !out.join(format!("{}.o", c.name)).is_file() {
+                return false;
+            }
+            available.insert(c.name.clone());
+            if let Some(exe) = &c.exe {
+                exes.insert(exe.clone());
+            }
+            true
+        });
+        if exes.is_empty() || exes.len() == workers.len() {
+            return Err(error);
+        }
+        if o.time {
+            eprintln!("  linking {} completed proc-macro workers after {error}", exes.len());
+        }
+        Session::new(opts).build_workspace(&all, &out)?;
+        ready = Some(exes);
+    }
     let generated: Vec<_> = all.iter().filter(|c| !c.lib || c.name == "proc_macro").map(|c| c.root.as_path()).collect();
     if o.time {
-        eprintln!("  built {} proc-macro workers together: {:.2} ms", workers.len(), started.elapsed().as_secs_f64() * 1000.0);
+        let count = ready.as_ref().map_or(workers.len(), BTreeSet::len);
+        eprintln!("  built {count} proc-macro workers together: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
     let common_inputs = WorkspaceInputs::from_workspace(&out);
-    for (index, (pm, name, dir, configuration, mut inputs, exports)) in workers.into_iter().enumerate() {
+    for (index, (pm, name, dir, configuration, mut inputs, exports, shared)) in workers.into_iter().enumerate() {
+        let exe = format!("worker-{index}");
+        if ready.as_ref().is_some_and(|ready| !ready.contains(&exe)) { continue; }
         let worker = dir.join("worker");
-        std::fs::rename(out.join(format!("worker-{index}")), &worker).map_err(|e| format!("{}: {e}", worker.display()))?;
+        std::fs::rename(out.join(exe), &worker).map_err(|e| format!("{}: {e}", worker.display()))?;
         // Include all host dependencies in the stamp. A later change to
         // any one of them can only result in an ordinary per-worker build.
         if let Some(common) = &common_inputs {
             let compiler = Path::new("/proc/self/exe");
             let stub = dir.join("stub.rs");
             inputs.files.extend(common.files.iter().cloned());
-            inputs.env.extend(common.env.iter().cloned());
+            inputs.env.extend(common.env.iter().chain(&env).cloned());
             inputs.files.extend([compiler.to_owned(), worker.clone(), stub.clone()]);
             let mut exempt = generated.clone();
             exempt.extend([compiler, &worker, &stub]);
             if inputs.normalize() && inputs.unchanged_since(loaded_at, &exempt) {
                 let key = inputs.fingerprint(&configuration);
                 inputs.write_stamp(&dir.join("worker.inputs"), format!("{key}\t{exports}"));
+                // Only a complete host build with stable source inputs
+                // can be reused in another target directory. Retain all
+                // host dependencies, but omit generated shims and stubs.
+                if !used_out_dir && ready.is_none() && let Some(cache) = shared {
+                    inputs.files.retain(|p| !exempt.contains(&p.as_path()));
+                    if inputs.files.iter().all(|p| !p.starts_with(&bs.out)) {
+                        cache.put(&worker, inputs, &exports, loaded_at);
+                    }
+                }
             }
         }
         if o.time {
@@ -669,7 +807,7 @@ fn prebuild_workers(
 }
 
 
-fn build_proc_macro_worker(
+pub(crate) fn build_proc_macro_worker(
     bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>, deps: Option<&Store>, libraries: &[CrateSpec],
 ) -> R<Artifact> {
     if let Some(artifact) = built.get(&pm) {
@@ -687,11 +825,7 @@ fn build_proc_macro_worker(
         if package.is_proc_macro() {
             let artifact = build_proc_macro_worker(bs, o, node, built, deps, &[])
                 .map_err(|e| format!("host proc macro `{}`: {e}", package.name))?;
-            input.root = artifact.path().with_file_name("stub.rs");
-            input.display = input.root.display().to_string();
-            input.deps.clear();
-            input.aliases.clear();
-            input.proc_macro = Some(artifact);
+            attach_worker(&mut input, artifact);
         }
         // Registry host libraries are immutable. Path dependencies and
         // nested macro executables retain their own input tracking.
@@ -954,6 +1088,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     // (build scripts, dependencies first)
     let mut bs = Runner::new(g, &r, &target, &host, out_dir(g, o), o.release, o.bs_compiler, o.jobs, o.verbose);
     bs.time = o.time;
+    bs.script_workers = native_pms.then_some(o);
+    // Keep collecting independent errors per crate for workspace checks.
+    if errs.is_none() {
+        bs.prebuild_scripts(&order)?;
+    }
     let mut bs_out: BTreeMap<Node, build_script::Output> = BTreeMap::new();
     // (a check: a build script that fails is the error of its package's crates (below))
     let mut bs_err: BTreeMap<Node, String> = BTreeMap::new();
@@ -1594,7 +1733,7 @@ pub(crate) fn session_opts(o: &BuildOpts, out: &Path) -> R<Options> {
     match o.target.as_deref() {
         None | Some("x86_64-unknown-linux-gnu") => {
             opts.backend = native_backend();
-            opts.prefer_minclif = true;
+            opts.prefer_minclif = !o.release;
         }
         #[cfg(feature = "backends")]
         Some("wasm32-unknown-unknown") => {
@@ -1650,6 +1789,15 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
     let units = workspace_dir(&out, &crates);
     prepare_workspace(&units, if o.no_cache { &[] } else { &crates });
     if crates.iter().any(|c| !c.native_archives.is_empty()) {
+        crate::fresh::stop();
+    }
+    // Switching features can select an already built unit but replace
+    // the public executable. Its pre-publication observations would
+    // fail revalidation, so avoid collecting them in the first place.
+    #[cfg(target_os = "linux")]
+    if crate::fresh::recording() && crates.iter().filter_map(|c| c.exe.as_ref())
+        .any(|name| !already_published(&units.join(name), &out.join(name)).unwrap_or(false))
+    {
         crate::fresh::stop();
     }
     crate::fresh::workspace(&units, &crates);
@@ -1721,6 +1869,10 @@ fn native_dev_backend_has_its_own_cache_identity() {
     assert_ne!(opts.backend_id(), Options::default().backend_id());
     let release = session_opts(&BuildOpts { release: true, ..BuildOpts::default() }, Path::new("target")).unwrap();
     assert_eq!(release.backend_id(), pure.backend_id());
+    let worker = worker_options(&BuildOpts { release: true, ..BuildOpts::default() }, None);
+    assert!(worker.opt);
+    assert_eq!(worker.backend_id(), opts.backend_id());
+    assert_ne!(worker.backend_id(), release.backend_id());
     let mut other = opts;
     other.target = zust_core::target::Target::Aarch64Linux;
     let arm = other.backend_id();

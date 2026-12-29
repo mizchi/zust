@@ -148,6 +148,9 @@ pub struct Solver<'p> {
     /// Shape::Clo の st → (クロージャの関数 id, キャプチャの型変数, 注釈のない引数の位置)
     /// (the last: the closure's expression, which lives as long as the inference does)
     pub clo_info: crate::fxhash::FxMap<u32, (u32, Vec<u32>, Vec<usize>, *const crate::parse::Expr)>,
+    /// Shape::Clo の st of the closures whose body calls a method of a parameter with no type written
+    /// (ast_closure::probes_untyped_param): an object of the program's trait for callables does not give its types
+    pub probing_closures: crate::fxhash::FxSet<u32>,
     /// 後でもう一度見る関連型の境界 (呼び先, 型パラメータの型変数)
     pub late: Vec<(u32, Vec<Option<u32>>, bool)>,
     /// a call's callee and its generics' type variables, whose trait bounds may pick the one impl that fits a type not
@@ -207,8 +210,8 @@ pub(crate) struct DeferredOpaque {
     pub trait_args: Vec<u32>,
     /// the bound's associated types (`impl Parser<I, Output = O, Error = E>`)
     pub bindings: Vec<(String, u32)>,
-    /// what the bound takes and returns, of a callable one (`impl FnMut(I) -> IResult<I, char, E>`)
-    pub signature: Option<(Vec<u32>, u32)>,
+    /// Of an `impl Fn(A, ..) -> R` result (FnMut, FnOnce): trait_args are its inputs, then its output
+    pub callable: bool,
 }
 
 impl<'p> Solver<'p> {
@@ -251,6 +254,7 @@ impl<'p> Solver<'p> {
             partitions: vec![],
             clo_ctx: None,
             clo_info: Default::default(),
+            probing_closures: Default::default(),
             late: vec![],
             bound_hints: vec![],
             open_bindings: vec![],
@@ -1123,7 +1127,10 @@ impl<'p> Solver<'p> {
             (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_object_target(x, y).is_some() => {}
             // (`Box<RefCell<Max>>` and `Box<RefCell<Sum>>`, the branches of an `if` whose value is a `Box<RefCell<dyn
             // Obs>>`, each coerced: not one type)
-            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.tail_clash(x, y, 0) => {}
+            // Different concrete boxes may coerce separately to one trait
+            // object. Linking them would also change the return types of
+            // closures that allocated those boxes.
+            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_payload_clash(x, y) => {}
             (Some(Shape::Slc(x)), Some(Shape::Slc(y)))
             | (Some(Shape::Bx(x)), Some(Shape::Bx(y)))
             | (Some(Shape::Ptr(_, x)), Some(Shape::Ptr(_, y))) => {
@@ -1318,7 +1325,9 @@ impl<'p> Solver<'p> {
                 if matches!(t, Ty::Dyn(_)) && !self.dyn_fn_args.is_empty() && self.dyn_fn_unify(ka, st, n) {
                     return;
                 }
-                if let Some((ps, r)) = self.closure_sig(t) {
+                // (or an object's of the program's trait for callables, not for a closure that rustc's check of its body
+                // needs the parameter's type for: E0282 there)
+                if let Some((ps, r)) = self.closure_sig(t).or_else(|| (!self.probing_closures.contains(&st)).then(|| self.object_closure_sig(t)).flatten()) {
                     if ps.len() == n as usize {
                         // `dyn Fn` とは同じ型ではない (強制変換されるだけ) ので要素だけ単一化する
                         // (nor a type with holes, `let g: fn(_, _) -> _ = |x, y| y;`: linked, the closure would be
@@ -1375,6 +1384,14 @@ impl<'p> Solver<'p> {
             _ => None,
         }
     }
+    /// The (parameters, result) types a closure coerced to an object of one of the program's traits takes (from the
+    /// trait's one blanket impl for callables: Program::object_closure_sig)
+    #[cold]
+    #[inline(never)]
+    fn object_closure_sig(&self, t: Ty) -> Option<(Vec<Ty>, Ty)> {
+        let Ty::Dyn(s) = t else { return None };
+        self.prog.object_closure_sig(s, &|a| self.prog.resolve_env(a, self.env).ok())
+    }
     /// The (parameters, result) types of an `Fn(A) -> R` bound's texts, here
     fn bound_sig(&self, ps: &[crate::types::TySyn], r: &crate::types::TySyn) -> Option<(Vec<Ty>, Ty)> {
         let ps = ps
@@ -1394,6 +1411,11 @@ impl<'p> Solver<'p> {
         let mut f = f;
         loop {
             let r = self.find(f);
+            // (an `impl Fn(A) -> R` result whose hidden type waits for the call's type arguments: its bound's,
+            // `take(2usize)(i)` of nom 7's `fn take<C, Input, Error>(count: C) -> impl Fn(Input) -> IResult<..>`)
+            if self.shape[r as usize].is_none() && self.deferred_opaque.is_some() && let Some(callable) = self.opaque_callable(r, n) {
+                return Some(callable);
+            }
             match self.shape[r as usize] {
                 Some(Shape::Ref(_, i)) | Some(Shape::Bx(i)) => f = i,
                 Some(Shape::Clo(st, k) | Shape::Fnp(st, k, _)) if k as usize == n => {
@@ -1440,7 +1462,7 @@ impl<'p> Solver<'p> {
                     let Some(&cid) = self.prog.closure_of_struct.get(&b) else {
                         // A call through Deref<Target = dyn Fn(T)> constrains the
                         // receiver's T even before its initializer has a concrete type.
-                        let d = self.prog.method(b, "deref")?;
+                        let d = self.prog.std_method(b, "deref")?;
                         let sig = &self.prog.sigs[d as usize];
                         let Ty::Ref(false, target @ Ty::Dyn(_)) = sig.ret else { return None };
                         if sig.impl_trait.as_deref()?.rsplit("::").next()? != "Deref" { return None; }
@@ -1461,13 +1483,6 @@ impl<'p> Solver<'p> {
                     let ps = ps0.iter().map(|&p| self.known_g(p, &mut pv)).collect();
                     let r = self.known_g(r0, &mut pv);
                     return Some((ps, r));
-                }
-                None if self.deferred_opaque.is_some() => {
-                    if !self.gen_fns.is_empty() && let Some(signature) = self.gen_fn_sig(r, n) {
-                        return Some(signature);
-                    }
-                    let signature = self.opaque_witness(r)?.signature.clone()?;
-                    return (signature.0.len() == n).then_some(signature);
                 }
                 None if !self.gen_fns.is_empty() => return self.gen_fn_sig(r, n),
                 _ => return None,
@@ -1517,7 +1532,7 @@ impl<'p> Solver<'p> {
             let sig = &self.prog.sigs[id as usize];
             if !sig.is_generic() && params.len() == 1 && params[0] != ret {
                 let name = &self.prog.names[id as usize];
-                let group = self.prog.overloads.get(name).or_else(|| self.prog.overloads.get(name.split('#').next().unwrap_or(name)));
+                let group = self.prog.overloads.get(name).or_else(|| self.prog.overloads.get(crate::program::overload_key(name)));
                 if !group.map_or(&[id][..], Vec::as_slice).iter().any(|&c| self.prog.sigs[c as usize].params == params) {
                     params = sig.params.clone();
                 }
@@ -1822,7 +1837,7 @@ impl<'p> Solver<'p> {
         let receiver = Ty::Struct(prog.instantiate(base, parameters).ok()?);
         let iter = prog.std_into_iter_assoc(receiver, "IntoIter")?;
         if iter == receiver {
-            let next = &prog.sigs[prog.method(base, "next")? as usize];
+            let next = &prog.sigs[prog.std_method(base, "next")? as usize];
             let blanket_iterator = next.impl_trait.as_deref() == Some("Iterator")
                 && !prog.user_traits.contains("Iterator")
                 && next.self_ty.is_some_and(|ty| {
@@ -1921,6 +1936,26 @@ impl<'p> Solver<'p> {
         Some(value)
     }
 
+    // A prelude guard has an inherent deref helper and no explicit
+    // associated type declaration. Reuse its element variable, including
+    // when the element will only be determined later.
+    fn builtin_deref_var(&mut self, v: u32) -> Option<u32> {
+        let r = self.find(v);
+        let base = match self.shape[r as usize]? {
+            Shape::Ref(_, target) | Shape::Bx(target) => return Some(target),
+            Shape::Known(Ty::Ref(_, target) | Ty::Box(target)) => return Some(self.known(*target)),
+            Shape::Known(Ty::Struct(id)) => self.prog.base_of(id),
+            Shape::Adt(base, _, 1) => base,
+            _ => return None,
+        };
+        if self.is_guard(base) && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && let [target] = self.adt_view(v, base).as_slice()
+        {
+            return Some(*target);
+        }
+        None
+    }
+
     fn assoc_var_at(&mut self, v: u32, name: &str, depth: u8) -> Option<u32> {
         if depth >= 16 {
             return None;
@@ -1983,6 +2018,15 @@ impl<'p> Solver<'p> {
                 }
                 let qualified = name;
                 let (name, tr) = crate::ast_types::split_trait_assoc(qualified);
+                // A GAT's subject is the tuple of its receiver, trait arguments
+                // and GAT arguments. Only resolve the projection when all of
+                // them are known, using the same impl selection as substitution.
+                if prog.is_tuple(b) && crate::ast_types::gat_name(name).is_some() {
+                    if !self.known_in_full(v, 0) { return None; }
+                    let tuple = self.resolve(v)?;
+                    let result = prog.assoc_of(tuple, qualified)?;
+                    return Some(self.known(result));
+                }
                 if name == "__FlatStorage" && tr.is_none_or(|tr| tr == "__Flat") {
                     // Prelude adapters store themselves even if their closure type is still open.
                     if prog.struct_item.get(b as usize).is_some_and(|&item| item >= prog.prelude_from) {
@@ -2661,11 +2705,11 @@ impl<'p> Solver<'p> {
                 }
                 // (std's `Deref for &T`, `&mut T`, Box<T> and Vec<T>: `C: Deref<Target = [P::Subpixel]>` given a `&[u8]`
                 // makes P's Subpixel a u8, and so the `_` of a P that is a `Luma<_>` (image's `let i:
-                // ImageBuffer<Luma<_>, _> = ImageBuffer::from_raw(w, h, bytes)`))
-                if matches!(b.split('<').next().and_then(|tr| tr.trim().path_tail()), Some("Deref" | "DerefMut"))
+                // ImageBuffer<Luma<_>, _> = ImageBuffer::from_raw(w, h, bytes)`); a guard's by its element's variable)
+                if b.contains("Target") && matches!(b.split('<').next().and_then(|tr| tr.trim().path_tail()), Some("Deref" | "DerefMut"))
                     && !self.prog.user_traits.contains("Deref")
                     && let Some((_, target)) = crate::ast_summary::assoc_bindings(b).into_iter().find(|(an, _)| an == "Target")
-                    && let Some(actual) = self.projection_var(v, "Deref", &[], "Target")
+                    && let Some(actual) = self.builtin_deref_var(v).or_else(|| self.projection_var(v, "Deref", &[], "Target"))
                     && let Ok(want) = self.prog.resolve_g(&target, &names)
                 {
                     let w = self.known_g(want, pv);
@@ -3024,6 +3068,11 @@ impl<'p> Solver<'p> {
                 }
                 _ => continue,
             };
+            // A range passed to a concrete Into target can determine an
+            // unsuffixed endpoint from a unique From implementation.
+            if len == 1 && let Some(bound) = bounds.iter().find(|b| trait_arg(b, "Into").is_some()) {
+                self.hint_into(root, bound);
+            }
             let query = match bounds.iter().find_map(|bound| trait_arg(bound, "RangeBounds")) {
                 Some(TySyn::Prim(ty)) => Some(self.known(ty)),
                 Some(TySyn::Named(name)) => {
@@ -3201,7 +3250,16 @@ impl<'p> Solver<'p> {
                 let ir = self.find(inner);
                 if self.shape[ir as usize].is_none() && self.int_lit.get(ir as usize).copied().unwrap_or(false) {
                     self.int_by_traits(inner, bounds, Some(m));
+                } else if let Some(Shape::Arr(element, len)) = self.shape[ir as usize] {
+                    self.int_array_by_traits(element, len, bounds, Some(m));
                 }
+                continue;
+            }
+            // (or an array of them, `f([1, 2])` / `f(&[1, 2, 3])` with `fn f(x: impl AsSendBody)` and `impl<const N:
+            // usize> AsSendBody for [u8; N]` and `.. for &[u8; N]` only: the integer type whose array (or a reference to
+            // it) implements them, as rustc selects `[{integer}; 2]: AsSendBody`)
+            if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
+                self.int_array_by_traits(element, len, bounds, None);
                 continue;
             }
             // (or an instance of an ADT with one among its arguments, `indirect(vec![10, 20])` with `fn indirect<T:
@@ -3222,9 +3280,27 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// int_by_traits for the integer literals of an array of length len (or a reference to it)
+    #[cold]
+    #[inline(never)]
+    fn int_array_by_traits(&mut self, element: u32, len: u32, bounds: &[String], by_ref: Option<bool>) {
+        let root = self.find(element);
+        if self.shape[root as usize].is_some() || !self.int_lit.get(root as usize).copied().unwrap_or(false)
+            || len >= crate::types::CONST_LEN_BASE
+        {
+            return;
+        }
+        self.int_by_traits_of(element, bounds, by_ref, &|t| Ty::Array(intern(t), len));
+    }
+
     #[cold]
     #[inline(never)]
     fn int_by_traits(&mut self, v: u32, bounds: &[String], by_ref: Option<bool>) {
+        self.int_by_traits_of(v, bounds, by_ref, &|t| t);
+    }
+
+    /// The one integer type t whose `of(t)` (or a reference to it) meets bounds of traits of the program's
+    fn int_by_traits_of(&mut self, v: u32, bounds: &[String], by_ref: Option<bool>, of: &dyn Fn(Ty) -> Ty) {
         use crate::traits::Ans;
         let prog = self.prog;
         let mut own = vec![];
@@ -3241,7 +3317,7 @@ impl<'p> Solver<'p> {
         }
         let mut hit = None;
         for t in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize] {
-            let ty = by_ref.map_or(t, |m| Ty::Ref(m, intern(t)));
+            let ty = by_ref.map_or(of(t), |m| Ty::Ref(m, intern(of(t))));
             let mut answer = Ans::Yes;
             for b in &own {
                 answer = answer.and(prog.tdb.holds_exact(prog, ty, b));
@@ -3382,8 +3458,18 @@ impl<'p> Solver<'p> {
         if args.len() != vars.len() {
             return;
         }
+        let blanket = clauses.iter().any(|c| matches!(c.self_ty, None | Some(Ty::Param(_))));
         for (&a, v) in args.iter().zip(vars) {
-            let Ty::Param(_) = a else { continue };
+            let Ty::Param(_) = a else {
+                // (a type without parameters the impl writes, `impl Sink for W<u16>` or `.. for W<Option<u16>>`: an
+                // argument with a literal in it is that type, as rustc selects the one impl for `W<{integer}>`, not
+                // the i32 default)
+                if !blanket && !prog.has_param(a) && self.open_int_literal(v, 0) {
+                    let t = self.known(a);
+                    self.unify(v, t);
+                }
+                continue;
+            };
             let bounds: Vec<&crate::traits::Pred> = c.body.iter().filter(|p| p.ty == a).collect();
             if bounds.is_empty() {
                 continue;
@@ -3646,6 +3732,10 @@ impl<'p> Solver<'p> {
         }
     }
     pub fn deref_var(&mut self, v: u32) -> u32 {
+        self.deref_var_at(v, 0)
+    }
+
+    fn deref_var_at(&mut self, v: u32, depth: u8) -> u32 {
         let r = self.find(v);
         let sid = match self.shape[r as usize] {
             Some(Shape::Ref(_, i)) | Some(Shape::Ptr(_, i)) | Some(Shape::Bx(i)) => return i,
@@ -3671,7 +3761,7 @@ impl<'p> Solver<'p> {
             return self.with(Shape::Slc(*element));
         }
         // (a type with a Deref impl, `*b` of a `Ref<T>`: its target, as field_at takes it (`let p; p = &*b;`))
-        let d = self.prog.method(sid, "deref");
+        let d = self.prog.std_method(sid, "deref");
         match d.map(|d| self.prog.sigs[d as usize].ret) {
             Some(Ty::Ref(_, t)) if !self.prog.has_param(*t) && *t != Ty::Struct(sid) => self.known(*t),
             // (a target that names the impl's parameters, `impl<A: Array> Deref for SmallVec<A> { type Target =
@@ -3690,10 +3780,29 @@ impl<'p> Solver<'p> {
             }
             Some(Ty::Ref(_, Ty::Param(i))) => {
                 let vars = self.adt_view(v, self.prog.base_of(sid));
-                match d.and_then(|d| self.deref_arg(d, *i)).and_then(|k| vars.get(k)) {
-                    Some(&k) => k,
-                    None => self.var(),
+                let method = d.unwrap();
+                if let Some(&var) = self.deref_arg(method, *i).and_then(|k| vars.get(k)) {
+                    return var;
                 }
+                // An explicit *wrapper uses the same associated bound as
+                // the implicit deref in wrapper.clone().
+                let generics = &self.prog.sigs[method as usize].generics;
+                if let Some((name, _)) = generics.get(*i as usize) && !self.prog.user_traits.contains("Deref") {
+                    for (g, (_, bounds)) in generics.iter().enumerate() {
+                        if let Some(&var) = self.deref_arg(method, g as u8).and_then(|k| vars.get(k))
+                            && bounds.iter().any(|b| b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("Deref"))
+                                && crate::ast_summary::assoc_bindings(b).iter().any(|(n, ty)| n == "Target" && matches!(ty, crate::types::TySyn::Named(t) if t == name)))
+                        {
+                            if let Some(t) = self.builtin_deref_var(var) {
+                                return t;
+                            }
+                            if depth < 16 && self.find(var) != r {
+                                return self.deref_var_at(var, depth + 1);
+                            }
+                        }
+                    }
+                }
+                self.var()
             }
             // (String and Vec, whose derefs the compiler knows: `str`, `[T]`)
             None => {
@@ -3756,15 +3865,16 @@ impl<'p> Solver<'p> {
         match self.prog.field(b, name).filter(|_| self.prog.inaccessible_field(b, name, None).is_none()) {
             Some((ft, _)) => (self.field_var(ft, &vars), self.prog.field_path(b, name)),
             // (フィールドがなく Deref を実装した型 (`self.prog` で self: &Inf → Solver): deref の先のフィールド)
-            None => match self.prog.method(sid, "deref").map(|d| (d, self.prog.sigs[d as usize].ret)) {
+            None => match self.prog.std_method(sid, "deref").map(|d| (d, self.prog.sigs[d as usize].ret)) {
                 // (not to itself: `impl Deref for Foo { type Target = Foo }` would never end)
                 Some((_, Ty::Ref(_, t))) if depth < 128 && !self.prog.has_param(*t) && !matches!(t, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) && *t != Ty::Struct(sid) => {
                     let k = self.known(*t);
                     self.field_at(k, name, depth + 1)
                 }
-                // (a deref to the struct's own parameter, `Ref<T>` → `&T`: the argument's type variable)
-                Some((d, Ty::Ref(_, Ty::Param(i)))) if depth < 128 && self.deref_arg(d, *i).is_some_and(|k| k < vars.len()) => {
-                    let k = vars[self.deref_arg(d, *i).unwrap_or(0)];
+                // The target may come from a bound on another parameter,
+                // as in impl<T, R: Deref<Target = T>> Deref for View<R>.
+                Some((_, Ty::Ref(_, Ty::Param(_)))) if depth < 128 => {
+                    let k = self.deref_var(v);
                     self.field_at(k, name, depth + 1)
                 }
                 Some((d, Ty::Ref(_, t))) if depth < 128 && *t != Ty::Struct(sid) => match self.deref_struct_target(d, *t, &vars) {
@@ -4380,6 +4490,9 @@ impl<'p> Solver<'p> {
                     self.unify_argument(a, k);
                 }
                 let prog = self.prog;
+                if sig.trait_of.is_some() {
+                    self.callable_default_args(id, &mut pv);
+                }
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
                 self.int_lit_by_preds(id, &pv);
                 let open = self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
@@ -4411,6 +4524,44 @@ impl<'p> Solver<'p> {
                 r
             }
             None => self.var(),
+        }
+    }
+
+    // A default method can return a wrapper over the receiver and all of
+    // the trait parameters, even when no argument names them. Infer those
+    // parameters from the concrete callable before resolving an opaque tail.
+    pub(crate) fn callable_default_args(&mut self, id: u32, vars: &mut [Option<u32>]) {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if !sig.has_self || !sig.has_body || sig.self_ty.is_some() || !prog.tdb.has_callable_signatures() {
+            return;
+        }
+        let Some(tr) = sig.trait_of.as_deref() else { return };
+        let Some(&count) = prog.trait_ngen.get(tr) else { return };
+        if count <= 1 || vars.len() < count {
+            return;
+        }
+        let Some(recv) = vars[0] else { return };
+        let root = self.find(recv);
+        // A tuple's impl relates its output to the parsers it contains.
+        // An unresolved function item can still learn its type from
+        // the callback of a default method like (key, value).map(...).
+        if matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if prog.is_tuple(base))
+            && prog.tdb.callable_signature_template(tr, count - 1).is_some()
+        {
+            let args = vars[1..count].iter_mut().map(|x| *x.get_or_insert_with(|| self.var())).collect::<Vec<_>>();
+            self.hint_impl_args(root, tr, &args, None, 0);
+            return;
+        }
+        if let Some(ty) = self.resolve(recv)
+            && (matches!(ty, Ty::Fn(_)) && !prog.fnptr_impls.iter().any(|(_, t)| t == tr)
+                || matches!(ty, Ty::Struct(s) if prog.is_closure(prog.base_of(s))))
+            && let Some(args) = prog.tdb.callable_receiver_trait_args(prog, ty, tr, &vec![None; count - 1])
+        {
+            for (slot, arg) in vars.iter_mut().skip(1).zip(args) {
+                let value = self.known(arg);
+                if let Some(old) = *slot { self.unify(old, value); } else { *slot = Some(value); }
+            }
         }
     }
 
@@ -4470,6 +4621,7 @@ impl<'p> Solver<'p> {
             }
         };
         match t {
+            Ty::Ref(true, i) if self.prog.implements(*i, "Iterator") => self.prog.assoc_of(*i, "Item"),
             Ty::Ref(m, i) => elem_of(*i).map(|e| Ty::Ref(m, intern(e))),
             Ty::Array(e, _) => Some(Ty::Ref(false, e)),
             t => elem_of(t).or_else(|| self.prog.assoc_of(t, "Item")),
@@ -4491,6 +4643,20 @@ impl<'p> Solver<'p> {
         }
     }
 
+    fn adt_base_at(&self, root: u32) -> Option<u32> {
+        match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Struct(i))) => Some(self.prog.base_of(i)),
+            Some(Shape::Adt(base, ..)) => Some(base),
+            _ => None,
+        }
+    }
+
+    fn box_payload_clash(&mut self, x: u32, y: u32) -> bool {
+        let (x, y) = (self.find(x), self.find(y));
+        matches!((self.adt_base_at(x), self.adt_base_at(y)), (Some(a), Some(b)) if a != b)
+            || self.tail_clash(x, y, 0)
+    }
+
     /// x and y are two instances of one struct that may have an unsized tail (`RefCell<T: ?Sized>`) with an argument
     /// known to be another type in each (`RefCell<Max>` and `RefCell<Sum>`, or a struct holding those): pointers to
     /// them are not one type, but each coerces to one to the struct with the tail unsized (`Rc<RefCell<dyn Obs>>`).
@@ -4500,12 +4666,7 @@ impl<'p> Solver<'p> {
         if x == y || depth > 4 {
             return false;
         }
-        let base = |s: &Self, v: u32| match s.shape[v as usize] {
-            Some(Shape::Adt(b, ..)) => Some(b),
-            Some(Shape::Known(Ty::Struct(i))) => Some(s.prog.base_of(i)),
-            _ => None,
-        };
-        let (Some(b), Some(c)) = (base(self, x), base(self, y)) else { return false };
+        let (Some(b), Some(c)) = (self.adt_base_at(x), self.adt_base_at(y)) else { return false };
         if b != c || !self.prog.unsized_params.contains_key(&b) {
             return false;
         }
@@ -5112,6 +5273,27 @@ impl<'p> Solver<'p> {
                 continue;
             }
             if !prog.user_traits.contains(tr) {
+                // (a std trait without arguments, of an ADT not known in full: the one impl that fits it, as rustc
+                // selects it. `Box::new(Vec::new())` to a `Box<dyn Write>` or a `&mut v` of a `let mut v =
+                // Vec::new()` to a `&mut dyn Write`: `impl Write for Vec<u8>` makes it a `Vec<u8>`)
+                let root = self.find(v);
+                if !principal.contains('<') && let Some(Shape::Adt(_, st, len)) = self.shape[root as usize] {
+                    let tr = tr.path_tail().unwrap_or(tr);
+                    // (or one whose integer literal among its arguments the impl's type decides, `let mut v =
+                    // Vec::new(); v.push(1)` to a `&mut dyn Write`: `Vec<u8>`; not where an impl for any type could
+                    // be the one)
+                    let open_literal = self.adt_vars_of(st, len).into_iter().any(|a| self.open_int_literal(a, 0));
+                    if open_literal {
+                        let blanket = prog.sigs.iter().any(|sig| sig.impl_trait.as_deref()
+                            .is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr)
+                            && matches!(sig.self_ty, Some(Ty::Param(_))));
+                        if !blanket {
+                            self.hint_impl_of(v, tr, 0);
+                        }
+                    } else {
+                        pending.push((v, tr, None));
+                    }
+                }
                 continue;
             }
             let root = self.find(v);
@@ -5124,6 +5306,8 @@ impl<'p> Solver<'p> {
                 if literal {
                     self.int_by_traits(v, &[principal.to_string()], None);
                 } else {
+                    // (an integer literal among the ADT's arguments, `&W(3)` to a `&dyn Sink`: the one impl's)
+                    self.int_lit_by_impl(v, tr.path_tail().unwrap_or(tr), 0);
                     pending.push((v, tr, None));
                 }
                 continue;
@@ -5290,9 +5474,12 @@ impl<'p> Solver<'p> {
         // F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`: the impl's signature at the bound's arguments, the
         // only impl a closure can be of. What a call of an adapter gives the parsers it wraps, `preceded(char('\\'),
         // alt((map(one_of(..), ..), ..)))(i)` of cexpr: their I, as rustc infers it)
-        if !literal && matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
+        // (also an `impl Fn(I) -> IResult<I, O, E>` result whose hidden type waits for its call's type arguments, which
+        // this gives: `map_res(take(3usize), f)(i)` of nom 7, whose `take` captures a `let c = count.to_usize()`)
+        let open_opaque = self.shape[root as usize].is_none() && self.deferred_opaque.is_some();
+        if !literal && (matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..))) || open_opaque)
             && let Some((signature, template)) = self.prog.tdb.callable_signature_template(tr, args.len())
-            && !self.known_in_full_m::<true>(root, 0, &mut Default::default())
+            && (open_opaque || !self.known_in_full_m::<true>(root, 0, &mut Default::default()))
             && let Some((params, result)) = self.callable(root, signature.params.len())
         {
             let mut variables = vec![];
@@ -5311,16 +5498,30 @@ impl<'p> Solver<'p> {
         }
         // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
         // of `F: Parser<I, O, E>`)
+        let known_subject = !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..) | Shape::Ref(..)))
+            || self.known_in_full_m::<true>(root, 0, &mut Default::default()));
+        // A parser adapter can be the argument itself. Use its impl
+        // bounds to relate it to the inner parser, whether the inner
+        // callable is still open (eof.void()) or only the adapter's
+        // input and error parameters are open (a byte's .void()).
+        let components = match self.shape[root as usize] {
+            Some(Shape::Adt(base, ..)) => self.prog.is_tuple(base)
+                || !self.prog.is_closure(base)
+                    && self.prog.structs[base as usize].placeholder.is_none()
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                    && (depth > 0 || !known_subject || self.prog.tdb.has_callable_signatures() && self.has_open_callable(root, 0)),
+            Some(Shape::Known(Ty::Char)) => depth > 0,
+            Some(Shape::Ref(..)) => matches!(self.resolve(root), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_) | Ty::Array(..)))),
+            _ => false,
+        } && self.prog.tdb.callable_signature_template(tr, args.len()).is_some();
         let open_pointer = matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.prog.is_tuple(base))
             && args.iter().any(|&arg| {
                 let r = self.find(arg);
                 matches!(self.shape[r as usize], Some(Shape::Fnp(..))) && !self.known_in_full(r, 0)
             });
-        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..) | Shape::Ref(..)))
-            || self.known_in_full_m::<true>(root, 0, &mut Default::default()))
-        {
+        if known_subject {
             let inferred = self.hint_known_subject_args(root, tr, args, caller);
-            if inferred || !open_pointer {
+            if inferred || !open_pointer && !components {
                 return inferred;
             }
         }
@@ -5329,6 +5530,8 @@ impl<'p> Solver<'p> {
         }
         let prog = self.prog;
         let mut candidates = prog.impl_targs[tr].iter().enumerate().filter(|(_, (st, params, _))| {
+            // callable_signature_template requires a single blanket impl of this arity.
+            if components && matches!(st, Ty::Param(_)) { return false; }
             let mut fit = ImplFit { concrete: Some(Default::default()), ..ImplFit::default() };
             if args.len() != params.len() || !self.fits_in(root, *st, 0, &mut fit)
                 || !args.iter().zip(params).all(|(&arg, &param)| self.fits_in(arg, param, 0, &mut fit))
@@ -5396,10 +5599,20 @@ impl<'p> Solver<'p> {
         for (&arg, &param) in args.iter().zip(params) {
             self.unify_pat(arg, param, &mut vars, 0);
         }
+        if components {
+            // An output such as (A, B) or I::Slice can contain
+            // variables that only the impl's predicates will decide.
+            for (&arg, &param) in args.iter().zip(params) {
+                // Reuse Self, including the instantiated array length.
+                let formal = if param == *st { root } else { self.known_g(param, &mut vars) };
+                self.unify(formal, arg);
+            }
+        }
         let open_callable = prog.tdb.has_nominal_callable_bounds() && self.has_open_callable(root, 0);
         // (an impl whose where clause puts a part of its type under a trait with a callable blanket impl: nom's `impl<I,
         // O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Alt<I, O, E> for (A, B)`, whose parts are parsers still open)
-        let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(sid) if prog.is_tuple(sid));
+        let tuple = matches!(*st, Ty::Struct(sid) if prog.is_tuple(sid));
+        let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(_)) && (components || tuple);
         if (self.deferred_opaque.is_some() || open_callable || callable_parts || open_pointer)
             && let Some((predicates, callables)) = prog.tdb.impl_head_bounds(tr, *st, params, *n)
         {
@@ -5429,6 +5642,28 @@ impl<'p> Solver<'p> {
                         let formal = self.known_g(arg, &mut vars);
                         self.unify(formal, actual);
                     }
+                } else if components && !self.gen_fns.is_empty()
+                    && let root = self.find(subject)
+                    && self.shape[root as usize].is_none()
+                    && prog.tdb.callable_signature_template(&predicate.tr, args.len()).is_some()
+                {
+                    let arguments = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
+                    self.hint_trait_bounded_fn_items(&[(subject, &predicate.tr, Some(arguments))], caller);
+                // A tuple can implement a different trait from its elements
+                // (Alt<I, O, E> for two Parser<I, O, E> values). A known
+                // callable can supply missing arguments to its siblings.
+                } else if (components && predicate.tr == tr
+                        || callable_parts && tuple)
+                    && let Some(ty) = self.resolve(subject)
+                    && (matches!(ty, Ty::Struct(s) if prog.is_closure(prog.base_of(s)))
+                        || matches!(ty, Ty::Fn(_)) && !prog.fnptr_impls.iter().any(|(_, t)| *t == predicate.tr))
+                    && let Some(actual) = prog.tdb.callable_receiver_trait_args(prog, ty, &predicate.tr, &vec![None; args.len()])
+                {
+                    for (&arg, ty) in args.iter().zip(actual) {
+                        let formal = self.known_g(arg, &mut vars);
+                        let actual = self.known(ty);
+                        self.unify(formal, actual);
+                    }
                 } else if open_callable && !args.is_empty() && prog.impl_targs.contains_key(&predicate.tr)
                     && self.has_open_callable(subject, 0)
                 {
@@ -5437,7 +5672,8 @@ impl<'p> Solver<'p> {
                 } else if callable_parts && !args.is_empty()
                     && prog.tdb.callable_signature_template(&predicate.tr, args.len()).is_some()
                     && let root = self.find(subject)
-                    && matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
+                    && (matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
+                        || components && matches!(self.shape[root as usize], Some(Shape::Ref(..) | Shape::Known(_))))
                 {
                     let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
                     self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);
@@ -5492,7 +5728,15 @@ impl<'p> Solver<'p> {
 
     fn opaque_trait_args(&mut self, value: u32, name: &str, count: usize) -> Option<Vec<u32>> {
         let witness = self.opaque_witness(value)?;
-        (witness.trait_name == name && witness.trait_args.len() == count).then(|| witness.trait_args.clone())
+        (!witness.callable && witness.trait_name == name && witness.trait_args.len() == count).then(|| witness.trait_args.clone())
+    }
+
+    /// The inputs and the output of the `impl Fn(A, ..) -> R` result that a value is, of a call whose type arguments
+    /// are not all known yet (DeferredOpaque::callable), for a call of it with n arguments
+    pub(crate) fn opaque_callable(&mut self, value: u32, n: usize) -> Option<(Vec<u32>, u32)> {
+        let witness = self.opaque_witness(value).filter(|witness| witness.callable && witness.trait_args.len() == n + 1)?;
+        let (output, inputs) = witness.trait_args.split_last()?;
+        Some((inputs.to_vec(), *output))
     }
 
     /// Whether it picked an impl (and unified v with its self type)
@@ -5527,6 +5771,23 @@ impl<'p> Solver<'p> {
         if depth > 4 || self.resolve(v).is_some() {
             return false;
         }
+        self.hint_impl_of(v, tr, depth)
+    }
+
+    /// Whether an integer literal of no known type yet is v or among its parts (`Cursor<Vec<{integer}>>`)
+    fn open_int_literal(&mut self, v: u32, depth: u32) -> bool {
+        let r = self.find(v);
+        match self.shape[r as usize] {
+            None => self.int_lit[r as usize],
+            _ if depth > 4 => false,
+            Some(Shape::Ref(_, i) | Shape::Bx(i) | Shape::Arr(i, _) | Shape::Slc(i)) => self.open_int_literal(i, depth + 1),
+            Some(Shape::Adt(_, st, len)) => self.adt_vars_of(st, len).into_iter().any(|a| self.open_int_literal(a, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// hint_impl of a value whose type is not known yet, or of an ADT with an integer literal among its arguments
+    fn hint_impl_of(&mut self, v: u32, tr: &str, depth: u32) -> bool {
         let r = self.find(v);
         let prog = self.prog;
         // An impl `impl<T: Bound> Adapter for T` forwards the same
@@ -6121,6 +6382,23 @@ impl<'p> Solver<'p> {
         self.collect_item_into(item, r)
     }
 
+    /// Element expected by a standard collection, also inside Option/Result.
+    /// A map takes a (key, value) pair. Its hasher is not part of the element.
+    fn collected_element(&mut self, base: u32, args: &[u32]) -> Option<u32> {
+        let name = self.prog.structs[base as usize].name.as_str();
+        if !self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        match (crate::prelude::unrenamed(name), args.len()) {
+            ("BTreeMap" | "HashMap", 2) | ("HashMap", 3) => {
+                Some(self.adt(self.prog.tuple_base(2), args[..2].to_vec()))
+            }
+            ("Rc" | "Arc", 1) => self.slice_element_var(args[0]),
+            ("Vec" | "HashSet" | "BTreeSet" | "BinaryHeap" | "VecDeque" | "LinkedList", 1) | ("HashSet", 2) => Some(args[0]),
+            _ => None,
+        }
+    }
+
     /// collect_into with the item's variable
     fn collect_item_into(&mut self, item: u32, r: u32) -> bool {
         let root = self.find(r);
@@ -6196,8 +6474,8 @@ impl<'p> Solver<'p> {
             _ => return false,
         };
         let name = self.prog.structs[b as usize].name.clone();
-        if matches!(name.as_str(), "Vec" | "BinaryHeap") && vars.len() == 1 {
-            self.unify(item, vars[0]);
+        if let Some(element) = self.collected_element(b, &vars) {
+            self.unify(item, element);
         } else if matches!(name.as_str(), "Option" | "Result") && !vars.is_empty() {
             // Option and Result wrap the element of the inner collection, whichever it is, with the same error.
             let inner = self.find(vars[0]);
@@ -6216,22 +6494,8 @@ impl<'p> Solver<'p> {
             let t = self.adt(tb, vec![vars[0], vars[1]]);
             self.unify(item, t);
         } else if self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
-            // (std's other collections, whose `FromIterator` is of their own element as well: a literal in the
-            // iterator is of the element's type, `(1..4).collect::<BTreeSet<u8>>()`. Not a program's type of the name,
-            // whose impls are its own)
-            match (crate::prelude::unrenamed(&name), vars.len()) {
-                ("HashSet" | "BTreeSet" | "VecDeque" | "LinkedList", 1) | ("HashSet", 2) => self.unify(item, vars[0]),
-                ("Rc" | "Arc", 1) => {
-                    let Some(element) = self.slice_element_var(vars[0]) else { return false };
-                    self.unify(item, element);
-                }
-                ("BTreeMap", 2) => {
-                    let tb = self.prog.tuple_base(2);
-                    let t = self.adt(tb, vec![vars[0], vars[1]]);
-                    self.unify(item, t);
-                }
-                _ => {}
-            }
+            // Leave unsupported standard collections to the remaining obligations.
+            return !matches!(crate::prelude::unrenamed(&name), "Rc" | "Arc");
         } else if !self.known_in_full(r, 0) && let Some(impls) = self.prog.impl_targs.get("FromIterator") {
             // A single impl like FromIterator<T> for Container<T> links
             // the element even when neither side has a concrete type yet.

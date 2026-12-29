@@ -29,7 +29,7 @@ fn lit_u64(t: &str) -> Option<u64> {
     u64::try_from(lit_u128(t)?).ok()
 }
 
-fn lit_u128(t: &str) -> Option<u128> {
+pub(crate) fn lit_u128(t: &str) -> Option<u128> {
     // (drop `_`, take the radix from the prefix, read while digits follow: a suffix such as `usize` is dropped)
     let t: String = t.chars().filter(|&c| c != '_').collect();
     let (radix, body) = if let Some(h) = t.strip_prefix("0x") {
@@ -104,7 +104,7 @@ fn local_unit(item: &crate::parse::Item, path: &[crate::parse::Seg]) -> bool {
 }
 
 /// Text of an integer const expression or None when the expression cannot be serialized here.
-pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
+pub fn const_expr_text(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Lit(t, _) => t.clone(),
         // A type alias need not evaluate a diverging array length until use.
@@ -126,14 +126,15 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
         {
             const_path_text(p, 0, true)?
         }
-        Expr::Path(Some(q), p) if p.segs.last().is_some_and(|s| s.args.is_empty() && s.fn_args.is_none()) => {
+        Expr::Path(Some(q), p) if p.segs.iter().all(|s| s.fn_args.is_none()) && p.segs.last().is_some_and(|s| s.args.is_empty()) => {
             let owner = const_ty_text(q, 0)?;
             match p.segs.as_slice() {
                 [member] => format!("<{owner}>::{}", member.name),
-                // (with the trait's arguments, which tell its impls for one type apart, `<S as Len<i32>>::SIZE`)
+                [tr, member] if tr.args.is_empty() => format!("<{owner} as {}>::{}", tr.name, member.name),
+                // (a trait's with its arguments, `<S as Tr<u8>>::C`)
                 [tr, member] => {
-                    let tr = const_path_text(&Path { segs: vec![tr.clone()], ..p.clone() }, 0, false)?;
-                    format!("<{owner} as {tr}>::{}", member.name)
+                    let of_trait = Path { call_origin: None, global: false, segs: vec![tr.clone()], pos: p.pos };
+                    format!("<{owner} as {}>::{}", const_path_text(&of_trait, 0, false)?, member.name)
                 }
                 _ => return None,
             }
@@ -476,7 +477,7 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     // (at the length, its line in the item's text: tysyn's only error with a position)
                     _ => match const_expr_text(x) {
                         // (`Self::N` in a struct's own field type: the struct's const)
-                        Some(t) if t.contains("Self::") || t.contains("<Self as ") => ArrLen::Const(self_in_text(&t, self_ty)),
+                        Some(t) if t.contains("Self::") || t.contains("Self as ") => ArrLen::Const(self_in_text(&t, self_ty)),
                         Some(t) => ArrLen::Const(t),
                         None => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                     },
@@ -780,6 +781,13 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("__VecDrain".into(), vec![tysyn(a, self_ty)?]));
     }
+    if (n == 1 && last.name == crate::prelude::STD_VEC_SPLICE) || (n >= 3 && std_root(n - 3) && p.segs[n - 2].name == "vec" && last.name == "Splice") {
+        let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
+            return Err("`vec::Splice` needs an iterator argument".to_string());
+        };
+        let it = tysyn(a, self_ty)?;
+        return Ok(TySyn::App("__VecSplice".into(), vec![TySyn::Assoc(Box::new(it.clone()), "Item".into()), it]));
+    }
     // `std::string::Drain<'a>` / `alloc::string::Drain<'a>`: what `String::drain` gives, the prelude's StrDrain. Not a
     // `Drain` of the program's own `mod string`
     if n >= 3 && std_root(n - 3) && p.segs[n - 2].name == "string" && last.name == "Drain" {
@@ -923,7 +931,9 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             // which do not take the pattern's type; the ones collected first, an IntoIter of the pieces)
             ("str", "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines" | "LinesAny") => return Ok(TySyn::Named("Split".into())),
             ("str", "Matches") => return Ok(TySyn::Named("Matches".into())),
-            ("str", "MatchIndices") => return Ok(TySyn::Named("MatchIndices".into())),
+            // Keep the pattern until type resolution. A set of chars
+            // and a predicate use a different iterator from a substring.
+            ("str", "MatchIndices") => return Ok(TySyn::App("MatchIndices".into(), tys()?)),
             // (split_terminator's by its pattern, as the call makes it: a `&str`'s, or a char's (the others' too))
             ("str", "SplitTerminator") => {
                 let by_str = tys()?.last().is_some_and(|p| matches!(p, TySyn::Ref(_, t) if matches!(**t, TySyn::Str)));
@@ -1091,7 +1101,11 @@ fn self_in_text(t: &str, self_ty: Option<&TySyn>) -> String {
     let mut i = 0;
     while i < t.len() {
         let word = |j: usize| j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_');
-        if t[i..].starts_with("Self") && (i == 0 || !word(i - 1)) && !word(i + 4) {
+        // (a string's text is no path: `"Self as ".len()`)
+        if let Some(n) = quoted_len(&t[i..], &out) {
+            out.push_str(&t[i..i + n]);
+            i += n;
+        } else if t[i..].starts_with("Self") && (i == 0 || !word(i - 1)) && !word(i + 4) {
             out.push_str(&n);
             i += 4;
         } else {
@@ -1101,6 +1115,25 @@ fn self_in_text(t: &str, self_ty: Option<&TySyn>) -> String {
         }
     }
     out
+}
+
+/// The length of the string literal that t begins with (its quotes with it), after the text `before` (`r#`)
+fn quoted_len(t: &str, before: &str) -> Option<usize> {
+    if t.starts_with("'\"'") {
+        return Some(3);
+    }
+    let body = t.strip_prefix('"')?;
+    let hashes = before.len() - before.trim_end_matches('#').len();
+    if before[..before.len() - hashes].ends_with('r') {
+        let end = format!("\"{}", "#".repeat(hashes));
+        return Some(body.find(&end)? + 1 + end.len());
+    }
+    let mut escaped = false;
+    body.bytes().position(|c| {
+        let end = c == b'"' && !escaped;
+        escaped = c == b'\\' && !escaped;
+        end
+    }).map(|k| k + 2)
 }
 
 fn self_name(a: &str, self_ty: Option<&TySyn>) -> String {

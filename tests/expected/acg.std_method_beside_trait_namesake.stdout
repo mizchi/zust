@@ -1,0 +1,263 @@
+-- add_assign_sah
+5
+-- add_sah
+3
+7
+-- as_ref_sah
+1
+rr
+r
+-- borrow_sah
+Some(2) Some(2)
+Some(2) None
+-- call_sah
+8
+-- clone_sad
+1 2 3
+4 4
+5
+6
+7
+2
+2
+8
+9
+-- clone_sah
+101 102 103
+104 4
+105
+106
+107
+102
+102
+108
+109
+-- cmp_sad
+1 3
+3
+1
+2
+5
+2
+1
+true
+false
+-- cmp_sah
+3 1
+1
+2
+1
+6
+1
+2
+false
+true
+-- default_sad
+0 0
+0
+1 0
+0
+0
+0
+-- default_sah
+7 7
+7
+1 7
+7
+7
+7
+-- deref_mut_sah
+5
+6
+-- deref_sah
+3 16
+5
+6
+-- drop_sah
+drop4 drop3 drop2 drop1 drop5 drop6 
+-- eq_sad
+false true
+false true
+false
+false
+false
+false
+false
+3
+false
+false
+-- eq_sah
+true false
+true true
+true
+true
+false
+true
+true
+2
+true
+true
+-- fmt_sah
+<1> [2] S { a: [3] }
+[[4]] Some([5]) <6>
+   <7>|
+<8>
+-- from_iter_sah
+3
+6
+-- from_sah
+3
+4
+2
+6
+-- from_str_gah
+3
+2
+-- from_str_hah
+3
+2
+-- from_str_sah
+3
+2
+-- hash_sad
+None None
+false
+false
+-- hash_sah
+Some(5) None
+true
+true
+-- index_mut_sah
+7
+1
+-- index_sah
+3 5
+5
+-- into_iter_sah
+0 1 2 
+[1, 0, 1]
+[(5, 0), (6, 1)]
+0..2
+-- into_sah
+3
+4
+5
+-- neg_sah
+-1
+-3
+-- next_sah
+1 2 3 [1, 2, 3]
+10 Some(3)
+1 2 Some(3)
+Some((1, 2))
+-- not_sah
+51
+-- partial_cmp_sad
+true false
+true
+true
+true
+true
+Some(Less)
+true
+-- partial_cmp_sah
+false true
+false
+false
+false
+false
+Some(Greater)
+false
+-- poll_sah
+Ready(4)
+-- source_sah
+w in
+-- sum_sah
+3
+-- to_string_gah
+<1>
+["<1>"]
+<2>
+-- to_string_hah
+<1>
+["<1>"]
+<2>
+-- to_string_sah
+<1>
+["<1>"]
+<2>
+-- try_from_sah
+3
+Some(1)
+-- write_sah
+3
+5
+-- write_str_gah
+3
+6
+-- write_str_hah
+3
+6
+-- write_str_sah
+3
+6
+-- as_ref_ta
+"w"
+"w"
+-- borrow_ta
+5
+5
+-- clone_ta
+105
+105
+-- cmp_ta
+Less
+Less
+-- default_ta
+7
+7
+-- deref_mut_ta
+5
+5
+-- deref_ta
+5
+5
+-- eq_ta
+true
+false
+-- extend_ta
+8
+11
+-- from_ta
+4
+4
+-- index_mut_ta
+5
+5
+-- index_ta
+5
+5
+-- into_iter_ta
+Some(5)
+Some(5)
+-- into_ta
+5
+6
+-- next_back_ta
+Some(0)
+Some(0)
+-- next_ta
+Some(1)
+Some(2)
+-- not_ta
+-6
+-6
+-- partial_cmp_ta
+Some(Less)
+Some(Less)
+-- to_string_ta
+"disp5"
+"disp5"
+-- write_str_ta
+7
+9

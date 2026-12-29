@@ -1914,7 +1914,7 @@ impl<T> Vec<T> {
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
     // (any range of usize, `v.splice(..0, it)` too, as std's `R: RangeBounds<usize>`)
-    pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, r: R, replace_with: I) -> __VecSplice<T, I> {
+    pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, r: R, replace_with: I) -> __VecSplice<'_, T, <I as IntoIterator>::IntoIter> {
         let n = self.len;
         let lo = match r.start_bound() {
             Bound::Included(s) => *s,
@@ -1936,7 +1936,7 @@ impl<T> Vec<T> {
         }
         let mut removed = self.split_off(lo);
         let tail = removed.split_off(hi - lo);
-        __VecSplice { vec: self as *mut Vec<T>, removed: removed.into_iter(), replace: Some(replace_with), tail: Some(tail) }
+        __VecSplice { vec: self, removed: removed.into_iter(), replace: Some(replace_with.into_iter()), tail: Some(tail) }
     }
     pub fn __flat_prep(&mut self) {
         self.reverse();
@@ -2306,14 +2306,7 @@ impl<T: Clone> Vec<T> {
         self.push(value);
     }
     pub fn fill(&mut self, value: T) {
-        let mut i = 0;
-        while i < self.len {
-            unsafe {
-                __exr_drop_in_place(self.ptr.add(i));
-                self.ptr.add(i).write(<T as Clone>::clone(&value));
-            }
-            i += 1;
-        }
+        __exr_slice_fill(self.as_mut_slice(), value);
     }
     pub fn to_vec(&self) -> Vec<T> {
         __exr_slice_to_vec(self.as_slice())
@@ -3942,15 +3935,22 @@ fn __exr_slice_fill_with<T, F: FnMut() -> T>(s: &mut [T], mut make: F) {
         *value = make();
     }
 }
+// (std's: a clone in each element but the last, which takes x itself)
 fn __exr_slice_fill<T: Clone>(s: &mut [T], x: T) {
     let n = s.len();
+    if n == 0 {
+        return;
+    }
     let p = s.as_mut_ptr();
-    let mut i = 0;
+    let mut i = 1;
     while i < n {
         unsafe {
-            *p.add(i) = x.clone();
+            *p.add(i - 1) = <T as Clone>::clone(&x);
         }
         i += 1;
+    }
+    unsafe {
+        *p.add(n - 1) = x;
     }
 }
 // (`s.copy_within(src, dest)`: the range's elements to dest, as memmove, so the two may overlap; std's panics for a
@@ -4642,9 +4642,7 @@ impl String {
         unsafe { &mut *(self.vec.as_mut_slice() as *mut [u8] as *mut str) }
     }
     pub fn clone(&self) -> String {
-        String {
-            vec: self.vec.clone(),
-        }
+        String::from(self.as_str())
     }
     /// `ToOwned` of a String (its `Clone`): `lib.to_owned()` with `lib: &String`
     pub fn to_owned(&self) -> String {
@@ -4937,13 +4935,16 @@ pub trait Iterator {
         (a, b)
     }
     // `it.unzip()` of (a, b) pairs: the a's and the b's
-    fn unzip<A, B>(self) -> (Vec<A>, Vec<B>) {
+    fn unzip<A, B, X: Default + Extend<A>, Y: Default + Extend<B>>(self) -> (X, Y)
+    where
+        Self: Iterator<Item = (A, B)>,
+    {
         let mut it = self;
-        let mut a: Vec<A> = Vec::new();
-        let mut b: Vec<B> = Vec::new();
+        let mut a: X = Default::default();
+        let mut b: Y = Default::default();
         while let Some((x, y)) = it.next() {
-            a.push(x);
-            b.push(y);
+            a.extend(Some(x).into_iter());
+            b.extend(Some(y).into_iter());
         }
         (a, b)
     }
@@ -7706,24 +7707,24 @@ impl<'a, T, F> Drop for __VecExtractIf<'a, T, F> {
 
 // `Vec::splice`'s iterator: the removed elements. On its drop the ones not taken are dropped, then the replacement
 // and the tail go back into the Vec
-pub struct __VecSplice<T, I> {
-    vec: *mut Vec<T>,
+pub struct __VecSplice<'a, T, I> {
+    vec: &'a mut Vec<T>,
     removed: IntoIter<T>,
     replace: Option<I>,
     tail: Option<Vec<T>>,
 }
 
-impl<T, I> Iterator for __VecSplice<T, I> {
+impl<'a, T, I> Iterator for __VecSplice<'a, T, I> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
         self.removed.next()
     }
 }
 
-impl<T, I> Drop for __VecSplice<T, I> {
+impl<'a, T, I> Drop for __VecSplice<'a, T, I> {
     fn drop(&mut self) {
         while let Some(_x) = self.removed.next() {}
-        let v = unsafe { &mut *self.vec };
+        let v = &mut *self.vec;
         if let Some(it) = self.replace.take() {
             for x in it {
                 v.push(x);
@@ -14010,6 +14011,10 @@ impl String {
     }
 }
 
+pub fn __exr_os_string_from_ref<T: __AsPathStr + ?Sized>(s: &T) -> OsString {
+    String::from(s.__as_path_str())
+}
+
 pub fn __exr_str_to_os_string<G>(s: &str) -> OsString {
     String::from(s)
 }
@@ -14669,8 +14674,8 @@ impl PathBuf {
         }
         self.push(name.__as_path_str());
     }
-    pub fn set_extension<S: __AsPathStr>(&mut self, e: S) -> bool {
-        let e = e.__as_path_str();
+    pub fn set_extension<S: __AsPathStr>(&mut self, extension: S) -> bool {
+        let e = extension.__as_path_str();
         let Some(stem) = __PathExt::file_stem(self.s.as_str()) else { return false };
         let end = stem.as_ptr() as usize - self.s.as_str().as_ptr() as usize + stem.len();
         self.s.truncate(end);
@@ -17621,6 +17626,19 @@ impl Default for Rc<str> {
 impl<T> Default for Rc<[T]> {
     fn default() -> Rc<[T]> {
         Rc { p: __rc_vec(Vec::new()) }
+    }
+}
+
+impl Rc<dyn Any> {
+    pub fn downcast<T: Any>(self) -> Result<Rc<T>, Self> {
+        if (*self).is::<T>() {
+            let p = Rc::into_raw(self);
+            // SAFETY: the type check identifies the original sized
+            // allocation. Transfer this strong reference exactly once.
+            unsafe { Ok(Rc::from_raw(p as *const T)) }
+        } else {
+            Err(self)
+        }
     }
 }
 
@@ -22667,6 +22685,14 @@ pub struct TypeId {
 // program's code)
 fn __type_id_static<T: ?Sized + 'static>() {}
 
+// Taking an intrinsic's address needs a monomorphized body.
+pub fn __exr_type_id_item<T: ?Sized + 'static>() -> TypeId {
+    TypeId::of::<T>()
+}
+pub fn __exr_type_name_item<T: ?Sized>() -> &'static str {
+    core::any::type_name::<T>()
+}
+
 /// `std::ptr::NonNull`
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NonNull<T> {
@@ -27509,13 +27535,18 @@ fn __exr_cleanup_allocation<T>(p: *mut u8) {
     unsafe { __exr_free(p); }
 }
 
+// A checkpoint belongs to one invocation. A nested catch runs its
+// callback in a separate scope and restores the caller's frame before
+// returning. Use an unaligned sentinel for "no catch" so it is distinct
+// from the null cleanup list of an active catch. Never link this marker.
 fn __exr_cleanup_head() -> *mut __ExrCleanup {
     let frame = __exr_current_catch();
-    if frame.is_null() { return 0usize as *mut __ExrCleanup; }
+    if frame.is_null() { return 1usize as *mut __ExrCleanup; }
     unsafe { (*frame).cleanups }
 }
 
 fn __exr_cleanup_restore(head: *mut __ExrCleanup) {
+    if head as usize == 1 { return; }
     let frame = __exr_current_catch();
     if !frame.is_null() { unsafe { (*frame).cleanups = head; } }
 }
@@ -27544,7 +27575,8 @@ fn __exr_cleanup_prefix(newest: *mut u8, oldest: *mut u8) {
     }
 }
 
-fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8), before: *mut u8) {
+fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8), before: *mut u8, head: *mut __ExrCleanup) {
+    if head as usize == 1 { return; }
     let frame = __exr_current_catch();
     if frame.is_null() { return; }
     unsafe {
@@ -27779,7 +27811,7 @@ fn __exr_hash<T>(x: &T) -> u64 {
     0
 }
 
-fn __exr_hash_with_trait<T: Hash>(x: &T) -> u64 {
+fn __exr_hash_with_trait<T: Hash + ?Sized>(x: &T) -> u64 {
     let mut state = DefaultHasher::new();
     Hash::hash(x, &mut state);
     state.finish()
@@ -29147,6 +29179,10 @@ impl<K, V> BTreeMap<K, V> {
         };
         BtIter { ks: self.ks.ptr as *const K, vs: self.vs.ptr as *const V, i: start, len: end }
     }
+    pub fn range_mut<Q: ?Sized + Ord, R: RangeBounds<Q>>(&mut self, range: R) -> __BtRMut<'_, K, V> where K: Borrow<Q> {
+        let it = self.range(range);
+        __BtRMut { inner: BtIterMut { ks: it.ks, vs: it.vs as *mut V, i: it.i, len: it.len } }
+    }
     pub fn iter_mut(&mut self) -> BtIterMut<K, V> {
         BtIterMut { ks: self.ks.ptr as *const K, vs: self.vs.ptr, i: 0, len: self.ks.len }
     }
@@ -29201,6 +29237,13 @@ impl<K, V> BTreeMap<K, V> {
             Some(k) => Some((k, self.vs.pop().unwrap())),
             None => None,
         }
+    }
+    pub fn first_entry(&mut self) -> Option<__BtOccupiedE<'_, K, V>> {
+        if self.ks.len == 0 { None } else { Some(__BtOccupiedE { map: self, idx: 0 }) }
+    }
+    pub fn last_entry(&mut self) -> Option<__BtOccupiedE<'_, K, V>> {
+        let n = self.ks.len;
+        if n == 0 { None } else { Some(__BtOccupiedE { map: self, idx: n - 1 }) }
     }
     pub fn entry(&mut self, k: K) -> __BtE<'_, K, V> {
         let (i, found) = self.bt_find(&k);
@@ -29437,6 +29480,10 @@ pub struct __BtRMut<'a, K, V> {
 impl<'a, K, V> Iterator for __BtRMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
     fn next(&mut self) -> Option<(&'a K, &'a mut V)> { self.inner.next() }
+}
+
+impl<'a, K, V> __BtRMut<'a, K, V> {
+    pub fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> { self.inner.next_back() }
 }
 
 pub struct BtIterMut<'a, K, V> {
@@ -35068,6 +35115,10 @@ impl Hash for char {
         state.write_u32(*self as u32);
     }
 }
+// (std's `impl Hash for ()`, which writes nothing: `().hash(&mut s)`, an `Arc<()>`'s and a `(u8, ())`'s)
+impl Hash for () {
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
+}
 impl Hash for str {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_str(self);
@@ -39866,7 +39917,7 @@ impl<T> Vec<T> {
         unsafe { &mut *self.ptr.add(index) }
     }
     pub fn leak<'a>(self) -> &'a mut [T] {
-        let (ptr, len) = (self.ptr, self.len);
+        let (ptr, len) = (self.as_slice().as_ptr() as *mut T, self.len);
         __core_forget(self);
         unsafe { core::slice::from_raw_parts_mut(ptr, len) }
     }
@@ -43937,10 +43988,12 @@ pub fn __core_once_with<T, F: FnOnce() -> T>(f: F) -> __IterOnceWith<T, F> {
 
 impl<T> IterMut<T> {
     pub fn as_slice(&self) -> &[T] {
-        unsafe { core::slice::from_raw_parts(self.ptr.add(self.i) as *const T, self.len - self.i) }
+        let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *const T } else { self.ptr as *const T };
+        unsafe { core::slice::from_raw_parts(data.add(self.i), self.len - self.i) }
     }
     pub fn into_slice<'a>(self) -> &'a mut [T] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.i), self.len - self.i) }
+        let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *mut T } else { self.ptr };
+        unsafe { core::slice::from_raw_parts_mut(data.add(self.i), self.len - self.i) }
     }
 }
 

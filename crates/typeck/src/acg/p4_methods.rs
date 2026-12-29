@@ -8,10 +8,19 @@ const CHAR_PREDS: [&str; 7] = ["is_alphabetic", "is_alphanumeric", "is_numeric",
 impl Cx<'_> {
     pub(crate) fn slice_non_null_data(&mut self, data: Value, element: Ty) -> Value {
         // Empty slices can have no allocation. Their data pointer is still non-null and aligned.
+        // (no other pointer to an element is less than its alignment)
         let alignment = self.prog.size_align(element).1;
         let dangling = self.b.ins().iconst(PTR, i64::from(alignment));
-        let null = self.b.ins().icmp_imm_u(IntCC::Equal, data, 0);
-        self.b.ins().select(null, dangling, data)
+        self.b.ins().umax(data, dangling)
+    }
+
+    /// The data pointer of `base`, a sequence to take a slice of, as the slice's: a Vec with no allocation has a null
+    /// one, which an `Option<&[T]>` has for its None. A slice's and an array's are never null
+    pub(crate) fn vec_data(&mut self, base: &Expr, data: Value, element: Ty) -> Value {
+        match self.peek(base).map(|t| self.strip_refs(t)) {
+            Some(Ty::Slice(_) | Ty::Array(..)) => data,
+            _ => self.slice_non_null_data(data, element),
+        }
     }
 
     pub(crate) fn slice_to_array_ref(source: Ty, target: Ty) -> bool {
@@ -612,9 +621,11 @@ impl Cx<'_> {
                 if mutable && self.std_struct_name(sid) != "String" {
                     return Ok(None);
                 }
-                let as_str = if mutable { "as_mut_str" } else { "as_str" };
+                if mutable {
+                    self.bk_mut_rvalue(r, Some(Ty::Unit), false, expr_start(r));
+                }
                 let e: Expr = Expr::MethodCall(
-                    Box::new(mcall(Expr::Paren(Box::new(r.clone())), as_str, vec![])),
+                    Box::new(self.string_text(Expr::Paren(Box::new(r.clone())), mutable)),
                     mc_name.clone(),
                     mc_tf.clone(),
                     mc_args.clone(), crate::parse::Span::default()
@@ -723,12 +734,14 @@ impl Cx<'_> {
                     self.bk_builtin_recv(mc, mc_recv, m, flows);
                 }
                 // Chunk, aligned and split views borrow the backing storage from any slice receiver.
-                if !matches!(rt, Ty::Array(..))
+                let view = !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
                         | "__exr_slice_align_to" | "__exr_slice_align_to_mut"
-                        | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
-                {
+                        | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut");
+                if view {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
+                } else if m && !matches!(rt, Ty::Array(..)) {
+                    self.bk_mut_builtin_recv(mc_recv);
                 }
                 if !matches!(rt, Ty::Array(..)) && matches!(f, "__exr_slice_strip_prefix" | "__exr_slice_strip_suffix") {
                     self.bk_slice_view(mc, mc_recv, false);
@@ -741,6 +754,7 @@ impl Cx<'_> {
                     }
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
+                let base = if vec_slice { self.slice_non_null_data(base, elem) } else { base };
                 let (fat, st) = (self.make_fat_v(base, len), Ty::Ref(m, intern(Ty::Slice(intern(elem)))));
                 let args: Vec<&Expr> = mc_args.iter().collect();
                 // (`split_first_chunk::<16>()`: the turbofish goes from the first type parameter of the prelude fn)
@@ -887,6 +901,8 @@ impl Cx<'_> {
                 // E0506, an iterator of a parameter's array returned as `impl Iterator` before 2024 E0700)
                 if matches!(rt, Ty::Array(..)) {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
+                } else if m {
+                    self.bk_mut_builtin_recv(mc_recv);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let fat = self.make_fat_v(base, len);
@@ -1001,6 +1017,7 @@ impl Cx<'_> {
                 self.b.ins().brif(c, inb, &[], outb, &[]);
                 self.b.switch_to_block(inb);
                 self.store_tag(out, oi, some_vi);
+                let base = self.vec_data(&*mc_recv, base, elem);
                 let p = self.elem_addr(base, lo, elem);
                 let n = self.b.ins().isub(hi, lo);
                 let fat = self.make_fat_v(p, n);
@@ -1072,6 +1089,7 @@ impl Cx<'_> {
                 Ok(Some((Some(out), ot)))
             }
             "swap" => {
+                self.bk_mut_builtin_recv(mc_recv);
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let [a1, a2] = args[..] else {
                     return err(SP, "swap needs two indices");
@@ -1142,6 +1160,9 @@ impl Cx<'_> {
                 Ok(Some((Some(res), Ty::Bool)))
             }
             "as_ptr" | "as_mut_ptr" => {
+                if name == "as_mut_ptr" {
+                    self.bk_mut_builtin_recv(mc_recv);
+                }
                 let (base, _, elem) = self.indexable(&*mc_recv)?;
                 let data = if matches!(rt, Ty::Ref(_, Ty::Slice(_))) {
                     self.slice_non_null_data(base, elem)
@@ -3196,10 +3217,14 @@ impl Cx<'_> {
 
     /// Track the implicit receiver borrow of a built-in method. Its result holds the loan when `flows` is set.
     pub(crate) fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+        self.bk_builtin_recv_as(mc, recv, Ty::Ref(m, intern(Ty::Unit)), flows);
+    }
+
+    pub(crate) fn bk_builtin_recv_as(&mut self, mc: &Expr, recv: &Expr, receiver: Ty, flows: bool) {
         if !self.bk_on() {
             return;
         }
-        let ev = self.bk_recv_ev(recv, Ty::Ref(m, intern(Ty::Unit)), flows);
+        let ev = self.bk_recv_ev(recv, receiver, flows);
         if let (true, Some(super::borrowck::Ev::Acc(_, super::borrowck::Acc::Borrow(ln), _))) = (flows, &ev) {
             self.bk.loan_of.insert(mc as *const Expr as usize, *ln);
         }

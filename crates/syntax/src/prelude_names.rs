@@ -29,6 +29,14 @@ pub(crate) const VALUE_OPERATOR_METHODS: &[(&str, &str)] = &[
     ("BitAnd", "bitand"), ("BitOr", "bitor"), ("BitXor", "bitxor"), ("Shl", "shl"), ("Shr", "shr"),
 ];
 
+/// The operator traits (their declarations are added only when the user impls one by hand)
+pub(crate) const OP_TRAITS: &[&str] = &[
+    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
+    "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
+    "Shl", "Shr", "Index", "IndexMut", "From", "Deref", "IntoIterator", "Error", "AsRef", "AsMut", "Into", "Borrow", "BorrowMut",
+    "FromIterator", "Extend", "Sum", "Product", "ToString",
+];
+
 /// Path segments that can request the PartialOrd function items.
 pub(crate) const PARTIAL_ORDER_METHOD_NAMES: &[&str] = &[
     "lt", "le", "gt", "ge", "r#lt", "r#le", "r#gt", "r#ge",

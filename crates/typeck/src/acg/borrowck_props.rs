@@ -13,7 +13,7 @@
 //! of memory on `Vec::insert` with a symbolic index even for sets of 4 elements, see formal/README.md.)
 
 use super::super::SP;
-use super::{BPlace, Moved, Proj, State, add_sorted, overlap, prefix};
+use super::{BPlace, Held, Moved, Proj, State, add_sorted, overlap, prefix};
 
 /// All sorted sets (no duplicates) of values below n
 fn all_sets(n: u32) -> Vec<Vec<u32>> {
@@ -30,7 +30,7 @@ fn bits(v: &[u32]) -> u32 {
 
 /// (local, loan) pairs `holds` says may be held, as bits (local * 8 + loan)
 fn pairs(s: &State) -> u64 {
-    s.holds.iter().fold(0, |b, (l, ls)| b | (bits(ls) as u64) << (l * 8))
+    s.holds.iter().fold(0, |b, (l, ls)| b | (bits(ls.as_slice()) as u64) << (l * 8))
 }
 
 fn moved_set(s: &State) -> u32 {
@@ -42,7 +42,26 @@ fn sets(s: &State) -> [u64; 5] {
 }
 
 fn well_formed(s: &State) -> bool {
-    sorted_set(&s.inited) && sorted_set(&s.dead) && sorted_set(&s.escaped) && s.holds.iter().all(|h| sorted_set(&h.1))
+    sorted_set(&s.inited) && sorted_set(&s.dead) && sorted_set(&s.escaped) && s.holds.iter().all(|h| sorted_set(h.1.as_slice()))
+}
+
+#[test]
+fn retaining_loans_keeps_a_canonical_sorted_set() {
+    for initial in all_sets(4) {
+        for keep in all_sets(4) {
+            let mut held = Held::sorted(initial.clone());
+            held.retain(|x| keep.contains(x));
+            let expected: Vec<u32> = initial.iter().copied().filter(|x| keep.contains(x)).collect();
+            assert_eq!(held.as_slice(), expected);
+            assert_eq!(held, Held::sorted(expected));
+            for x in (0..4).rev() {
+                assert_eq!(held.insert(x), !(initial.contains(&x) && keep.contains(&x)));
+                assert!(!held.insert(x));
+                assert!(sorted_set(held.as_slice()));
+            }
+            assert_eq!(held.as_slice(), &[0, 1, 2, 3]);
+        }
+    }
 }
 
 /// Every value of `holds` over locals 0..2 and loans 0..3, in the orders the analysis can make: a local's entry
@@ -92,7 +111,8 @@ fn all_states() -> Vec<State> {
         out.push(State { escaped: s, ..State::default() });
     }
     for h in all_holds() {
-        out.push(State { holds: h, ..State::default() });
+        let holds = h.into_iter().map(|(l, loans)| (l, Held::sorted(loans))).collect();
+        out.push(State { holds, ..State::default() });
     }
     for m in all_moved() {
         out.push(State { moved: m, ..State::default() });
@@ -241,8 +261,8 @@ fn large_joins_preserve_order_and_ignore_stale_indices() {
     for start in [16, 0, 8] {
         let mut a = State::default();
         let mut b = State::default();
-        a.holds = (start..start + 24).map(|l| (l, vec![2])).collect();
-        b.holds = (0..32).rev().map(|l| (l, vec![1, 2])).collect();
+        a.holds = (start..start + 24).map(|l| (l, Held::One(2))).collect();
+        b.holds = (0..32).rev().map(|l| (l, Held::Many(vec![1, 2]))).collect();
         let mut expected = a.holds.clone();
         for (local, loans) in &b.holds {
             match expected.iter_mut().find(|h| h.0 == *local) {

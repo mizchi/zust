@@ -19,6 +19,9 @@ counts as 10 ms (a no-op build takes 2: there the runner's noise would be most o
   <project> *          real crates (bench/scenarios.py): zago build (check, test) against cargo's
   rw <app> *           real apps on crates.io (bench/realworld.py): zago build (check, test) against cargo's
 
+Each gen1000 cold build starts in an empty output directory. Disk usage is the total size of all files there
+after the last cold build except for the executable. No-op and edit runs keep the preceding build's artifacts.
+
 Every edit of the development loop has a metric: an edit to a function's body, its signature, a struct's fields, a
 comment, a type error and its fix, `check` and `test`. The summary line counts the paths where zustc is ahead.
 
@@ -92,19 +95,25 @@ def gen1000(reps):
     src = os.path.join(d, "p.rs")
 
     def write(v):
-        open(src, "w").write(subprocess.run([sys.executable, os.path.join(ROOT, "bench/gen.py"), "1000", str(v)],
-                                            capture_output=True, text=True, check=True).stdout)
+        with open(src, "w") as f:
+            subprocess.run([sys.executable, os.path.join(ROOT, "bench/gen.py"), "1000", str(v)], stdout=f, check=True)
 
-    def tool(build, store):
+    def tool(build, exe):
+        # Give each cold sample an empty output directory. Deleting just
+        # the primary cache can leave a valid object or program image.
+        store = os.path.dirname(exe)
         colds, rss = [], []
         for _ in range(reps):
-            for p in store:
-                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else (os.path.exists(p) and os.remove(p))
+            if os.path.isdir(store):
+                shutil.rmtree(store)
+            os.makedirs(store)
             write(0)
             t, m = timed(build)
             colds.append(t)
             rss.append(m)
-        disk = sum(du(p) for p in store if os.path.exists(p))
+        # Count every incremental artifact, including sidecars. The
+        # source is outside this directory. Exclude the executable on both sides.
+        disk = du(store) - os.path.getsize(exe)
         noop = statistics.median(timed(build)[0] for _ in range(reps))
         edits = []
         for k in range(1, reps + 1):
@@ -113,10 +122,10 @@ def gen1000(reps):
         return {"cold": statistics.median(colds), "no-op": noop, "edit": statistics.median(edits),
                 "peak RSS": statistics.median(rss), "disk": disk}
 
-    exe = os.path.join(d, "z")
-    z = tool([ZUSTC, src, "-o", exe], [exe + ".cache", exe + ".o", exe + ".stamp"])
-    exe, inc = os.path.join(d, "r"), os.path.join(d, "r-incr")
-    r = tool(["rustc", "--edition", "2021", "-Awarnings", "-Cincremental=" + inc, src, "-o", exe], [inc])
+    exe = os.path.join(d, "zustc", "p")
+    z = tool([ZUSTC, src, "-o", exe], exe)
+    exe, inc = os.path.join(d, "rustc", "p"), os.path.join(d, "rustc", "r-incr")
+    r = tool(["rustc", "--edition", "2021", "-Awarnings", "-Cincremental=" + inc, src, "-o", exe], exe)
     return {"zustc": z, "rustc": r}
 
 
@@ -194,19 +203,34 @@ def measure(a):
     print("| metric | rustc / zustc |")
     print("|---|---:|")
     for k, v in res["ratios"].items():
-        print(f"| {k} | {v:.2f}x |")
+        print(f"| {k} | {format_ratio(v)} |")
     print()
     print(summary(res["ratios"]))
 
 
-def summary(ratios):
+def format_ratio(value):
+    """Keep a small lead or shortfall visible at the 1x boundary."""
+    text = f"{value:.2f}"
+    if text == "1.00" and value != 1:
+        text = f"{value:.4f}"
+        if text == "1.0000":
+            return "<1x" if value < 1 else ">1x"
+    return text + "x"
+
+
+def summary(ratios, *, details=True):
     """zustc ahead (a ratio above 1) on how many of the time metrics (sizes and memory left out)"""
     times = {k: v for k, v in ratios.items() if not k.endswith((" disk", " peak RSS"))}
     ahead = sum(1 for v in times.values() if v > 1)
-    behind = sorted((v, k) for k, v in times.items() if v <= 1)
+    behind = sorted((v, k) for k, v in times.items() if v < 1)
+    tied = sorted(k for k, v in times.items() if v == 1)
     out = f"zustc ahead on {ahead} of {len(times)} paths"
+    if not details:
+        return out
     if behind:
-        out += "; behind on: " + ", ".join(f"{k} ({v:.2f}x)" for v, k in behind)
+        out += " · behind on " + ", ".join(f"{k} ({format_ratio(v)})" for v, k in behind)
+    if tied:
+        out += " · tied on " + ", ".join(tied)
     return out
 
 
@@ -251,11 +275,11 @@ def check(a):
             continue
         bad = v < floor
         status |= bad
-        print(f"| {k} | {v:.2f}x | {floor:.2f}x | {'**below the floor**' if bad else ''} |")
+        print(f"| {k} | {format_ratio(v)} | {floor:.2f}x | {'**below the floor**' if bad else ''} |")
         if bad:
-            print(f"::error::{k}: rustc / zustc is {v:.2f}, below its floor {floor:.2f} (bench/rustc_ratio.txt)", file=sys.stderr)
+            print(f"::error::{k}: rustc / zustc is {format_ratio(v)}, below its floor {floor:.2f} (bench/rustc_ratio.txt)", file=sys.stderr)
     for k in sorted(set(head["ratios"]) - set(floors)):
-        print(f"| {k} | {head['ratios'][k]:.2f}x | - | no floor yet |")
+        print(f"| {k} | {format_ratio(head['ratios'][k])} | - | no floor yet |")
     return status
 
 
@@ -297,7 +321,8 @@ def site_run(head, sha=None, url=None):
 
     def put(row, tool, values, names=None):
         names = names or {}
-        times.setdefault(row, {})[tool] = {names.get(k, k): round(v, 1) for k, v in values.items()
+        # The page computes the ratios from these times. Round only for display.
+        times.setdefault(row, {})[tool] = {names.get(k, k): v for k, v in values.items()
                                            if k not in ("disk", "peak RSS") and isinstance(v, (int, float))}
 
     if "gen1000" in raw:
@@ -322,7 +347,7 @@ def site_run(head, sha=None, url=None):
                                          f"medians of {reps}" if reps else ""] if x),
         "source": "the weekly rustc ratio workflow (bench/rustc_ratio.py)",
         "url": url or "https://github.com/mizchi/zust/actions/workflows/rustc-ratio.yml",
-        "summary": summary(head.get("ratios", {})).split(";")[0],
+        "summary": summary(head.get("ratios", {}), details=False),
         "notes": {k: v for k, v in SITE_NOTES.items() if k.split()[0] in times},
         "times": times,
     }

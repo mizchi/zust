@@ -190,6 +190,33 @@ pub fn const_int(e: &Expr) -> R<i64> {
             Expr::Repeat(_, n) => const_int(n),
             _ => err("only integer literals are supported as discriminants"),
         },
+        // Macros can count repetitions with <[&str]>::len(&[stringify!(...), ...]).
+        // Only fold the inherent slice method and literal elements of the declared type.
+        Expr::Call(f, args) if let Expr::Path(Some(q), p) = &**f
+            && let PTy::Slice(element) = &**q
+            && matches!(p.segs.as_slice(), [m] if m.name == "len" && m.args.is_empty())
+            && let [Expr::Ref(false, array)] = args.as_slice()
+            && let Expr::Array(items) = &**array =>
+        {
+            let ty = tysyn(element, None)?;
+            let hint = match ty { TySyn::Prim(t) if t.is_int() => Some(t), _ => None };
+            for item in items {
+                match item {
+                    Expr::Lit(t, _) if lit_ty(t, hint).as_ref() == Some(&ty) => {
+                        if let Some(int) = hint {
+                            let bits = int.bits() - u32::from(int.signed());
+                            if crate::ast_types::lit_u128(t).is_none_or(|n| bits < 128 && n >= (1u128 << bits)) {
+                                return err("literal out of range for the slice element type");
+                            }
+                        }
+                    }
+                    Expr::Macro(path, _, _) if matches!(path.segs.as_slice(), [s] if s.name == "stringify")
+                        && matches!(&ty, TySyn::Ref(false, inner) if **inner == TySyn::Str) => {}
+                    _ => return err("expected a literal of the slice element type"),
+                }
+            }
+            Ok(items.len() as i64)
+        }
         // Constructing a capture-free closure does not execute its body.
         Expr::Match(value, arms) if let Expr::Closure(_, _, _, body, _) = &**value
             && matches!(**body, Expr::Lit(..))
@@ -526,6 +553,12 @@ fn adt_signature_bounds(g: &Generics) -> Vec<(String, String)> {
         let Bound::Trait(false, bp) = b else { return None };
         let seg = bp.segs.last()?;
         let callable = seg.fn_args.is_some() && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce");
+        if seg.name == "AsRef" && bp.segs.len() == 1
+            && matches!(seg.args.as_slice(), [crate::parse::GArg::Ty(PTy::Path(None, ty))]
+                if ty.segs.len() == 1 && ty.segs[0].name == "str")
+        {
+            return Some("AsRef<str>".into());
+        }
         (callable || !seg.args.is_empty() && bindings_only(bp)).then(|| seg.text.clone())
     };
     let mut v = Vec::new();
@@ -628,7 +661,9 @@ fn adt_field_bounds<'a>(g: &Generics, mut fields: impl Iterator<Item = &'a TySyn
     fn has_projection(ty: &TySyn) -> bool {
         match ty {
             TySyn::Assoc(base, member) => {
-                matches!(&**base, TySyn::Named(_)) && !member.contains(['#', ':']) || has_projection(base)
+                matches!(&**base, TySyn::Named(_)) && !member.contains(['#', ':'])
+                    || matches!(crate::ast_types::gat_name(member), Some((_, 0)))
+                    || has_projection(base)
             }
             TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
                 has_projection(inner)
@@ -1727,12 +1762,14 @@ fn may_hide_lifetimes(t: &PTy) -> bool {
             // (a module's item flattened with its path, `parse__Cursor`: its own name decides. A name of the program's
             //  own with `__` in it, `Foo__bar`, is not one: the part after `__` of a flattened type is its name, which
             //  starts with a capital letter)
-            let base = match s.name.rsplit_once("__") {
+            let written = crate::lexer::unhoisted(&s.name);
+            let base = match written.rsplit_once("__") {
                 Some((_, n)) if n.starts_with(|c: char| c.is_ascii_uppercase()) => n,
-                _ => s.name.as_str(),
+                _ => written,
             };
-            let std = matches!(base, "String" | "Vec" | "Box" | "Option" | "Result" | "Rc" | "Arc" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "str" | "Self")
-                || base.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+            // (nor is an item of a fn's body, `String__h1`, std's type of its name)
+            let std = written.len() == s.name.len() && (matches!(base, "String" | "Vec" | "Box" | "Option" | "Result" | "Rc" | "Arc" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "str" | "Self")
+                || base.chars().next().is_some_and(|c| c.is_ascii_lowercase()));
             let lts = s.args.iter().any(|a| matches!(a, crate::parse::GArg::Lifetime(_)));
             (!std && !lts) || s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) if may_hide_lifetimes(t)))
         }),
@@ -4225,24 +4262,52 @@ fn elided_target_anonymous(sig: &PSig) -> bool {
 
 /// Whether a type holds an `impl Trait` (an argument's: a type parameter of its own)
 pub fn has_impl(t: &PTy, depth: u32) -> bool {
+    any_impl_bounds(t, depth, &mut |bs| bs.is_some())
+}
+
+/// Test the bounds of each opaque type in a signature. At the traversal
+/// limit the caller decides how to handle unknown bounds.
+fn any_impl_bounds(t: &PTy, depth: u32, test: &mut impl FnMut(Option<&[Bound]>) -> bool) -> bool {
     use crate::parse::GArg;
     if depth > 16 {
-        return false;
+        return test(None);
     }
     match t {
-        PTy::Impl(_) => true,
-        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_impl(i, depth + 1),
-        PTy::Tuple(ts) => ts.iter().any(|t| has_impl(t, depth + 1)),
+        PTy::Impl(bs) => test(Some(bs)),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => any_impl_bounds(i, depth + 1, test),
+        PTy::Tuple(ts) => ts.iter().any(|t| any_impl_bounds(t, depth + 1, test)),
         PTy::Path(q, p) => {
-            q.as_deref().is_some_and(|q| has_impl(q, depth + 1))
+            q.as_deref().is_some_and(|q| any_impl_bounds(q, depth + 1, test))
                 || p.segs.iter().any(|s| {
-                    s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if has_impl(t, depth + 1)))
-                        || s.fn_args.as_ref().is_some_and(|(ins, o)| ins.iter().chain(o.as_deref()).any(|t| has_impl(t, depth + 1)))
+                    s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if any_impl_bounds(t, depth + 1, test)))
+                        || s.fn_args.as_ref().is_some_and(|(ins, o)| ins.iter().chain(o.as_deref()).any(|t| any_impl_bounds(t, depth + 1, test)))
                 })
         }
-        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if has_impl(&PTy::Path(None, p.clone()), depth + 1))),
+        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if any_impl_bounds(&PTy::Path(None, p.clone()), depth + 1, test))),
         _ => false,
     }
+}
+
+/// The method resolver caches one opaque placeholder per function.
+/// If the signature has several possible hidden types, keep the
+/// candidate instead of assigning one set of bounds to all of them.
+pub fn nested_opaque_dispatch_bounds(t: &PTy) -> Option<Vec<String>> {
+    if matches!(t, PTy::Impl(_)) { return None; }
+    let mut result = None;
+    let ambiguous = any_impl_bounds(t, 0, &mut |bs| {
+        if result.is_some() { return true; }
+        result = bs.and_then(opaque_dispatch_bounds);
+        result.is_none()
+    });
+    if ambiguous { None } else { result }
+}
+
+/// Bounds usable to exclude method candidates. Auto traits can be
+/// exposed by the hidden type even when the signature omits them.
+pub fn opaque_dispatch_bounds(bs: &[Bound]) -> Option<Vec<String>> {
+    let mut bounds = bound_names(bs).ok()?;
+    bounds.extend(["Sized", "Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"].map(String::from));
+    Some(bounds)
 }
 
 /// Whether a type names `Self` (`<Self as Tr>::Assoc`, `Vec<Self>`)
@@ -4672,6 +4737,18 @@ pub fn opaque_callable_hint(ty: &PTy) -> Option<PTy> {
     })
 }
 
+/// The parameter R returned by a call of F: FnMut(A) -> R. Its trait
+/// bounds constrain method calls even in a closure capturing F.
+pub fn callable_result_param(generics: &[(String, Vec<String>)], f: u8, arity: usize) -> Option<usize> {
+    let mut outputs = generics.get(f as usize)?.1.iter().filter_map(|bound| {
+        let (_, inputs, TySyn::Named(name)) = parse_fn_bound(bound)? else { return None };
+        if inputs.len() != arity { return None; }
+        generics.iter().position(|g| g.0 == name)
+    });
+    let index = outputs.next()?;
+    outputs.all(|other| other == index).then_some(index)
+}
+
 /// (kind, arguments, return value) if it is a bound of the form `Fn(A, B) -> R`
 pub fn parse_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
     // (one that is no Fn bound is told by its first word, before the cache)
@@ -4872,6 +4949,39 @@ fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn nested_opaque_bounds_must_be_unambiguous() {
+    let bounds = |ret| {
+        let file = parse_file(&format!("fn make() -> {ret} {{ loop {{}} }}")).unwrap();
+        let ItemKind::Fn(sig, _) = &file.items[0].kind else { unreachable!() };
+        nested_opaque_dispatch_bounds(sig.ret.as_ref().unwrap())
+    };
+    let found = bounds("Result<Guard<impl FnMut()>, ()>").unwrap();
+    assert!(found.iter().any(|b| b.starts_with("FnMut")));
+    assert!(found.iter().any(|b| b == "Send"));
+    assert!(bounds("Option<u8>").is_none());
+    assert!(bounds("impl Copy").is_none());
+    assert!(bounds("(impl FnMut(), impl Copy)").is_none());
+    assert!(bounds("(impl Copy, impl FnMut())").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn slice_len_of_literal_elements() {
+    let count = |s| const_int(&crate::parse::parse_expr(s).unwrap());
+    assert_eq!(count("<[u8]>::len(&[1, 255])"), Ok(2));
+    assert_eq!(count("<[&str]>::len(&[])"), Ok(0));
+    assert_eq!(count(r#"<[&str]>::len(&["x", stringify!(Y)])"#), Ok(2));
+    for invalid in [
+        "<[u8]>::len(&[256])", "<[i8]>::len(&[128])", "<[u8]>::len(&[1i32])",
+        "<[&str]>::len(&[true])", "<[u8]>::len(&[f()])", "Count::len(&[1])",
+        "<[u8] as Other>::len(&[1])", "<[u8]>::len([1])",
+    ] {
+        assert!(count(invalid).is_err(), "{invalid}");
+    }
 }
 
 #[cfg(test)]
@@ -6095,7 +6205,8 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
             // (a value the codes do not follow (`<() as Base>::Out`) keeps the header's outlives all the same:
             // its codes have the mark R_UNKNOWN, so that no tree is made of them)
             if ((s.any || has_object_default) && !v.contains(&crate::types::R_UNKNOWN)) || hdr_outlives {
-                sm.assoc_regions.push((sm.assocs.len() as u64, v));
+                let index = sm.assocs.len() as u64;
+                sm.assoc_regions.push((index, v));
             }
         }
     }
@@ -6258,7 +6369,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             _ => false,
         };
         let const_generic_tuple_constructor = simple_owner && !sig.has_self && sig.ret == ow.self_ty
-            && sig.params.iter().any(|ty| matches!(ty, TySyn::Ref(false, ty) if matches!(&**ty, TySyn::Array(..))));
+            && sig.params.iter().any(|ty| matches!(ty, TySyn::Array(element, _) if matches!(**element, TySyn::Named(_)))
+                || matches!(ty, TySyn::Ref(false, ty) if matches!(&**ty, TySyn::Array(..))));
         // (and a const fn of no parameters whose const parameters, of any integer type, a turbofish gives:
         // curve25519-dalek's `u32x8::splat_const::<0>()` of its avx2 constant tables)
         let turbofish_constructor = sig.is_const && simple_owner && !sig.has_self && sig.ret == ow.self_ty && sig.params.is_empty()
@@ -7214,21 +7326,15 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
         }
     }
     note_unit_const_fn(item, sm, &sig, fs, body, &name);
-    // Layout helpers can require a named bound even when they take no value arguments.
+    // A scalar const fn can combine a type with a simple named
+    // trait bound and integer const parameters, even without value
+    // arguments (e.g. a limit check using an associated constant).
+    // The evaluator checks the instantiated signature and bounds.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
         && sig.preds.is_empty()
-        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy" || bound.starts_with(CONST_GENERIC)))
-            || sig.params.is_empty() && sig.ret == TySyn::Prim(Ty::Usize)
-                && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
-                    !bound.contains(['<', '('])
-                }))
-            // (a value of a type parameter with a trait of its own, whose constants the body reads:
-            // `const fn output<T: MyTrait>(_: T) -> usize { <T as MyTrait>::ASSOC }`, given an opaque
-            // `impl MyTrait` value in an array length (impl-trait/in-ctfe))
-            || !sig.params.is_empty()
-                && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
-                    !bound.starts_with(CONST_GENERIC) && !bound.contains(['<', '('])
-                })))
+        && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
+            bound.starts_with(CONST_GENERIC) || !bound.contains(['<', '('])
+        }))
         && let Some(parameters) = fs.params.iter().map(|(pattern, _)| match pattern {
             Pat::Ident(false, _, name, None) => Some(name.clone()),
             Pat::Wild => Some("_".to_string()),
@@ -7339,7 +7445,10 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
             let hidden: Vec<&str> = o.generics.iter().map(|g| g.0.as_str()).collect();
             let self_ty = if hidden.is_empty() { Some(&o.self_ty) } else { None };
             let hidden = if self_ty.is_some() { hidden } else { std::iter::once("Self").chain(hidden).collect() };
-            let identity = format!("{:?} {:?}", o.self_ty, o.impl_trait).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            // (and its arguments: `impl Tr<u8> for S` and `impl Tr<u16> for S`)
+            let arguments = if o.trait_args.is_empty() { String::new() } else { format!("{:?}", o.trait_args) };
+            let identity = format!("{:?} {:?}{arguments}", o.self_ty, o.impl_trait).bytes()
+                .fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             initializer_callbacks(&format!("{}${n}${identity:x}", o.base), &item.init_text, sm, self_ty, &hidden)
         }
         Some(o) if matches!(t, PTy::Fn(..)) => {

@@ -324,7 +324,8 @@ pub(crate) fn prep_after_flattening(
     s3: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, mut spans: Option<&mut MacroSpans>, lap: &mut PassLaps,
 ) -> (String, Option<Vec<(usize, usize)>>) {
     let mut moved = None;
-    let hoisted = lexer::hoist_nested_items_parts_in(s3, crates, spans.as_deref_mut()).map(|(mut body, mut parts)| {
+    let mut cols = lexer::HoistColumns { fix: &mut *fix, line_of: &|line| Some(line) };
+    let hoisted = lexer::hoist_nested_items_parts_in(s3, crates, spans.as_deref_mut(), Some(&mut cols)).map(|(mut body, mut parts)| {
         let mut info: Vec<(usize, usize)> = Vec::new();
         let mut multiple_layers = false;
         let mut has_mod = false;
@@ -364,7 +365,19 @@ pub(crate) fn prep_after_flattening(
             }
             lexer::note_rewrite(&body.as_bytes()[..blanked], body.as_bytes(), &[(blanked, blanked, body.len() - blanked)]);
             if !nested { break; }
-            let Some((next, children)) = lexer::hoist_tail_parts_in(&body, blanked, crates, spans.as_deref_mut()) else { break };
+            // (an appended line, 1-based: the line written, but an item's first, whose columns are from the item's start)
+            let line_of = |line: u32| {
+                let mut at = first_appended_line + 1;
+                for &(written, more) in &info {
+                    if (line as usize) <= at + more {
+                        return (line as usize > at).then(|| (written + (line as usize - at)) as u32 + 1);
+                    }
+                    at += more + 1;
+                }
+                None
+            };
+            let mut cols = lexer::HoistColumns { fix: &mut *fix, line_of: &line_of };
+            let Some((next, children)) = lexer::hoist_tail_parts_in(&body, blanked, crates, spans.as_deref_mut(), &mut cols) else { break };
             multiple_layers |= !children.is_empty();
             body = next;
             parts = children;
@@ -1033,7 +1046,11 @@ fn spec_prep(
         let needs_check = !crate::prep_spec::reusable(r, key, src, spans_in.as_ref(), scope_lines, predicted);
         let statement = needs_check && memo.expanded && crate::prep_spec::reusable_statement(r, key, src, spans_in.as_ref(), scope_lines, predicted, crates, memo.rmeta_from);
         let member = needs_check && !statement && memo.expanded && crate::prep_spec::reusable_member(r, key, src, spans_in.as_ref(), scope_lines, predicted, crates);
-        if needs_check && !statement && !member && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
+        let argument = needs_check && !statement && !member && memo.expanded
+            && crate::prep_spec::reusable_argument(r, key, src, spans_in.as_ref(), scope_lines, predicted, memo.rmeta_from);
+        let literals = needs_check && !statement && !member && !argument && memo.expanded
+            && crate::prep_spec::reusable_literals(r, key, src, spans_in.as_ref(), scope_lines, predicted);
+        if needs_check && !statement && !member && !argument && !literals && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
             return false;
         }
         if ["ZUSTC_PREP_VERIFY", "ZUSTC_PREP_EXPAND_VERIFY", "ZUSTC_PREP_SPLIT_VERIFY", "ZUSTC_PREP_SPEC_MISS",
@@ -1046,12 +1063,14 @@ fn spec_prep(
             // predict_renamed preserved every recorded substitution.
             // An isolated statement adds no import, binding or std rename
             // target. A member suffix edit cannot change one either.
-            // Documentation still needs the full independent check.
+            // Mapped literals preserve token boundaries and also
+            // exclude the textual probes in std_renames_edits.
+            // Documentation and argument edits still need the independent check.
             let verify = std::env::var_os("ZUSTC_PREP_DOC_VERIFY").is_some();
-            if let Some(raw) = raw && (verify || !(statement || member))
+            if let Some(raw) = raw && (verify || !(statement || member || literals))
                 && std_renames(raw).as_deref().unwrap_or(raw) != src
             {
-                assert!(!(verify && (statement || member)), "internal: reused std renames differ from full preparation");
+                assert!(!(verify && (statement || member || literals)), "internal: reused std renames differ from full preparation");
                 return false;
             }
             if verify {
@@ -1061,6 +1080,8 @@ fn spec_prep(
         if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
             if statement { eprintln!("prep: reused statement preparation"); }
             else if member { eprintln!("prep: reused member preparation"); }
+            else if argument { eprintln!("prep: reused argument preparation"); }
+            else if literals { eprintln!("prep: reused mapped literals"); }
             else if needs_check { eprintln!("prep: reused doc preparation"); }
             else { eprintln!("prep: reused verified preparation"); }
         }

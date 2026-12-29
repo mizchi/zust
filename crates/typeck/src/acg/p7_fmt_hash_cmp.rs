@@ -315,6 +315,22 @@ impl Cx<'_> {
         None
     }
 
+    /// The program's impl of Debug / Display for a Box of its own type or object (`impl Debug for Box<dyn Shape>`):
+    /// its fmt, which takes the Box by reference, as the glue's x is. Selected before the Box's contents are
+    fn box_fmt(&self, ty: Ty, debug: bool) -> Option<u32> {
+        let Ty::Box(_) = ty else { return None };
+        let tr = if debug { "Debug" } else { "Display" };
+        if self.prog.prim_impls.is_empty() || !self.prog.prim_impls.contains(&(ty, tr.to_string())) {
+            return None;
+        }
+        let keys = [format!("Box::<{tr}>::fmt"), "Box::fmt".to_string()];
+        keys.iter().flat_map(|k| self.prog.overloads.get(k).into_iter().flatten().chain(self.prog.index.get(k)).copied()).find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.self_ty == Some(ty) && !sig.is_generic()
+                && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
+        })
+    }
+
     // A concrete impl for &X receives &&X. Select it before
     // forwarding formatting through the reference to X.
     fn reference_fmt(&self, ty: Ty, debug: bool) -> Option<u32> {
@@ -331,8 +347,10 @@ impl Cx<'_> {
     pub(crate) fn fmt_ok(&self, t: Ty, debug: bool) -> bool {
         match t {
             t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str) => true,
+            Ty::Never => true,
             Ty::Unit => debug,
             Ty::Ref(..) if self.reference_fmt(t, debug).is_some() => true,
+            Ty::Box(_) if self.box_fmt(t, debug).is_some() => true,
             Ty::Ref(_, i) | Ty::Box(i) => self.fmt_ok(*i, debug),
             Ty::Array(e, _) | Ty::Slice(e) => debug && self.fmt_ok(*e, debug),
             Ty::Dyn(s) => self.dyn_has_fmt(s, debug) || (debug && self.prog.dyn_any_debug(s)),
@@ -347,6 +365,13 @@ impl Cx<'_> {
                 let b = self.prog.base_of(sid);
                 let tr = if debug { "Debug" } else { "Display" };
                 if self.prog.impls.contains(&(b, tr.to_string())) {
+                    return true;
+                }
+                // (a type parameter's placeholder (zustc check of a generic fn): its bounds give the trait, `T: Display`
+                // or a trait with it among its supertraits. Its fmt glue is never run)
+                if let Some(bounds) = &self.prog.structs[sid as usize].placeholder
+                    && bounds.iter().any(|bound| self.prog.bound_implies(bound, &[tr], false, 0))
+                {
                     return true;
                 }
                 debug && self.prog.is_tuple(b)
@@ -452,6 +477,7 @@ impl Cx<'_> {
             {
                 None
             }
+            Ty::Box(_) if self.box_fmt(t, true).is_some() => None,
             Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.debug_lacking(*i, outer, depth + 1),
             Ty::Struct(sid) => {
                 let p = self.prog;
@@ -511,15 +537,25 @@ impl Cx<'_> {
             return Err(self.at(p.pos, message));
         }
         let span = SP;
-        if let Some(args) = self.macro_args_of(g) {
-            return self.fmt_macro_args(args, name);
-        }
-        let Some(parsed) = crate::ast_closure::macro_args_in(g, self.mbase) else {
-            return err(span, format!("`{name}!`: expected comma-separated expressions"));
+        let args = if let Some(args) = self.macro_args_of(g) {
+            args
+        } else {
+            let Some(parsed) = crate::ast_closure::macro_args_in(g, self.mbase) else {
+                return err(span, format!("`{name}!`: expected comma-separated expressions"));
+            };
+            // Keep the parsed expressions alive for tables keyed by their address.
+            let Expr::Tuple(kept) = self.keep_expr(Expr::Tuple(parsed)) else { unreachable!() };
+            kept.iter().collect()
         };
-        // (the re-read arguments are kept for the duration of the fn: to pass them to code that uses tables looked up by address)
-        let Expr::Tuple(kept) = self.keep_expr(Expr::Tuple(parsed)) else { unreachable!() };
-        let args: Vec<&Expr> = kept.iter().collect();
+        // Formatting reads its arguments through the last placeholder, but
+        // the resulting String owns the text. A break value can escape from
+        // inside the macro without going through that String.
+        if name == "format" && self.bk_on() && !args.iter().any(|e| super::breaks_value(e, 0)) {
+            self.bk_frame();
+            let r = self.fmt_macro_args(args, name);
+            self.bk_frame_end_quiet();
+            return r;
+        }
         self.fmt_macro_args(args, name)
     }
 
@@ -544,8 +580,8 @@ impl Cx<'_> {
             },
             None if newline || dest.is_some() => String::new(),
             // (`write!(f, concat!(stringify!($Rng), " {{ ... }}"))`: a format string made by concat! / stringify!)
-            Some(Expr::Macro(mp, g, _)) if mp.segs.len() == 1 && matches!(mp.segs[0].name.as_str(), "concat" | "stringify") => {
-                crate::acg::p5_loops_macros::lit_macro_text(&mp.segs[0].name, g).or_else(|e| err(SP, e))?
+            Some(Expr::Macro(mp, g, _)) if let Some(name) = mp.literal_macro_name() => {
+                crate::acg::p5_loops_macros::lit_macro_text(name, g).or_else(|e| err(SP, e))?
             }
             // (`format_args!(a!())` with no macro `a`: that is the error, before the format string's)
             Some(Expr::Macro(mp, _, _)) if mp.segs.len() == 1 && !crate::lexer::is_std_macro(&mp.segs[0].name) => {
@@ -660,7 +696,7 @@ impl Cx<'_> {
             return Err(self.at(at, message.to_owned()));
         }
         let mut slot = None;
-        if !self.inl.messages.is_empty() && matches!(name, "print" | "println" | "eprint" | "eprintln")
+        if !self.prog.opt && !self.inl.messages.is_empty() && matches!(name, "print" | "println" | "eprint" | "eprintln")
             && let [FmtPiece::Lit(text)] = &pieces[..] {
             let line = self.origin.diagnostic_pos(self.mbase).0;
             if self.inl.messages.get(&line) == Some(text) {
@@ -769,12 +805,15 @@ impl Cx<'_> {
                     owned_string = Some(s);
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(s, sref)], span)?.0.unwrap()
                 } else if let Some((id, takes_arguments)) = match t {
+                    // (the macro is the method call `w.write_fmt(..)`: also an inherent one, but where w's type is a
+                    // parameter in the generic body, whose bound's it is)
                     Ty::Struct(sid) => self.prog.method(sid, "write_fmt").filter(|&id| {
                         let sig = &self.prog.sigs[id as usize];
                         sig.impl_trait.is_none() && sig.has_self
+                            && !self.gen_ty(d, 0).is_some_and(|t| matches!(self.strip_refs(t), Ty::Param(_)))
                             && matches!(sig.params.as_slice(), [Ty::Ref(true, _), Ty::Struct(args)] if self.std_struct_name(*args) == "Arguments")
                     }).map(|id| (id, true))
-                        .or_else(|| self.prog.method(sid, "write_str").map(|id| (id, false)))
+                        .or_else(|| self.prog.std_method(sid, "write_str").map(|id| (id, false)))
                         .or_else(|| self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true))),
                     Ty::Ref(true, Ty::Slice(Ty::U8)) => self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true)),
                     _ => None,
@@ -881,6 +920,21 @@ impl Cx<'_> {
                             self.inl.emitted_messages.lock().unwrap().push((line, self.root, index));
                         }
                         self.make_fat_v(data, len)
+                    } else if self.prog.opt && index == 0 && name == "format" && !self.inl.messages.is_empty()
+                        // Match the written literal too. An escaped or raw string
+                        // in another invocation can produce the same text.
+                        && let Some(Expr::Lit(raw, _)) = fmt_arg
+                        && raw.strip_prefix('"').and_then(|x| x.strip_prefix(s.as_str())).is_some_and(|x| x.starts_with('{'))
+                        && let Some((&at, _)) = self.inl.messages.iter().find(|(_, text)| *text == s)
+                    {
+                        // Release builds keep the same constant and its static length.
+                        // Only a new, independently emitted data item is eligible.
+                        let index = self.datas.len();
+                        let value = self.str_const(s);
+                        if self.datas.len() == index + 1 {
+                            self.inl.emitted_messages.lock().unwrap().push((at, self.root, index));
+                        }
+                        value
                     } else {
                         self.str_const(s)
                     };
@@ -1106,7 +1160,9 @@ impl Cx<'_> {
                         dv = self.load_pointer_word(dv, 0);
                         dt = *i;
                     }
-                    if let Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) = dt {
+                    if let Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) = dt
+                        && self.box_fmt(dt, *debug).is_none()
+                    {
                         if *debug && self.prog.dyn_any_debug(s) {
                             let l = self.str_const("Any { .. }");
                             self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
@@ -1251,7 +1307,7 @@ impl Cx<'_> {
         let writes = |cx: &Self, t: Ty| {
             Some(t) == fty
                 || Some(t) == sty
-                || matches!(t, Ty::Struct(s) if cx.prog.method(s, "write_str").is_some())
+                || matches!(t, Ty::Struct(s) if cx.prog.std_method(s, "write_str").is_some())
                 || cx.prog.trait_fn_for("Write", "write_fmt", t).is_some()
         };
         // (through a `&mut` too: `write!(b, ..)` of a `b: &mut Box<String>` is `**b`)
@@ -1264,7 +1320,7 @@ impl Cx<'_> {
             // path writes through as it is, the Box's pair being the object's (`*b` is unsized))
             Some(Ty::Box(Ty::Dyn(_))) => None,
             Some(Ty::Box(inner)) => Some(*inner),
-            Some(t @ Ty::Struct(sid)) if !writes(self, t) && self.prog.method(sid, "deref_mut").is_some() => self.deref_target(sid),
+            Some(t @ Ty::Struct(sid)) if !writes(self, t) && self.prog.std_method(sid, "deref_mut").is_some() => self.deref_target(sid),
             _ => None,
         };
         match target {
@@ -1309,7 +1365,7 @@ impl Cx<'_> {
         let deref_mut = match d {
             Expr::Unary(op, x, _) if op == "*" => self
                 .bk_place(x)
-                .filter(|(_, t)| matches!(t, Some(Ty::Struct(sid)) if self.prog.method(*sid, "deref_mut").is_some())),
+                .filter(|(_, t)| matches!(t, Some(Ty::Struct(sid)) if self.prog.std_method(*sid, "deref_mut").is_some())),
             _ => None,
         };
         let is_deref_mut = deref_mut.is_some();
@@ -1458,7 +1514,7 @@ impl Cx<'_> {
         let span = SP;
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         let me = if debug { "__exr_debug" } else { "__exr_display" };
-        if let Some(id) = self.reference_fmt(t, debug) {
+        if let Some(id) = self.reference_fmt(t, debug).or_else(|| self.box_fmt(t, debug)) {
             self.call_dyn_impl_fmt(id, x, f)?;
             self.b.ins().return_(&[]);
             return Ok(());
@@ -1537,6 +1593,9 @@ impl Cx<'_> {
                 let h = if debug { "__exr_fmt_char_debug" } else { "__exr_fmt_char" };
                 self.call_named(h, vec![Ty::Unit], &[(f, fref), (v, Ty::Char)], span)?;
             }
+            // Formatting ! is unreachable, including the Err payload
+            // of an Ok value after map_err(|e| panic!("{}", e)).
+            Ty::Never => {}
             Ty::Unit => {
                 let l = self.str_const("()");
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
@@ -1573,11 +1632,10 @@ impl Cx<'_> {
                 let l = self.str_const("Any { .. }");
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
             }
-            Ty::Dyn(s) if self.dyn_impl_fmt(s, debug).is_some() => {
-                let (id, need_static) = self.dyn_impl_fmt(s, debug).unwrap();
-                if need_static {
-                    return err(SP, "the formatter requires a `'static` trait object");
-                }
+            // (the program's impl for the object, `impl Debug for dyn Shape`. One for the `'static` objects alone is
+            // called too: the glue does not see the object's lifetime, which the format site checks where it writes
+            // the object itself (`{:?}` of a `&'a dyn Shape`), and a field's `Box<dyn Shape>` is `'static`)
+            Ty::Dyn(s) if let Some((id, _)) = self.dyn_impl_fmt(s, debug) => {
                 self.call_dyn_impl_fmt(id, x, f)?;
             }
             Ty::Dyn(s) if self.dyn_has_fmt(s, debug) => {
@@ -1612,6 +1670,12 @@ impl Cx<'_> {
             Ty::Array(e, n) => {
                 let n = self.b.ins().iconst(types::I64, n as i64);
                 self.fmt_list(f, x, n, *e, me)?;
+            }
+            // (a type parameter's placeholder, which fmt_ok takes by its bounds: the glue of a placeholder instance, which
+            // zustc check makes and never runs)
+            Ty::Struct(sid) if self.prog.is_placeholder(sid) && !self.prog.index.contains_key(&format!("{}::<{}>::fmt", self.prog.structs[sid as usize].name, if debug { "Debug" } else { "Display" })) => {
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+                return Ok(());
             }
             Ty::Struct(sid) => {
                 let b = self.prog.base_of(sid);
@@ -1702,10 +1766,12 @@ impl Cx<'_> {
         let sd = &self.prog.structs[sid as usize];
         let tuple = self.prog.is_tuple(b);
         let bname = self.prog.structs[b as usize].name.clone();
-        // (a name inside a module `m__Ty` (a clashing name flattened) is shown with its original name)
-        let bname = match bname.rfind("__") {
-            Some(i) if i > 0 && !bname.starts_with('_') => bname[i + 2..].to_string(),
-            _ => bname,
+        // (a name inside a module `m__Ty` (a clashing name flattened) is shown with its original name, and so is that of
+        // a type of a fn body, `Ty__h<N>` (one per block it is hoisted out of))
+        let shown = crate::traits::unhoisted(&bname);
+        let bname = match shown.rfind("__") {
+            Some(i) if i > 0 && !shown.starts_with('_') => shown[i + 2..].to_string(),
+            _ => shown.to_string(),
         };
         // The candidates of (name, fields (name, type, offset), whether named). Per discriminant for an enum
         let shapes: Vec<(Option<i128>, String, Vec<(String, Ty, u32)>, bool)> = if sd.is_enum {
@@ -1974,6 +2040,13 @@ impl Cx<'_> {
                 let z = self.b.ins().iconst(types::I64, 0);
                 self.mix(z, v)
             }
+            // (an object by the program's impl for it, `impl Hash for dyn Shape`, as std's `impl<T: ?Sized + Hash> Hash
+            // for Box<T>` and `&T`'s hash what they point to; a Box first by the program's impl for the Box itself. x is
+            // the address of the (data, vtable) pair, a `&Box<dyn Shape>` and a `&dyn Shape`'s value alike)
+            Ty::Ref(_, object @ Ty::Dyn(_)) | Ty::Box(object @ Ty::Dyn(_)) if self.prog.index.contains_key("__exr_hash_with_trait") => {
+                let target = if matches!(t, Ty::Box(_)) && self.prog.prim_impls.contains(&(t, "Hash".to_string())) { t } else { *object };
+                self.call_named("__exr_hash_with_trait", vec![target], &[(x, Ty::Ref(false, intern(target)))], span)?.0.unwrap()
+            }
             t => return Err(format!("`{}` cannot be used as a hash key", self.prog.tn(t))),
         })
     }
@@ -2111,6 +2184,13 @@ impl Cx<'_> {
         Ok(res)
     }
 
+    /// keep_to_std of the comparison in `__exr_pord_code::<()>(&__exr_ca.partial_cmp(__exr_cb))`
+    pub(crate) fn keep_comparison_to_std(&mut self, e: &Expr, t: Ty) {
+        if let Expr::Call(_, args) = e && let [Expr::Ref(_, call)] = args.as_slice() {
+            self.keep_to_std(call, t);
+        }
+    }
+
     /// The ordering of a, b (addresses of values of t). Like derive(PartialOrd), compares fields / elements lexicographically from the front.
     /// If there is a hand-written partial_cmp / cmp, calls it
     pub(crate) fn cmp_at(&mut self, a: Value, b: Value, t: Ty) -> R<Value> {
@@ -2199,7 +2279,7 @@ impl Cx<'_> {
                 }
                 let user = ["partial_cmp", "cmp"]
                     .into_iter()
-                    .find(|m| !self.prog.is_tuple(sid) && self.prog.self_method(sid, m).is_some());
+                    .find(|m| !self.prog.is_tuple(sid) && self.prog.std_method(sid, m).is_some_and(|id| self.prog.sigs[id as usize].has_self));
                 if let Some(m) = user {
                     // A hand-written impl: `__exr_pord_i32(&__a.partial_cmp(__b))`
                     let r = Ty::Ref(false, intern(t));
@@ -2215,6 +2295,7 @@ impl Cx<'_> {
                     };
                     let e = crate::parse::parse_expr(src)?;
                     let e = self.keep_expr(e);
+                    self.keep_comparison_to_std(e, t);
                     let (v, _) = self.expr(e, Some(Ty::I32))?;
                     self.scopes.pop();
                     return Ok(v.unwrap());
@@ -2281,6 +2362,12 @@ impl Cx<'_> {
         if !self.prog.index.contains_key(helper) {
             return Ok(None);
         }
+        // (a call that names std's trait, `PartialOrd::partial_cmp(a, b)`: its impl's method, not one of the type's own nor
+        // another trait's of the name)
+        let of_std = self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr == trait_name);
+        let written = |prog: &Program, sid: u32| {
+            if of_std { prog.std_method(sid, &name).filter(|&id| prog.may_be_std_method(id, &name)) } else { prog.self_method(sid, &name) }
+        };
         // If there is a hand-written cmp, an ordinary method call
         if let Some(mut t) = self.peek(&**receiver) {
             while let Ty::Ref(_, i) = t {
@@ -2291,7 +2378,7 @@ impl Cx<'_> {
                 return Ok(None);
             }
             if let Ty::Struct(sid) = t {
-                if self.prog.self_method(sid, &name).is_some() {
+                if written(self.prog, sid).is_some() {
                     return Ok(None);
                 }
                 let iterator_cmp = self.prog.self_default_method(sid, &name)
@@ -2318,7 +2405,7 @@ impl Cx<'_> {
         let (ra, rt) = self.ord_addr(v, t);
         // (`Abs(-3).cmp(&b)`: a hand-written impl found only once the receiver's type is known after evaluation calls that method with the evaluated value)
         if let Ty::Struct(sid) = rt {
-            if let Some(id) = self.prog.self_method(sid, &name) {
+            if let Some(id) = written(self.prog, sid) {
                 let args: Vec<&Expr> = margs.iter().collect();
                 return self.call_fn(id, Some((ra, Ty::Ref(false, intern(rt)))), &args, None, None, SP).map(Some);
             }
@@ -2343,7 +2430,18 @@ impl Cx<'_> {
         let (av, at) = self.operand(arg, Some(want), true)?;
         let Some(av) = av else { return Ok(Some((None, Ty::Never))) };
         let (aa, at2) = self.ord_addr(av, at);
-        if !matches!(at, Ty::Ref(..)) || at2 != rt {
+        // (a type parameter against what its bound names, `x.partial_cmp(&y)` with `T: PartialOrd<U>`)
+        let by_bound = || {
+            name == "partial_cmp"
+                && self.env_rigid
+                && match rt {
+                    Ty::Struct(s) if let Some(bounds) = self.prog.structs[s as usize].placeholder.as_deref() => {
+                        self.placeholder_order_rhs(bounds, Some(at2)).is_some()
+                    }
+                    _ => self.ph_cmp_bound(rt, at2, trait_name),
+                }
+        };
+        if !matches!(at, Ty::Ref(..)) || at2 != rt && !by_bound() {
             return err(
                 SP,
                 format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(at)),

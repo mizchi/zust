@@ -159,6 +159,40 @@ fn main() {
 }
 
 #[test]
+fn wasm_rotates_and_counts_across_both_integer_halves() {
+    if !ready() { return; }
+    let dir = private_dir("zust_wasm_bits128");
+    let module = dir.0.join("bits128.wasm");
+    let src = dir.0.join("bits128.rs");
+    std::fs::write(&src, r#"
+fn show(x: u128, n: u32) {
+    let a = x.rotate_left(n);
+    let b = (x as i128).rotate_right(n) as u128;
+    println!("{} {} {} {} {} {} {}", a as u64, (a >> 64) as u64, b as u64, (b >> 64) as u64,
+             x.leading_zeros(), x.trailing_zeros(), x.count_ones());
+}
+fn main() {
+    for x in [0u128, 1, 1 << 64, 1 << 127, !0, 0xfedcba98765432100123456789abcdef] {
+        for n in 0..260 { show(x, n); }
+    }
+}
+"#).unwrap();
+    build_wasm(&src, &module).unwrap();
+    let output = run_wasm(&module, &[], &dir.0).expect("wide integer probe timed out");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut lines = std::str::from_utf8(&output.stdout).unwrap().lines();
+    for x in [0u128, 1, 1 << 64, 1 << 127, !0, 0xfedcba98765432100123456789abcdef] {
+        for n in 0..260 {
+            let (a, b) = (x.rotate_left(n), x.rotate_right(n));
+            let expected = format!("{} {} {} {} {} {} {}", a as u64, a >> 64, b as u64, b >> 64,
+                x.leading_zeros(), x.trailing_zeros(), x.count_ones());
+            assert_eq!(lines.next(), Some(expected.as_str()), "value {x}, amount {n}");
+        }
+    }
+    assert_eq!(lines.next(), None);
+}
+
+#[test]
 fn wasm_overaligned_allocations_use_the_module_heap() {
     if !ready() {
         return;

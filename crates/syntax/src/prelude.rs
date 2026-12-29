@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 use crate::lexer::{ItemKind, SrcItem};
 pub use crate::prelude_names::STANDARD_ASSOC_TRAITS;
-use crate::prelude_names::{ITER_NAMES, method_call_at};
+use crate::prelude_names::{ITER_NAMES, OP_TRAITS, method_call_at};
 
 /// A prelude item: SrcItem's fields, the identifiers borrowed from build.rs's table (copying them for every item was
 /// most of a small program's prelude setup)
@@ -36,6 +36,10 @@ pub(crate) struct PItem {
     drop_impl: bool,
     sequence_equality: bool,
     more_than_name: bool,
+    /// iterator_names(), is_cmp_trait() and op_trait_name(): the selection asks for each member of an impl or a trait
+    iterator_names: u8,
+    cmp_trait: bool,
+    op_trait: Option<&'static str>,
 }
 
 /// The prelude's items (build.rs split them): (item, the name it defines, whether it is usable only through core::)
@@ -44,12 +48,14 @@ fn items() -> &'static [(PItem, Option<&'static str>, bool)] {
 }
 
 /// Whether a `for` loop iterates a place by value, `for (k, v) in dict {` / `for x in self.items {`: an expression
-/// of identifiers and fields only (not a call, a reference, a range or a block). By each `{` (a memchr) and the text
-/// before it, read backwards: a search for `for ` would read the whole source
+/// of identifiers and fields only (not a call, a reference, a range or a block), or its clone, `for x in d.clone() {`.
+/// By each `{` (a memchr) and the text before it, read backwards: a search for `for ` would read the whole source
 fn for_over_place(src: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     for (brace, _) in src.match_indices('{') {
         let before = src[..brace].trim_end();
+        let before = before.strip_suffix("()").map(str::trim_end).and_then(|b| b.strip_suffix("clone")).map(str::trim_end)
+            .and_then(|b| b.strip_suffix('.')).map_or(before, str::trim_end);
         // (by bytes, a non-ASCII one as part of a word (`café`): the place then starts after an ASCII byte, on a
         // char boundary, also after a comment's `// café`)
         let at = before.bytes().rposition(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c >= 0x80)).map_or(0, |p| p + 1);
@@ -71,16 +77,31 @@ fn for_over_place(src: &str) -> bool {
 
 #[test]
 fn iterator_values_and_direct_slice_loops() {
-    for code in ["xs.iter();", "consume(xs.iter_mut())", "let it = xs.iter().enumerate();", "xs . iter ( ) . map(f)"] {
+    for code in ["xs.iter();", "consume(xs.iter_mut())", "let it = xs.iter().enumerate();", "xs . iter ( ) . map(f)",
+        "let r = (0..n).rev();", "let r = 0..n; for i in r {}", "let mut r = 0..n; for i in &mut r {}", "let r = 0..n; for i in &r {}",
+        "let r = 0..n; let c = r.clone().count();", "let r = 'a'..='e'; for c in r {}", "let r = 0..n; let s = r.clone(); for i in s {}",
+        "let r = b'a'..=n; for b in r {}", "let r = 'a'..=c; for c in r {}", "let r = c..='z'; for c in r {}",
+        "let r = b'0'..=b'9'; for b in r {}", "let r = b'0'..self.end; for b in r {}"] {
         assert!(iter_chain(code), "{code}");
     }
-    for code in ["for x in xs.iter() {}", "for (i, x) in xs.iter_mut().enumerate() {}", "let r = (0..n);", "writer();"] {
+    for code in ["let rs = vec![0..2, 3..5];", "let rs = [(0..2), (5..7)];", "let r = if a { 0..3 } else { 5..7 };",
+        "let r = match k { 0 => 0..3, _ => 3..n };", "let cs = ['a'..='f', 'x'..='z'];", "let (a, b) = (0..2, 3..5);"] {
+        assert!(iter_chain(code), "{code}");
+    }
+    for code in ["for x in xs.iter() {}", "for (i, x) in xs.iter_mut().enumerate() {}", "let r = (0..n);", "writer();",
+        "for i in (0..n).rev() {}", "let r = 0..n; let k = r.clone().len(); let s = r.start;", "let r = 0..n; for i in 0..r.end {}",
+        "let t = &v[0..2];", "let t = &s.as_bytes()[1..n];", "let p = P { x: 1, ..base };", "match s { [a, ..] => 1, _ => 0 }",
+        "match c { 'a'..='z' | 'A'..='Z' => 1, 0..=9 => 2, _ => 0 }", "let ok = matches!(c, b'0'..=b'9');",
+        "let t = f(0..2);", "let t = f(0..2, 3);", "let s = Some(1..3);", "let x = S { r: 0..3 };", "println!(\"{}..{}\", a, b);",
+        "let r = 'a'..=c; let k = r.contains(&x);", "let s = \"a..b\"; for c in s.chars() {}"] {
         assert!(!iter_chain(code), "{code}");
     }
 }
 
 /// Whether a call that makes an iterator (`.iter()` / `.into_iter()` / `(a..b)`) is followed by a method
-/// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`
+/// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`, or
+/// one of those is outside a `for` head (`let r = (0..n).rev();`); or a variable bound to a range is used as an
+/// iterator (let_range_calls)
 fn iter_chain(src: &str) -> bool {
     let b = src.as_bytes();
     let mut found = vec![];
@@ -157,7 +178,14 @@ fn iter_chain(src: &str) -> bool {
         None
     };
     let mut i = 0;
+    let mut ranges = false;
     while let Some(k) = dots(i) {
+        ranges = true;
+        // (a range that is a value of a list or a branch, `vec![0..2, 3..5]`, `if a { 0..3 } else { 5..7 }`, which a
+        // later loop goes over by its next)
+        if range_value(b, i + k) {
+            return true;
+        }
         let mut j = i + k + 2;
         // (`(0..v.len())`: calls inside the range's end are skipped over)
         let mut depth = 0u32;
@@ -175,14 +203,21 @@ fn iter_chain(src: &str) -> bool {
         }
         i += k + 2;
     }
+    // (or a method of an iterator called on a variable a `let` binds to a range, `let mut r = 0..n; r.next()`, which no
+    // `for` lowers: `for x in r.rev()` too)
+    if ranges && let_range_calls(src) {
+        return true;
+    }
     for (mut j, slice_method) in found {
         // Walk the chain of `.name(..)`
+        // (a range's adapter outside a `for` head is a value, `let r = (0..n).rev();`, which no loop lowers)
+        let mut adapted = false;
         loop {
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
             }
             if j >= b.len() || b[j] != b'.' {
-                if slice_method && b.get(j) != Some(&b'{') {
+                if (slice_method || adapted) && b.get(j) != Some(&b'{') {
                     return true;
                 }
                 break;
@@ -199,6 +234,7 @@ fn iter_chain(src: &str) -> bool {
             if !matches!(name, "rev" | "enumerate" | "copied" | "cloned") {
                 return !name.is_empty();
             }
+            adapted = true;
             // Skip the argument parentheses
             j = e;
             while j < b.len() && b[j].is_ascii_whitespace() {
@@ -224,6 +260,89 @@ fn iter_chain(src: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether the range whose `..` is at dot is a value of a list or a branch: an element of an array or a tuple
+/// (`vec![0..2, 3..5]`, `[(0..2), (5..7)]`, `(0..2, 3..5)`), or the value of a block or a match arm (`if a { 0..3 } else { 5..7 }`, `=> 0..3,`). Not a range
+/// with no start (`..n`, a struct's `..base`, a slice pattern's `..`), an index (`v[0..2]`), an argument (`f(0..2)`), nor
+/// a pattern (`0..=9 =>`)
+fn range_value(b: &[u8], dot: usize) -> bool {
+    let operand = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'.' | b':');
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (the start: back over an operand's bytes, and a call's or an index's brackets)
+    let mut s = dot;
+    loop {
+        while s > 0 && operand(b[s - 1]) {
+            s -= 1;
+        }
+        if s == 0 || !matches!(b[s - 1], b')' | b']') {
+            break;
+        }
+        let mut d = 0u32;
+        loop {
+            s -= 1;
+            match b[s] {
+                b')' | b']' => d += 1,
+                b'(' | b'[' => d -= 1,
+                _ => {}
+            }
+            if d == 0 {
+                break;
+            }
+            if s == 0 || dot - s > 256 {
+                return false;
+            }
+        }
+    }
+    if s == dot {
+        return false;
+    }
+    // (the end: on over an operand's bytes and brackets)
+    let mut e = dot + 2;
+    if b.get(e) == Some(&b'=') {
+        e += 1;
+    }
+    loop {
+        while e < b.len() && operand(b[e]) {
+            e += 1;
+        }
+        if e >= b.len() || !matches!(b[e], b'(' | b'[') {
+            break;
+        }
+        let mut d = 0u32;
+        loop {
+            match b[e] {
+                b'(' | b'[' => d += 1,
+                b')' | b']' => d -= 1,
+                _ => {}
+            }
+            e += 1;
+            if d == 0 {
+                break;
+            }
+            if e >= b.len() || e - dot > 256 {
+                return false;
+            }
+        }
+    }
+    loop {
+        let (pre, post) = (b[..s].trim_ascii_end(), b[e..].trim_ascii_start());
+        let (Some(&p), Some(&q)) = (pre.last(), post.first()) else { return false };
+        let before = pre[..pre.len() - 1].trim_ascii_end().last().copied();
+        return match (p, q) {
+            // (out of parentheses that are no call's, `[(0..2), ..]`)
+            (b'(', b')') if !before.is_some_and(|c| word(c) || c == b'!') => {
+                (s, e) = (pre.len() - 1, b.len() - post.len() + 1);
+                continue;
+            }
+            (b'[', b',' | b']') => !before.is_some_and(|c| word(c) || matches!(c, b')' | b']' | b'>' | b'?')),
+            // (a tuple's first, `(0..2, 3..5)`)
+            (b'(', b',') => !before.is_some_and(|c| word(c) || c == b'!'),
+            (b',', b',' | b']') | (b'{', b'}') => true,
+            (b'>', b',' | b'}') => pre.ends_with(b"=>"),
+            _ => false,
+        };
+    }
 }
 
 fn entry_key_use(src: &str) -> bool {
@@ -657,27 +776,7 @@ fn char_set_patterns_among_more_arguments() {
 /// The iterator traits a header names: bit 0, the Iterator trait or an Iterator impl (or IntoIter's Drop); bit 1, an
 /// impl that names DoubleEndedIterator; bit 2, one that names ExactSizeIterator (bit 0's "Iterator" is neither)
 fn iterator_names(h: usize) -> u8 {
-    // (computed once per item, in one pass: the selection asks for each impl member on every build)
-    static T: OnceLock<Vec<u8>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            // (asked for headers only: other items are not scanned)
-            .map(|(it, _, _)| {
-                let imp = match it.kind {
-                    ItemKind::ImplHeader => true,
-                    ItemKind::TraitHeader => false,
-                    _ => return 0,
-                };
-                it.idents.iter().fold(0, |m, &(a, b)| match &PRELUDE[a as usize..b as usize] {
-                    "Iterator" | "IntoIter" => m | 1,
-                    "DoubleEndedIterator" if imp => m | 2,
-                    "ExactSizeIterator" if imp => m | 4,
-                    _ => m,
-                })
-            })
-            .collect()
-    })[h]
+    items()[h].0.iterator_names
 }
 
 /// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
@@ -740,29 +839,13 @@ pub fn str_method_name(name: &str) -> &str {
 pub fn str_helper(method: &str) -> Option<&'static str> {
     let suffix = str_method_name(method);
     let key = suffix.strip_suffix("_fn").or_else(|| suffix.strip_suffix("_char")).unwrap_or(suffix);
-    helper_suffixes().get(key)?.iter().copied().find(|s| s.strip_prefix("__exr_str_") == Some(suffix))
+    helpers_of_method(key)?.iter().copied().find(|s| s.strip_prefix("__exr_str_") == Some(suffix))
 }
 
-/// The `__exr_str_<m>` / `__exr_char_<m>` helpers: method name m → helper names
-fn helper_suffixes() -> &'static HashMap<&'static str, Vec<&'static str>> {
-    static H: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
-    H.get_or_init(|| {
-        let mut m: HashMap<&'static str, Vec<&'static str>> = HashMap::default();
-        for (_, name, _) in items() {
-            let Some(n) = name.as_deref() else { continue };
-            for pre in ["__exr_str_", "__exr_char_"] {
-                if let Some(suf) = n.strip_prefix(pre) {
-                    if !suf.is_empty() {
-                        // (`trim_matches_fn` is the version taking a closure pattern: looked up by the method name
-                        // `trim_matches`. So is `rsplit_char`, taking a char pattern by value)
-                        let suf = suf.strip_suffix("_fn").or_else(|| suf.strip_suffix("_char")).unwrap_or(suf);
-                        m.entry(suf).or_default().push(n);
-                    }
-                }
-            }
-        }
-        m
-    })
+/// The `__exr_str_<m>` / `__exr_char_<m>` helpers of the method name m (build.rs has them by m's first letter)
+fn helpers_of_method(m: &str) -> Option<&'static [&'static str]> {
+    let of_letter = PRELUDE_HELPERS.get(usize::from(m.as_bytes().first()?.checked_sub(b'a')?))?;
+    of_letter.iter().find(|(name, _)| *name == m).map(|&(_, helpers)| helpers)
 }
 
 /// Whether the item's inclusion can depend on more than its name.
@@ -776,19 +859,7 @@ fn is_drop_impl(h: usize) -> bool {
 }
 
 fn is_cmp_trait(h: usize) -> bool {
-    // (computed once per item: asked for every trait member on each round of the selection)
-    static T: OnceLock<Vec<bool>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            .map(|(it, _, _)| {
-                matches!(it.kind, ItemKind::TraitHeader)
-                    && it.idents.iter().any(|&(a, b)| {
-                        matches!(&PRELUDE[a as usize..b as usize], "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default")
-                    })
-            })
-            .collect()
-    })[h]
+    items()[h].0.cmp_trait
 }
 
 /// std's iterator types (by a path's last two segments) that ast_types reads as one of the prelude's, and the
@@ -798,7 +869,7 @@ const STD_ITER_TYPE_PATHS: &[(&str, &[&str])] = &[
     ("str::SplitAsciiWhitespace", &["Split"]),
     ("str::Lines", &["Split"]),
     ("str::Matches", &["Matches", "MatchIndices"]),
-    ("str::MatchIndices", &["MatchIndices"]),
+    ("str::MatchIndices", &["MatchIndices", "__MatchIndicesFn"]),
     ("str::SplitTerminator", &["SplitTerminator", "__SplitTerminatorStr"]),
     ("str::SplitInclusive", &["__SplitInclusiveStr"]),
     ("str::SplitN", &["SplitNStr"]),
@@ -821,28 +892,9 @@ const STD_ITER_TYPE_PATHS: &[(&str, &[&str])] = &[
     ("env::SplitPaths", &["IntoIter", "PathBuf"]),
 ];
 
-/// The operator traits (their declarations are added only when the user impls one by hand)
-const OP_TRAITS: &[&str] = &[
-    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
-    "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
-    "Shl", "Shr", "Index", "IndexMut", "From", "Deref", "IntoIterator", "Error", "AsRef", "AsMut", "Into", "Borrow", "BorrowMut",
-    "FromIterator", "Extend", "Sum", "Product", "ToString",
-];
-
-/// The trait's name, when h declares an operator trait (computed once per item)
+/// The trait's name, when h declares an operator trait
 fn op_trait_name(h: usize) -> Option<&'static str> {
-    static T: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
-    T.get_or_init(|| {
-        items()
-            .iter()
-            .map(|(it, _, _)| {
-                if !matches!(it.kind, ItemKind::TraitHeader) {
-                    return None;
-                }
-                it.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).find(|w| OP_TRAITS.contains(w))
-            })
-            .collect()
-    })[h]
+    items()[h].0.op_trait
 }
 
 /// A use of the trait in a bound, such as `T: Add`, `Clone + core::ops::Not` or `impl Neg`.
@@ -1279,6 +1331,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "__SliceRSplit" => (NO, &["RSplit"]),
         "__SliceSplitInclusive" => (NO, &["SplitInclusive"]),
         "__VecDrain" => (NO, &["Drain"]),
+        "__VecSplice" => (NO, &["Splice"]),
         // (`std::iter::Once` and `btree_map::IterMut` are written `__I1` / `__BtIMu` by then (STD_RENAMES))
         "__IterOnce" => (NO, &["Once", "__I1"]),
         "__IterRepeat" => (NO, &["Repeat"]),
@@ -1608,7 +1661,7 @@ fn std_module_uses<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> Vec<&'a str
 /// modules prep has renamed `name__m__X`, so that no path left names one by its name)
 pub fn own_modules(orig: &str, crates: &[String]) -> Vec<String> {
     let b = orig.as_bytes();
-    let t = crate::lexer::tokenize(b);
+    let t = crate::lexer::tokenize_shared(b);
     let w = |i: usize| &b[t[i].1..t[i].2];
     let sym = |i: usize, c: &[u8]| t[i].0 == 1 && w(i) == c;
     let mut out: Vec<String> = vec![];
@@ -1636,6 +1689,11 @@ pub fn own_modules(orig: &str, crates: &[String]) -> Vec<String> {
 
 /// The marker `vec::Drain` of std's `vec` becomes (std_vec_drain): as long as the path, so no column moves
 pub const STD_VEC_DRAIN: &str = "__vecDrain";
+pub const STD_VEC_SPLICE: &str = "__vecSplice";
+
+fn has_vec_iterator(src: &str) -> bool {
+    src.contains("vec::Drain") || src.contains("vec::Splice")
+}
 
 /// The prelude's name of `std::os::unix::net::SocketAddr`, as long as `SocketAddr`: std::net's has that name here, and
 /// a path is read by its last name
@@ -1680,7 +1738,7 @@ pub fn unix_socket_addr(src: &str) -> Option<String> {
 /// `name__vec__Drain`): no `mod vec` there in orig (the source before prep flattened its modules, which leaves a path
 /// through one of the program's as written), nor a `use` of another `vec`. None if there is nothing to write
 pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String> {
-    if !src.contains("vec::Drain") {
+    if !has_vec_iterator(src) {
         return None;
     }
     if own_modules(orig, crates).iter().any(|m| m == "vec") {
@@ -1695,7 +1753,7 @@ pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String>
 /// std_vec_drain of a text whose dependencies' part (front::DepMemo) is read by part: the crate's own lines and the
 /// rest each time, the dependencies' module names, `vec` imports and `vec::Drain` paths kept by their text
 pub(crate) fn std_vec_drain_in(src: &str, orig: &str, crates: &[String], deps: &mut crate::front::DepMemo) -> Option<String> {
-    if !src.contains("vec::Drain") {
+    if !has_vec_iterator(src) {
         return None;
     }
     let (Some((a, z)), Some((oa, oz))) = (deps.range(src), deps.range(orig)) else { return std_vec_drain(src, orig, crates) };
@@ -1709,34 +1767,47 @@ pub(crate) fn std_vec_drain_in(src: &str, orig: &str, crates: &[String], deps: &
 fn std_vec_drain_by_part(
     src: &str, orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize), (oa, oz): (usize, usize),
 ) -> Option<String> {
-    let opart = &orig[oa..oz];
+    // A use can make std's vec visible in a different interface.
+    // Combine the visibility facts from all interfaces before rewriting
+    // any paths, and retain each interface's offsets relative to its start.
     let crates_key = crates.join("\n");
-    let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
-    if own_modules(&orig[..oa], crates).iter().chain(&own_b).chain(&own_modules(&orig[oz..], crates)).any(|m| m == "vec") {
-        return None;
-    }
-    // (each part's: None where it imports another `vec`, else whether it imports std's)
-    let kept = deps.get_or(part_key("front: vec imports", &[opart, &crates_key]), || Some(vec![match vec_imports(opart, crates) {
-        None => 2,
-        Some(std_vec) => std_vec as u8,
-    }]))?;
     let mut std_vec = false;
-    for v in [vec_imports(&orig[..oa], crates), match kept.first()? { 2 => None, &x => Some(x == 1) }, vec_imports(&orig[oz..], crates)] {
-        std_vec |= v?;
+    for outside in [&orig[..oa], &orig[oz..]] {
+        if !outside.contains("vec") { continue; }
+        if own_modules(outside, crates).iter().any(|m| m == "vec") { return None; }
+        std_vec |= vec_imports(outside, crates)?;
     }
-    if !std_vec {
-        return None;
-    }
-    let part = &src[a..z];
-    let kept = deps.get_or(part_key("front: vec::Drain paths", &[part]), || {
-        let mut b = vec![];
-        for at in drain_paths(part) {
-            b.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+    let Some(interfaces) = deps.interfaces(orig, oa, oz) else { return std_vec_drain(src, orig, crates) };
+    for (from, to, _) in interfaces {
+        let part = &orig[from..to];
+        if !part.contains("vec") { continue; }
+        let own = deps.get_or(part_key("front: own modules", &[part, &crates_key]), || Some(names_bytes(&own_modules(part, crates))))?;
+        if names_of(&own)?.iter().any(|m| m == "vec") { return None; }
+        let imports = deps.get_or(part_key("front: vec imports", &[part, &crates_key]), || Some(vec![match vec_imports(part, crates) {
+            None => 2,
+            Some(std_vec) => std_vec as u8,
+        }]))?;
+        match imports.first()? {
+            0 => {}
+            1 => std_vec = true,
+            _ => return None,
         }
-        Some(b)
-    })?;
-    let mut at: Vec<usize> = drain_paths(&src[..a]);
-    at.extend(kept.chunks_exact(4).map(|c| a + u32::from_le_bytes(c.try_into().unwrap()) as usize));
+    }
+    if !std_vec { return None; }
+    let mut at = drain_paths(&src[..a]);
+    let Some(interfaces) = deps.interfaces(src, a, z) else { return std_vec_drain(src, orig, crates) };
+    for (from, to, _) in interfaces {
+        let part = &src[from..to];
+        if !has_vec_iterator(part) { continue; }
+        let kept = deps.get_or(part_key("front: vec::Drain paths", &[part]), || {
+            let mut b = vec![];
+            for at in drain_paths(part) {
+                b.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+            }
+            Some(b)
+        })?;
+        at.extend(kept.chunks_exact(4).map(|c| from + u32::from_le_bytes(c.try_into().unwrap()) as usize));
+    }
     // (the text after the part: kept by its text too, when it is long (DepMemo::tail_key))
     let tail = &src[z..];
     match deps.tail_key(src, z) {
@@ -1759,7 +1830,7 @@ fn std_vec_drain_by_part(
 /// (None: std_vec_drain leaves the text as it is)
 fn vec_imports(orig: &str, crates: &[String]) -> Option<bool> {
     let ob = orig.as_bytes();
-    let ot = crate::lexer::tokenize(ob);
+    let ot = crate::lexer::tokenize_shared(ob);
     let ow = |i: usize| &ob[ot[i].1..ot[i].2];
     let sym = |i: usize, c: &[u8]| ot[i].0 == 1 && ow(i) == c;
     let is_crate = |n: &[u8]| crates.iter().any(|c| c.as_bytes() == n);
@@ -1802,12 +1873,15 @@ fn vec_imports(orig: &str, crates: &[String]) -> Option<bool> {
 /// Where src writes `vec::Drain` as a path's start (as one: not `std::vec::Drain`, nor a field or method `.vec`, nor
 /// a `use`'s)
 fn drain_paths(src: &str) -> Vec<usize> {
+    if !has_vec_iterator(src) { return vec![]; }
     let b = src.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let toks = crate::lexer::tokenize_shared(b);
     let w = |i: usize| &b[toks[i].1..toks[i].2];
     let mut out = vec![];
     for k in 0..toks.len().saturating_sub(3) {
-        if !(toks[k].0 == 0 && w(k) == b"vec" && toks[k + 3].0 == 0 && w(k + 3) == b"Drain") || &b[toks[k].1..toks[k + 3].2] != b"vec::Drain" {
+        if !(toks[k].0 == 0 && w(k) == b"vec" && toks[k + 3].0 == 0)
+            || !matches!(&b[toks[k].1..toks[k + 3].2], b"vec::Drain" | b"vec::Splice")
+        {
             continue;
         }
         let after_path = k >= 2 && toks[k - 1].0 == 1 && w(k - 1) == b":" && toks[k - 2].0 == 1 && w(k - 2) == b":" && toks[k - 2].2 == toks[k - 1].1;
@@ -1828,8 +1902,9 @@ fn drained_at(src: &str, at: &[usize]) -> Option<String> {
     let mut last = 0;
     for &x in at {
         out.push_str(&src[last..x]);
-        out.push_str(STD_VEC_DRAIN);
-        last = x + "vec::Drain".len();
+        let marker = if src[x..].starts_with("vec::Splice") { STD_VEC_SPLICE } else { STD_VEC_DRAIN };
+        out.push_str(marker);
+        last = x + marker.len();
     }
     out.push_str(&src[last..]);
     Some(out)
@@ -2514,7 +2589,7 @@ fn string_from_other_argument(scan: &mut PreludeScan<'_>) -> bool {
 /// reference, or the fn as a value, in a program that has chars (`.chars()`, `: char`), so `From<char>` of String's
 /// From impls (`__string_from`) may be the one
 fn string_from_of_chars(scan: &mut PreludeScan<'_>) -> bool {
-    ["chars()", ": char", "-> char", "as char", "char_indices", "<char>", "&char"].into_iter().any(|h| scan.has(h))
+    ["chars()", ": char", "-> char", "as char", "char_indices", "<char>", "&char", "MAIN_SEPARATOR"].into_iter().any(|h| scan.has(h))
         && scan.any_at_by_part("String::from of a value that may be a char", "String::from", &|text, k| {
             let b = text.as_bytes();
             if k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b':') {
@@ -2748,6 +2823,65 @@ struct ScanPart<'a> {
     deps_tail: Option<Vec<(usize, usize)>>,
 }
 
+impl ScanPart<'_> {
+    /// Hoisted items after a dependency block are often unchanged across
+    /// app edits. The index and the hoist ranges are only needed on a miss.
+    fn has_tail(&mut self, src: &str, pat: &[u8], own_only: bool) -> bool {
+        let tail = &src[self.z..];
+        let own_lines = self.deps.own_lines;
+        let mut find = || {
+            let bytes = tail.as_bytes();
+            let index = self.after.get_or_insert_with(|| ByteIdx::new(bytes));
+            if !own_only {
+                return index.contains(bytes, pat).unwrap_or_else(|| memchr::memmem::find(bytes, pat).is_some());
+            }
+            let skip = self.deps_tail.get_or_insert_with(|| deps_hoisted(tail, own_lines));
+            let own = |at: usize| {
+                let i = skip.partition_point(|&(lo, _)| lo <= at);
+                i == 0 || at >= skip[i - 1].1
+            };
+            index.any_match(bytes, pat, own).unwrap_or_else(|| memchr::memmem::find_iter(bytes, pat).any(own))
+        };
+        let Some(text) = self.tail else { return find() };
+        let key = if own_only {
+            // Identical marks may belong to a different crate when the
+            // boundary moves. Include it only for ownership-sensitive scans.
+            let mut h = crate::key::KeyHasher::new();
+            h.add("prelude scan: own hoisted items");
+            h.add(&text);
+            h.add(&own_lines);
+            h.add(pat);
+            h.finish()
+        } else {
+            kept_key("prelude scan: the text after the dependencies' part has", &text, pat)
+        };
+        self.deps.get_bool(key, find)
+    }
+}
+
+#[test]
+fn cached_hoist_matches_respect_ownership_and_text() {
+    let mut deps = crate::front::DepMemo::default();
+    deps.on = true;
+    deps.newlines = 3;
+    let source = format!("root\nsecond\n{}\n/*zust:line=2*/struct Marker;\n{}", " ".repeat(1 << 18), " ".repeat(1 << 14));
+    let mut memo = Default::default();
+    for (lines, expected, warm) in [(1, false, false), (1, false, true), (2, true, false), (2, true, true)] {
+        deps.own_lines = lines;
+        let mut scan = PreludeScan::new(&source, &[], &mut memo).by_part(Some(&mut deps));
+        assert!(scan.has_own("Marker"));
+        assert_eq!(scan.has_crate("Marker"), expected);
+        if warm {
+            let part = scan.part.unwrap();
+            assert!(part.after.is_none() && part.deps_tail.is_none());
+        }
+    }
+    let edited = source.replace("Marker", "Change");
+    let mut scan = PreludeScan::new(&edited, &[], &mut memo).by_part(Some(&mut deps));
+    assert!(!scan.has_own("Marker") && !scan.has_crate("Marker"));
+    assert!(scan.has_own("Change") && scan.has_crate("Change"));
+}
+
 struct ScanChunk {
     a: usize,
     z: usize,
@@ -2947,20 +3081,10 @@ impl<'a> PreludeScan<'a> {
         {
             return Some(true);
         }
-        // (the text after the part: what was kept for its text, when it is kept so)
-        let (deps, after) = (&mut part.deps, &mut part.after);
-        let after_has = match &part.tail {
-            Some(t) => {
-                deps.get_bool(kept_key("prelude scan: the text after the dependencies' part has", t, p), || {
-                    let idx = after.get_or_insert_with(|| ByteIdx::new(&src[z..]));
-                    found_in(idx, &src[z..])
-                })
-            }
-            None => found_in(after.get_or_insert_with(|| ByteIdx::new(&src[z..])), &src[z..]),
-        };
-        if after_has {
+        if part.has_tail(self.src, p, false) {
             return Some(true);
         }
+        let deps = &mut part.deps;
         for chunk in &mut part.chunks {
             let (start, end) = (chunk.a, chunk.z);
             // An internal boundary follows a newline. A pattern without
@@ -3144,14 +3268,13 @@ impl<'a> PreludeScan<'a> {
         if p.is_empty() {
             return true;
         }
-        let (a, z) = (part.a, part.z);
+        let a = part.a;
         let found = |h: &[u8]| memchr::memmem::find(h, p).is_some();
         let before = part.before.get_or_insert_with(|| ByteIdx::new(&src[..a]));
         if before.contains(&src[..a], p).unwrap_or_else(|| found(&src[..a])) {
             return true;
         }
-        let after = part.after.get_or_insert_with(|| ByteIdx::new(&src[z..]));
-        after.contains(&src[z..], p).unwrap_or_else(|| found(&src[z..]))
+        part.has_tail(self.src, p, false)
     }
 
     /// Whether the crate's own text has `pat`: its own lines, before the dependencies' part, and of the items
@@ -3170,17 +3293,7 @@ impl<'a> PreludeScan<'a> {
         if before.contains(&src[..a], p).unwrap_or_else(|| memchr::memmem::find(&src[..a], p).is_some()) {
             return true;
         }
-        // (a match in the text after the part, by its index (the one has_text_by_part reads), outside the items
-        // hoisted out of a dependency's lines)
-        let (z, own_lines) = (part.z, part.deps.own_lines);
-        let tail = &src[z..];
-        let skip = part.deps_tail.get_or_insert_with(|| deps_hoisted(&whole[z..], own_lines));
-        let own = |at: usize| {
-            let i = skip.partition_point(|&(lo, _)| lo <= at);
-            i == 0 || at >= skip[i - 1].1
-        };
-        let after = part.after.get_or_insert_with(|| ByteIdx::new(tail));
-        after.any_match(tail, p, own).unwrap_or_else(|| memchr::memmem::find_iter(tail, p).any(own))
+        part.has_tail(whole, p, true)
     }
 
     /// Whether the crate's own text may have `pat`: has_crate where the source has a dependencies' part, else true (the
@@ -3423,6 +3536,273 @@ fn range_field(src: &str) -> bool {
     })
 }
 
+/// Whether s has a `..` at its top level, outside the brackets in it, as a range has: `0..n`, `a..=b` (not `v[1..]`,
+/// `f(a..b)` or `S { ..d }`; nor one after a quote, which may be in a string)
+fn top_level_range(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    for k in 0..b.len().saturating_sub(1) {
+        match b[k] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'"' | b'\'' => return false,
+            b'.' if depth == 0 && b[k + 1] == b'.' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the text calls `len` of a range written in parentheses, `(0..n).len()`, or of a variable a `let` binds to
+/// one, `let r = 0..n; r.len()` (adapters: of an adapter of one instead, `(0..n).map(f).len()`, or of a variable a `let`
+/// binds to one, `let it = (0..5isize).step_by(2); it.len()`), as std's ExactSizeIterator of the integer ranges gives it
+fn range_len_call(src: &str, adapters: bool) -> bool {
+    // (the variables a `let` binds to a range, and with adapters those it binds to an adapter of one, `let it = r.rev();`:
+    // one whose value ends with a call of an adapter that keeps an exact length, not with a `collect()`)
+    let (mut bound, mut chains): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
+    for (_, name, init) in let_bindings(src) {
+        if range_init(init, &bound) {
+            bound.push(name);
+        } else if adapters
+            && last_call(init).is_some_and(|m| ADAPTER_LEN.contains(&m) || matches!(m, "zip" | "peekable"))
+            && range_receiver(init, init.len(), &bound, &chains) == Some(true)
+        {
+            chains.push(name);
+        }
+    }
+    crate::lexer::match_indices_mm(src, ".len()").any(|(i, _)| range_receiver(src, i, &bound, &chains) == Some(adapters))
+}
+
+/// Whether what src ends at end with is a range, `(0..n)` or a variable of bound, or a method's call on one (Some(true)),
+/// `(0..n).map(f)`, or a variable of chains, which a `let` binds to such a call
+fn range_receiver(src: &str, mut end: usize, bound: &[&str], chains: &[&str]) -> Option<bool> {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut chained = false;
+    // (back along the receiver's method calls, to what the first is called on)
+    for _ in 0..8 {
+        while end > 0 && b[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end == 0 {
+            return None;
+        }
+        if ident(b[end - 1]) {
+            // (a variable: one a `let` binds to a range, not a field, `self.r`)
+            let n = src[..end].bytes().rev().take_while(|&c| ident(c)).count();
+            let name = &src[end - n..end];
+            if end != n && b[end - n - 1] == b'.' {
+                return None;
+            }
+            return if bound.contains(&name) { Some(chained) } else { chains.contains(&name).then_some(true) };
+        }
+        if b[end - 1] != b')' {
+            return None;
+        }
+        let open = open_paren_of(b, end - 1)?;
+        let n = src[..open].bytes().rev().take_while(|&c| ident(c)).count();
+        if n == 0 {
+            return top_level_range(&src[open + 1..end - 1]).then_some(chained);
+        }
+        // (a method's call: on to its receiver; not a function's, `f(a..b)`)
+        let mut dot = open - n;
+        while dot > 0 && b[dot - 1].is_ascii_whitespace() {
+            dot -= 1;
+        }
+        if dot == 0 || b[dot - 1] != b'.' {
+            return None;
+        }
+        end = dot - 1;
+        chained = true;
+    }
+    None
+}
+
+/// The names a `let` binds to a range in src: `let r = 0..n;`, `let mut r = a..=b;`, `let r: Range<u8> = (1..4);`
+fn let_range_names(src: &str) -> Vec<&str> {
+    let mut bound: Vec<&str> = vec![];
+    for (_, name, init) in let_bindings(src) {
+        if range_init(init, &bound) {
+            bound.push(name);
+        }
+    }
+    bound
+}
+
+/// Whether a `let`'s value is a range, `0..n` or one in parentheses, `(0..n)`, one of chars, `'a'..='z'`, or a variable of
+/// bound or its clone, `let s = r;`, `let t = r.clone();`
+fn range_init(mut init: &str, bound: &[&str]) -> bool {
+    while init.starts_with('(') && init.ends_with(')') && open_paren_of(init.as_bytes(), init.len() - 1) == Some(0) {
+        init = init[1..init.len() - 1].trim();
+    }
+    let clone_of = init.strip_suffix("()").map(str::trim_end).and_then(|x| x.strip_suffix("clone")).map(str::trim_end)
+        .and_then(|x| x.strip_suffix('.')).map_or(init, str::trim_end);
+    top_level_range(init) || char_range(init) || bound.contains(&clone_of)
+}
+
+/// Whether s is a range of char or byte literals, `'a'..'z'` / `'a'..='z'` / `b'a'..=b'z'`, or of one and a variable or
+/// a field, `b'a'..=n`, `c..='z'`
+fn char_range(s: &str) -> bool {
+    // (a char or byte literal's length: `'a'`, `'\n'`, `'\u{41}'`, `'é'`, `b'a'`)
+    let lit = |s: &str| {
+        let (p, s) = match s.strip_prefix('b') {
+            Some(r) if r.starts_with('\'') => (1, r),
+            _ => (0, s),
+        };
+        let r = s.strip_prefix('\'')?;
+        let n = if r.starts_with('\\') { r.find('\'')? } else { r.chars().next()?.len_utf8() };
+        r[n..].starts_with('\'').then_some(p + n + 2)
+    };
+    let operand = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.');
+    let (start_lit, rest) = match lit(s) {
+        Some(a) => (true, s[a..].trim_start()),
+        None => {
+            let Some(at) = s.find("..") else { return false };
+            if !operand(s[..at].trim_end()) {
+                return false;
+            }
+            (false, &s[at..])
+        }
+    };
+    let Some(r) = rest.strip_prefix("..") else { return false };
+    let r = r.strip_prefix('=').unwrap_or(r).trim_start();
+    if lit(r) == Some(r.len()) {
+        return true;
+    }
+    start_lit && operand(r)
+}
+
+/// Whether src calls a method other than a range's own on a variable a `let` binds to a range (`let mut r = 0..n;
+/// r.next()`, `r.clone().count()`), one of Iterator's, or loops over one (`for i in r`, `for i in &mut r`)
+fn let_range_calls(src: &str) -> bool {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let_range_names(src).into_iter().any(|name| {
+        crate::lexer::match_indices_mm(src, name).any(|(at, _)| {
+            let end = at + name.len();
+            if at > 0 && (ident(b[at - 1]) || b[at - 1] == b'.') || b.get(end).is_some_and(|&c| ident(c)) {
+                return false;
+            }
+            // (a for loop's: `in r`, `in &mut r`, by the range's next; or `in &r`, which is none, rustc's E0277)
+            let before = src[..at].trim_end();
+            let before = before.strip_suffix("mut").filter(|p| p.ends_with(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+                .map_or(before, str::trim_end);
+            let before = before.strip_suffix('&').map_or(before, str::trim_end);
+            if before.strip_suffix("in").is_some_and(|p| !p.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')) {
+                return true;
+            }
+            let mut rest = &src[end..];
+            loop {
+                let Some(m) = rest.trim_start().strip_prefix('.').map(str::trim_start) else { return false };
+                let n = m.bytes().take_while(|&c| ident(c)).count();
+                let (m, after) = m.split_at(n);
+                // (past a clone, `r.clone().count()`)
+                if m == "clone" && let Some(after) = after.trim_start().strip_prefix("()") {
+                    rest = after;
+                    continue;
+                }
+                return !m.is_empty() && !m.starts_with(|c: char| c.is_ascii_digit())
+                    && !matches!(m, "start" | "end" | "contains" | "is_empty" | "len" | "clone" | "start_bound" | "end_bound");
+            }
+        })
+    })
+}
+
+/// The adapters and slice iterators with std's ExactSizeIterator whose `len()` adapter_len_call looks for
+const ADAPTER_LEN: [&str; 16] = [
+    "map", "cloned", "copied", "rev", "take", "enumerate", "fuse", "inspect", "skip", "step_by", "chunks", "chunks_exact",
+    "chunks_mut", "windows", "rchunks", "bytes",
+];
+
+/// Whether src takes the `len()` of what one of ADAPTER_LEN makes, `v.iter().skip(1).len()`, `v.chunks(2).len()`, or of
+/// a variable a `let` binds to one, `let it = v.iter().skip(1); it.len()` (with more: of Skip, StepBy, Inspect, Fuse or a
+/// str's Bytes, `__more_esi`'s, or of an adapter of one, `a.iter().zip(a.iter().skip(1)).len()`)
+fn adapter_len_call(src: &str, more: bool) -> bool {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (more: an adapter whose ExactSizeIterator is one of __more_esi's, or one called on one in its statement, `a.zip(b.skip(1))`)
+    let fits = |recv: &str| match last_call(recv) {
+        Some(name) if more => matches!(name, "skip" | "step_by" | "inspect" | "fuse" | "bytes")
+            || (ADAPTER_LEN.contains(&name) || matches!(name, "zip" | "peekable"))
+                && [".skip(", ".step_by(", ".inspect(", ".fuse(", ".bytes("].iter().any(|m| recv[recv.rfind([';', '{', '}']).map_or(0, |p| p + 1)..].contains(m)),
+        Some(name) => ADAPTER_LEN.contains(&name),
+        None => false,
+    };
+    // (the variables a `let` binds to such an adapter, `let it = v.iter().skip(1);`, by where they are bound: read once,
+    // for the first `len()` of a variable)
+    let mut adapters: Option<Vec<(usize, &str)>> = None;
+    crate::lexer::match_indices_mm(src, ".len()").any(|(i, _)| {
+        let recv = &src[..i];
+        if fits(recv) {
+            return true;
+        }
+        let t = recv.trim_end();
+        let n = t.bytes().rev().take_while(|&c| ident(c)).count();
+        if n == 0 || t[..t.len() - n].trim_end().ends_with(['.', ':']) {
+            return false;
+        }
+        let name = &t[t.len() - n..];
+        adapters.get_or_insert_with(|| let_bindings(src).filter(|&(_, _, init)| fits(init)).map(|(at, name, _)| (at, name)).collect())
+            .iter().any(|&(at, bound)| at < i && bound == name)
+    })
+}
+
+/// The name of the method a receiver's text ends with a call of, `v.iter().skip(1)`: `skip`
+fn last_call(recv: &str) -> Option<&str> {
+    let recv = recv.trim_end();
+    let b = recv.as_bytes();
+    if b.last() != Some(&b')') {
+        return None;
+    }
+    let open = open_paren_of(b, b.len() - 1)?;
+    let head = recv[..open].trim_end();
+    let n = head.bytes().rev().take_while(|&c| c.is_ascii_alphanumeric() || c == b'_').count();
+    head[..head.len() - n].trim_end().ends_with('.').then(|| &head[head.len() - n..])
+}
+
+/// What each `let` of src binds a name to, by where it is: `let it = v.iter().skip(1);` (its value's text, to its `;`), past
+/// a `mut` and a type written with it. As they are read, with nothing kept: a large source has thousands
+fn let_bindings(src: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    crate::lexer::match_indices_mm(src, "let ").filter_map(move |(i, _)| {
+        if i > 0 && ident(b[i - 1]) {
+            return None;
+        }
+        let r = src[i + 4..].trim_start();
+        let r = r.strip_prefix("mut ").map_or(r, str::trim_start);
+        let n = r.bytes().take_while(|&c| ident(c)).count();
+        let (name, rest) = r.split_at(n);
+        let statement = rest.split(';').next().unwrap_or(rest);
+        // (past a type written with it, one with no `=` of its own)
+        let rest = match statement.trim_start().strip_prefix(':') {
+            Some(ty) => ty.find('=').map_or("", |e| &ty[e..]),
+            None => statement.trim_start(),
+        };
+        rest.strip_prefix('=').filter(|init| n > 0 && !init.starts_with(['=', '>'])).map(|init| (i, name, init.trim()))
+    })
+}
+
+/// The `(` that the `)` at close closes, within 4096 bytes back
+fn open_paren_of(b: &[u8], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let low = close.saturating_sub(4096);
+    let mut k = close + 1;
+    while k > low {
+        k -= 1;
+        match b[k] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Whether the program names an Rc / Arc of text or a slice, including the Path and OsStr aliases of str.
 fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if ["Rc<str", "Rc<[", "Arc<str", "Arc<[", "Rc::<str", "Rc::<[", "Arc::<str", "Arc::<["].iter().any(|p| sc.has(p)) {
@@ -3559,7 +3939,7 @@ fn grouped_io_type_import(src: &str) -> bool {
         return false;
     }
     let bytes = src.as_bytes();
-    let toks = crate::lexer::tokenize(bytes);
+    let toks = crate::lexer::tokenize_shared(bytes);
     let is = |i: usize, kind, text: &[u8]| toks.get(i).is_some_and(|&(k, a, b)| k == kind && &bytes[a..b] == text);
     let (mut std_io, mut from_io) = (false, false);
     let mut i = 0;
@@ -3935,8 +4315,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
         }
     }
-    // An iterator chain appears only inside an item
-    let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
+    // An iterator chain appears only inside an item. In one that names nothing of the prelude, only a `for` loop over
+    // a range value can be one (`let r = 0..n; for i in r {..}`, `let r = match k { 0 => 0..3, .. }; for _ in r {..}`),
+    // so that its text is looked through only where it has both
+    let c = {
+        let src = &user_src[it.start..it.end];
+        (!names.is_empty() || src.contains("for") && src.contains("..")) && iter_chain(src)
+    };
     // A prefix range needs its type even when the source only spells the literal.
     if let Some(finder) = &range_search {
         let source = &user_src[it.start..it.end];
@@ -4245,6 +4630,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Select the owning array iterator for written array iteration or an explicit standard type.
     if (need.contains("into_iter") && sc.any_pre("array_iteration_syntax", &["["], &has_array_iteration_syntax))
         || need.contains("__ArrayIntoIter")
+        || need.contains("splice")
         || ((need.contains("chain") || need.contains("zip")) && sc.any_pre("array_chain_argument", &["(["], &has_array_chain_argument))
         || (need.contains("IntoIter") && sc.has("array") && sc.any("array_into_iter_fn", &|s| {
             crate::lexer::may_have_module_function(s, "array", "IntoIter") && has_module_function(s, b"array", b"IntoIter")
@@ -4807,6 +5193,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.extend(["__push_os", "__AsPathStr", "push_str"]);
     }
+    if need.contains("OsString") && need.contains("from") {
+        need.extend(["__exr_os_string_from_ref", "__AsPathStr", "into_os_string"]);
+    }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     let into_boxed_path = need.contains("into_boxed_path");
     if into_boxed_path || need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
@@ -5020,7 +5409,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (`TypeId::of::<T>()`'s requirement of T, which acg calls)
     if sc.has("TypeId") {
         need.insert("__type_id_static");
+        if sc.has("of") { need.insert("__exr_type_id_item"); }
     }
+    if sc.has("type_name") { need.insert("__exr_type_name_item"); }
     // (a raw or fn pointer's `hash`, its own or a derived Hash's of its field, where the program writes one's type or a
     // NonNull: the helpers that write its address to the hasher)
     if (need.contains("hash") || sc.has("Hash")) && (sc.has("*const") || sc.has("*mut") || sc.has("fn(") || need.contains("NonNull")) {
@@ -5104,7 +5495,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["add", "add_assign"]);
     }
     // The &str / String / char helpers (`s.replace(..)` → __exr_str_replace)
-    let hs = helper_suffixes();
     // (`matches` is the `matches!` macro's name too: `str::matches` only for a method call of it, `s.matches("ab")`,
     // `s.matches('a')`)
     let str_matches = sc.has("matches") && crate::lexer::match_indices_mm(sc.src, "matches").any(|(i, n)| str_method_call_at(sc.src, i, n, false));
@@ -5140,7 +5530,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             !matches!(**n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "replace" | "repeat" | "get")
                 || str_evidence(n)
         })
-        .filter_map(|n| hs.get(str_method_name(n)))
+        .filter_map(|n| helpers_of_method(str_method_name(n)))
         .flatten()
         .copied()
         .collect();
@@ -5265,6 +5655,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("rsplitn") {
         need.extend(["__exr_str_rsplitn", "__RSplitNStr", "__exr_str_rsplit", "RSplitStr", "Iterator", "next"]);
     }
+    // (a slice's other splits collect their pieces: a Vec's IntoIter)
+    if ["chunk_by", "chunk_by_mut", "rsplit_mut", "splitn_mut", "rsplitn_mut", "split_inclusive_mut"].iter().any(|n| need.contains(n)) {
+        need.extend(["IntoIter", "into_iter", "Iterator", "next"]);
+    }
     if str_matches {
         need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "__exr_str_matches_fn", "__MatchesFn", "__MatchIndicesFn", "__exr_str_match_indices_fn", "Iterator", "next"]);
     }
@@ -5345,7 +5739,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["from_str", "FromStr"]);
     }
     // (std's `String: FromStr` for a bound that names the trait, `fn f<X: FromStr>()` given a String, without a parse)
-    if !need.contains(&STRING_PARSE) && need.contains("FromStr") && sc.has("FromStr") && (sc.has("String") || sc.has("OsString")) {
+    // A struct field can supply the type of a parse() in a different
+    // item. Only include these inferred calls from the current crate.
+    if !need.contains(&STRING_PARSE) && need.contains("FromStr")
+        && (sc.has("FromStr") && (sc.has("String") || sc.has("OsString"))
+            || need.contains("parse") && sc.has_crate("String") && sc.has_crate(".parse("))
+    {
         need.insert(STRING_PARSE);
     }
     if (need.contains("FromStr") || need.contains("from_str")) && need.iter().any(|name| name.starts_with("NonZero")) {
@@ -5446,9 +5845,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("replace_range") || need.contains("splice") || need.contains("extract_if") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
-    cache.vec_drain = sc.has("vec::Drain");
+    cache.vec_drain = sc.has("vec::Drain") || sc.has("vec::Splice");
     if cache.vec_drain {
-        need.extend(["__VecDrain", "IntoIter", "Iterator"]);
+        need.extend(["IntoIter", "Iterator"]);
+        if sc.has("vec::Drain") { need.insert("__VecDrain"); }
+        if sc.has("vec::Splice") { need.insert("__VecSplice"); }
     }
     if cache.vec_drain || need.contains("__VecDrain") || need.contains("drain") && need.contains("Vec") {
         if need.contains("next_back") || need.contains("rev") {
@@ -5648,6 +6049,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // function (expanding it in place never stops)
     if (need.contains("Box") || need.contains("Rc") || need.contains("Arc") || sc.has("&'")) && sc.has("PartialEq") {
         need.insert("__exr_eq");
+    }
+    if need.contains("range_mut") && need.contains("BTreeMap") {
+        need.extend(["range", "RangeBounds", "Bound", "start_bound", "end_bound", "__BtRMut", "BtIterMut", "Iterator", "next"]);
     }
     if (need.contains("BTreeMap") || need.contains("BTreeSet")) && (sc.has(".range(") || sc.has(".range::<")) {
         need.extend(["range", "RangeBounds", "Bound", "start_bound", "end_bound"]);
@@ -5891,15 +6295,25 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("len") && sc.has(".len()") {
         if sc.has("Range<") || ["escape_debug", "escape_default", "escape_unicode"].iter().any(|n| need.contains(n)) {
             need.insert("ExactSizeIterator");
-        } else if sc.any_pre("range_field", &[".start", ".end"], &range_field) {
+        } else if sc.any_pre("range_adapter_len", &[".len()"], &|s: &str| range_len_call(s, true)) {
+            // (of an adapter of a range written in parentheses, `(0..n).map(f).len()`: the adapter's too)
+            need.insert("ExactSizeIterator");
+        } else if sc.any_pre("range_field", &[".start", ".end"], &range_field)
+            || sc.any_pre("range_len_call", &[".len()"], &|s: &str| range_len_call(s, false))
+        {
             // (of a range the program never writes the type of, `let (bounds, ..) = (1..n, ..);` then `bounds.len()`
-            // (uuid): its fields read, `bounds.start`, are the sign of one held in a variable. The ranges' impls alone)
+            // (uuid): its fields read, `bounds.start`, are the sign of one held in a variable; or one written in
+            // parentheses, `(0..n).len()`, or that a `let` binds, `let r = 0..n; r.len()`. The ranges' impls alone)
             need.insert("__range_len");
             range_len = true;
         }
     }
     // Select the trait for implicit `len` calls on iterator adapters without also selecting range impls.
-    let adapter_len = need.contains("len") && ["zip", "Zip", "peekable", "Peekable"].iter().any(|n| need.contains(n));
+    // (and of another adapter's or a slice's chunks', `v.iter().map(f).len()`, `v.chunks(2).len()`; a str's bytes' only
+    // where the text calls `.bytes()`: many a program names a `bytes` of its own, and the look is at every item)
+    let adapter_len = need.contains("len") && (["zip", "Zip", "peekable", "Peekable"].iter().any(|n| need.contains(n))
+        || ADAPTER_LEN.iter().any(|&n| need.contains(n) && (n != "bytes" || sc.has(".bytes()")))
+            && sc.any_pre("adapter_len_call", &[".len()"], &|s: &str| adapter_len_call(s, false)));
     let adapter_len_only = (btree_into_len || adapter_len) && !need.contains("ExactSizeIterator");
     if adapter_len_only {
         need.insert("ExactSizeIterator");
@@ -6220,6 +6634,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         if need.contains("HashMap") || need.contains("BTreeMap") { need.insert("__extend_pair_refs"); }
     }
+    // (`for i in r` of a parameter, a field or a function's result whose type `Range<..>` the program writes, `fn f(r:
+    // Range<usize>)`, or of its clone: the loop goes by the range's next, std's Iterator, as a literal's `for i in 0..n`
+    // does not)
+    let chain = chain || (written.contains("Range") || written.contains("RangeInclusive")) && sc.has("for");
     // (with an adapter chain, the next of its source (Range and so on) is needed too)
     if chain {
         need.insert("next");
@@ -6317,13 +6735,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (a slice iterator's type named: `xs: &mut std::slice::Iter<'a, T>`, iterated with no `iter()` of its own)
         || ["Iter", "IterMut"].iter().any(|n| need.contains(n))
         // (or another iterator's, with an adapter called on it: `fn f(it: &mut IntoIter<u8>) { it.take_while(..) }`)
-        || (["IntoIter", "Chars", "CharIndices", "Peekable"].iter().any(|n| need.contains(n)) || sc.has_text("Range<"))
+        || (["IntoIter", "Chars", "CharIndices", "Peekable"].iter().any(|n| need.contains(n)) || sc.has_text("Range<") || sc.has_text("RangeInclusive<"))
             && ITER_NAMES.iter().any(|n| *n != "Iterator" && need.contains(n))
         // (and that one, whose `iter.into_iter()` of a `&[T]` is the slice's Iter; or `I::IntoIter: ExactSizeIterator`)
         || into_iter_bound
         || need.contains("ExactSizeIterator")
         // Through user Deref, even the direct loop needs the slice iterator.
-        || (need.contains("iter") || need.contains("iter_mut")) && sc.has_text("Target = [");
+        || (need.contains("iter") || need.contains("iter_mut")) && sc.has("Deref") && sc.has("Target");
     // Ordering: `<` is no identifier, so names that suggest comparison (Ord / sort / cmp and so on) add the glue
     // (an iterator's max / min use `>=` inside too)
     const ORD_NAMES: &[&str] = &[
@@ -6497,6 +6915,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if ["From", "Into", "from", "into"].iter().any(|name| need.contains(name))
         && ["Atomic", "Cell", "Mutex", "RwLock", "OnceLock"].iter().any(|t| sc.has_crate(t))
         && ([": From<", "+ From<", "convert::From<", ": Into<", "+ Into<", "convert::Into<"].iter().any(|t| sc.has_crate(t))
+            // A field or binding can name the destination separately from
+            // the value, as in a RefCell<State> initialized by state.into().
+            || need.contains("into") && [".into(", "Into::into", "into ("].iter().any(|t| sc.has_crate(t))
             || sc.has("::from(") && sc.any_at_by_part("prelude: a cell's or an atomic's from", "::from(", &cell_from_at))
     {
         op_impls.push("From");
@@ -6524,7 +6945,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if adapter_back {
         need.insert("__adapter_back");
     }
-    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) || adapter_back {
+    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) || adapter_back
+        || need.contains("len")
+            && (["skip", "step_by", "inspect", "fuse"].iter().any(|n| need.contains(n)) || need.contains("bytes") && sc.has(".bytes()"))
+            && sc.any_pre("adapter_more_len_call", &[".len()"], &|s: &str| adapter_len_call(s, true))
+    {
         need.insert("__more_esi");
     }
     // (an io::ErrorKind's Display, `__errorkind_display`: for a program whose own text names ErrorKind or an error's kind)
@@ -7019,8 +7444,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
+        if need.contains("String") && need.contains("get_unchecked") {
+            changed |= need.insert("as_str");
+        }
         if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase")
-            || need.contains("__exr_slice_bound_pair") || need.contains("borrow_mut"))
+            || need.contains("__exr_slice_bound_pair") || need.contains("borrow_mut") || need.contains("get_unchecked_mut"))
         {
             changed |= need.insert("as_mut_str");
         }
@@ -7642,7 +8070,19 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                                     found
                                 }
                             };
-                            let named = (modules.is_empty() || modules.iter().any(|m| module(m)))
+                            // A generic dependency body can format a map projection
+                            // directly. Its producing method may be the only name
+                            // present, including when monomorphized downstream.
+                            let projected = match o {
+                                "HmKeys" => written.contains("keys"),
+                                "HmValues" => written.contains("values"),
+                                "HmValuesMut" => written.contains("values_mut"),
+                                "HmIntoKeys" => written.contains("into_keys"),
+                                "HmIntoValues" => written.contains("into_values"),
+                                "__BtProjection" => written.contains("keys") || written.contains("values"),
+                                _ => false,
+                            };
+                            let named = projected || (modules.is_empty() || modules.iter().any(|m| module(m)))
                                 && words.iter().any(|w| {
                                     (if is_lookup_name(w) { written.contains(w) } else { sc.has(w) && sc.any(w, &|src| names_word(src, w)) })
                                         && sc.crate_may_have(w)
@@ -7707,7 +8147,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     // entry its key. `entry(k).or_insert(v)` calls none of them)
                     let kind = matches!(o, "OccupiedEntry" | "VacantEntry" | "__BtOccupiedE" | "__BtVacantE");
                     if kind || (matches!(o, "Entry" | "__BtE") && name.as_deref() == Some("key")) {
-                        let named = kind && *entry_text[0].get_or_insert_with(|| sc.has("Occupied") || sc.has("Vacant"));
+                        let named = kind && *entry_text[0].get_or_insert_with(|| sc.has("Occupied") || sc.has("Vacant")
+                            // (`map.first_entry()` gives an occupied one without its name)
+                            || need.contains("first_entry") || need.contains("last_entry"));
                         if !named && !(name.as_deref() == Some("key") && *entry_text[1].get_or_insert_with(|| {
                             sc.has("key(") || sc.has("key (") || sc.has("::key") || sc.has(":: key")
                                 || sc.any_pre("entry_key_use", &["key"], &entry_key_use)
@@ -8712,7 +9154,13 @@ fn map_on_array(src: &str) -> bool {
         if i == 0 {
             return false;
         }
-        if b[i - 1] == b']' {
+        // Parenthesized arrays and byte strings can also be copied
+        // out of a reference to call the inherent array map.
+        let mut end = i;
+        while end > 0 && b[end - 1] == b')' {
+            end -= 1;
+        }
+        if end > 0 && matches!(b[end - 1], b']' | b'"') {
             return true;
         }
         let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);

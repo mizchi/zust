@@ -116,15 +116,12 @@ pub fn tokens_text(src: &str) -> String {
 }
 
 /// `stringify!`: whether a space goes between two tokens. Tokens next to each other in the text stay together; else
-/// rustc's printer's rules: none inside a path (`a::b`), before `,` `;` `.`, after `.`, between a name and its `(`
+/// rustc's printer's rules: none before `,` `;` `.`, after `.`, between a name and its `(`
 /// (`f(3)`), after `#` before `[`, just inside `(..)` / `[..]`, and between joined symbols (`->`, `>=`)
 fn space_between(toks: &[crate::parse::Tok], k: usize, src: &str) -> bool {
     let (a, b) = (&toks[k - 1], &toks[k]);
-    // (`::` is two `:` tokens: the one before a joined `:`, and the one after)
-    let colon2_starts = |i: usize| toks.get(i).is_some_and(|t| t.text == ":" && t.joint) && toks.get(i + 1).is_some_and(|t| t.text == ":");
-    if colon2_starts(k) || (k >= 2 && colon2_starts(k - 2)) {
-        return false;
-    }
+    // Preserve the spaces around a path separator. Its two colons
+    // stay together by the same adjacency rule as other punctuation.
     let end = a.lo as usize + a.text.len() + if a.is_raw() { 2 } else { 0 };
     if src.get(end..b.lo as usize).is_some_and(|g| g.is_empty()) {
         return false;
@@ -133,12 +130,14 @@ fn space_between(toks: &[crate::parse::Tok], k: usize, src: &str) -> bool {
         return false;
     }
     let (x, y) = (a.text.as_str(), b.text.as_str());
+    let separator = |i: usize| toks.get(i).is_some_and(|t| t.text == ":" && t.joint)
+        && toks.get(i + 1).is_some_and(|t| t.text == ":");
     if y == "!" && a.kind == TokKind::Ident && (a.is_raw() || !crate::parse::reserved_kw(x, false))
-        && toks.get(k + 1).is_some_and(|token| token.kind == TokKind::Open)
+        && (toks.get(k + 1).is_some_and(|token| token.kind == TokKind::Open) || separator(k + 1))
     {
         return false;
     }
-    if x == "::" || y == "::" || matches!(y, "," | ";" | ".") || x == "." || (x == "#" && y == "[") {
+    if matches!(y, "," | ";" | ".") || x == "." && !separator(k) || (x == "#" && y == "[") {
         return false;
     }
     if (a.kind == TokKind::Open && x != "{") || (b.kind == TokKind::Close && y != "}") {

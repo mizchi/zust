@@ -158,24 +158,95 @@ impl KeyHasher {
 pub fn text_key(b: &[u8]) -> Key {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut h: [u64; 4] = [0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
-    let mut i = 0;
-    while i + 32 <= b.len() {
-        for (l, x) in h.iter_mut().enumerate() {
-            let w = u64::from_le_bytes(b[i + 8 * l..i + 8 * l + 8].try_into().unwrap());
-            *x = (*x ^ w).wrapping_mul(K).rotate_left(31);
+    // The block size proves that all four loads are in bounds. Keep
+    // the original lane order and hash the partial block only once.
+    let (blocks, tail) = b.as_chunks::<32>();
+    for block in blocks {
+        for (x, word) in h.iter_mut().zip(block.as_chunks::<8>().0) {
+            *x = (*x ^ u64::from_le_bytes(*word)).wrapping_mul(K).rotate_left(31);
         }
-        i += 32;
     }
     let mut k = KeyHasher::new();
     k.add(&h);
-    k.add(&b[i..]);
+    k.add(tail);
     k.add(&(b.len() as u64));
     k.finish()
+}
+
+/// Exact source comparison for cache validation. musl's scalar memcmp
+/// otherwise visits every byte of an unchanged input at each stage.
+#[inline]
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if !cfg!(target_env = "musl") {
+        return a == b;
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    let (left, tail_a) = a.as_chunks::<16>();
+    let (right, tail_b) = b.as_chunks::<16>();
+    for (x, y) in left.iter().zip(right) {
+        if u128::from_ne_bytes(*x) != u128::from_ne_bytes(*y) {
+            return false;
+        }
+    }
+    tail_a == tail_b
+}
+
+/// The rest of a prepared source when the original text is still a prefix.
+#[inline]
+pub fn after_source<'a>(prepared: &'a str, source: &str) -> Option<&'a str> {
+    if !cfg!(target_env = "musl") {
+        return prepared.strip_prefix(source);
+    }
+    let (prefix, rest) = prepared.split_at_checked(source.len())?;
+    same_bytes(prefix.as_bytes(), source.as_bytes()).then_some(rest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_comparisons_cover_blocks_tails_and_char_boundaries() {
+        let left = [0x7c; 98];
+        for len in 0..=96 {
+            let a = &left[1..1 + len];
+            let mut b = vec![0x7c; len];
+            assert!(super::same_bytes(a, &b));
+            assert!(!super::same_bytes(a, &left[..len + 1]));
+            for i in 0..len {
+                b[i] ^= 1;
+                assert!(!super::same_bytes(a, &b));
+                b[i] ^= 1;
+            }
+        }
+        let text = "abcあいう";
+        for prefix in ["", "abc", "abcd", "abcい", "abcあい", text, "abcあいうえ"] {
+            assert_eq!(super::after_source(text, prefix), text.strip_prefix(prefix));
+        }
+    }
+
+    #[test]
+    fn text_keys_keep_the_same_lanes_and_tail() {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let input: Vec<u8> = (0..=1024).map(|i| (i * 73 + i / 2) as u8).collect();
+        for offset in 0..8 {
+            for len in (0..=129).chain([255, 256, 511, 512, 993]) {
+                let b = &input[offset..offset + len];
+                let mut h: [u64; 4] = [0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
+                for i in 0..len / 32 * 4 {
+                    let w = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+                    h[i % 4] = (h[i % 4] ^ w).wrapping_mul(K).rotate_left(31);
+                }
+                let mut k = KeyHasher::new();
+                k.add(&h);
+                k.add(&b[len / 32 * 32..]);
+                k.add(&(len as u64));
+                assert_eq!(text_key(b), k.finish(), "offset {offset}, len {len}");
+            }
+        }
+    }
 
     /// The integers' writes give the state their bytes' write gives, at every offset into a word
     #[test]

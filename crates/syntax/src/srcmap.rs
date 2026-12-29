@@ -364,18 +364,37 @@ impl SrcMap {
         (col as i64 - d as i64).max(0) as u32
     }
 
+    /// colfix with the lines in order (each line's in theirs), for written_col
+    pub fn sorted_fixes(&self) -> Vec<(u32, u32, i32)> {
+        let mut fixes = self.colfix.clone();
+        if !fixes.is_sorted_by_key(|f| f.0) {
+            fixes.sort_by_key(|f| f.0);
+        }
+        fixes
+    }
+
     /// relocate_err, and a second place `(at L:C)` in the message: `(at L:C)` in the same file, else `(at file:L:C)`
     pub fn relocate_err(&self, e: &str) -> String {
-        self.relocate_diagnostic(e, None)
+        self.relocate_diagnostic(e, None, false)
     }
 
     /// Relocate a compiler diagnostic from the workspace's expanded source text.
     pub fn relocate_expanded_err(&self, e: &str, source: &str) -> String {
-        self.relocate_diagnostic(e, Some(source))
+        self.relocate_diagnostic(e, Some(source), false)
     }
 
-    fn diagnostic_position(&self, line: u32, col: u32, source: Option<&str>) -> (&str, u32, u32) {
-        let col = self.fix_col(line, col);
+    /// relocate_expanded_err for a diagnostic of a check, whose columns are the source's as written (Session::check)
+    pub fn relocate_written_err(&self, e: &str, source: &str) -> String {
+        self.relocate_diagnostic(e, Some(source), true)
+    }
+
+    /// relocate_err for an error at the source's columns as written (Session::written_err)
+    pub fn relocate_written(&self, e: &str) -> String {
+        self.relocate_diagnostic(e, None, true)
+    }
+
+    fn diagnostic_position(&self, line: u32, col: u32, source: Option<&str>, written: bool) -> (&str, u32, u32) {
+        let col = if written { col } else { self.fix_col(line, col) };
         if let Some(spans) = self.macro_spans.as_ref().filter(|spans| spans.has_proc_locations())
             && let Some(source) = source
             && let (Some(row), Some(column)) = (line.checked_sub(1), col.checked_sub(1))
@@ -390,8 +409,8 @@ impl SrcMap {
         (file, line, col)
     }
 
-    fn relocate_diagnostic(&self, e: &str, source: Option<&str>) -> String {
-        let head = self.relocate_head(e, source);
+    fn relocate_diagnostic(&self, e: &str, source: Option<&str>, written: bool) -> String {
+        let head = self.relocate_head(e, source, written);
         let Some(k) = head.find("(at ") else { return head };
         let rest = &head[k + 4..];
         let b = rest.as_bytes();
@@ -408,14 +427,14 @@ impl SrcMap {
         }
         let line: u32 = rest[..i].parse().unwrap_or(0);
         let col: u32 = rest[i + 1..j].parse().unwrap_or(0);
-        let (f, l, c) = self.diagnostic_position(line, col, source);
+        let (f, l, c) = self.diagnostic_position(line, col, source, written);
         let main_file = head.split(':').next().unwrap_or("");
         let place = if f == main_file { format!("{l}:{c}") } else { format!("{f}:{l}:{c}") };
         format!("{}(at {place}){}", &head[..k], &rest[j + 1..])
     }
 
     /// Turns the leading `line:col:` (or `line:`) of an error into `file:line:col:`
-    fn relocate_head(&self, e: &str, source: Option<&str>) -> String {
+    fn relocate_head(&self, e: &str, source: Option<&str>, written: bool) -> String {
         let b = e.as_bytes();
         let mut i = 0;
         while i < b.len() && b[i].is_ascii_digit() {
@@ -432,11 +451,75 @@ impl SrcMap {
         }
         if j > i + 1 && j < b.len() && b[j] == b':' {
             let col: u32 = e[i + 1..j].parse().unwrap_or(0);
-            let (f, l, c) = self.diagnostic_position(line, col, source);
+            let (f, l, c) = self.diagnostic_position(line, col, source, written);
             return format!("{f}:{l}:{c}{}", &e[j..]);
         }
         let (f, l) = self.locate(line);
         format!("{f}:{l}{}", &e[i..])
+    }
+}
+
+/// The column of the combined text at the column written (both 0-based): written_col's, the other way
+pub fn lowered_col(fixes: &[(u32, u32, i32)], line: u32, col: u32) -> u32 {
+    let start = fixes.partition_point(|f| f.0 < line);
+    let shift = fixes[start..].iter().take_while(|f| f.0 == line)
+        .take_while(|f| i64::from(f.1) <= i64::from(col) + i64::from(f.2)).last().map_or(0, |f| f.2);
+    (i64::from(col) + i64::from(shift)).max(0) as u32
+}
+
+/// SrcMap::fix_col by the fixes with their lines in order (SrcMap::sorted_fixes)
+pub fn written_col(fixes: &[(u32, u32, i32)], line: u32, col: u32) -> u32 {
+    let end = fixes.partition_point(|f| f.0 <= line);
+    let shift = fixes[..end].iter().rev().take_while(|f| f.0 == line).find(|f| f.1 <= col).map_or(0, |f| f.2);
+    (i64::from(col) - i64::from(shift)).max(0) as u32
+}
+
+/// written_col's fixes for a saved program, which reads them back as one piece (a program with derives has thousands,
+/// and most builds from the cache look at few of them): each one's line, column and shift, four bytes of each
+#[derive(Clone, Default, Debug)]
+pub struct ColumnShifts(Vec<u8>);
+
+impl ColumnShifts {
+    const WIDTH: usize = 12;
+
+    pub fn new(mut fixes: Vec<(u32, u32, i32)>) -> Self {
+        if !fixes.is_sorted_by_key(|f| (f.0, f.1)) {
+            fixes.sort_by_key(|f| (f.0, f.1));
+        }
+        let mut bytes = Vec::with_capacity(fixes.len() * Self::WIDTH);
+        for (line, col, shift) in fixes {
+            bytes.extend_from_slice(&line.to_le_bytes());
+            bytes.extend_from_slice(&col.to_le_bytes());
+            bytes.extend_from_slice(&shift.to_le_bytes());
+        }
+        ColumnShifts(bytes)
+    }
+
+    fn at(&self, i: usize, field: usize) -> u32 {
+        let from = i * Self::WIDTH + field * 4;
+        u32::from_le_bytes(self.0[from..from + 4].try_into().unwrap())
+    }
+
+    /// written_col by these
+    pub fn written_col(&self, line: u32, col: u32) -> u32 {
+        let (mut lo, mut hi) = (0, self.0.len() / Self::WIDTH);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (self.at(mid, 0), self.at(mid, 1)) <= (line, col) { lo = mid + 1 } else { hi = mid }
+        }
+        let shift = if lo > 0 && self.at(lo - 1, 0) == line { self.at(lo - 1, 2) as i32 } else { 0 };
+        (i64::from(col) - i64::from(shift)).max(0) as u32
+    }
+}
+
+impl crate::penc::PEnc for ColumnShifts {
+    fn penc(&self, w: &mut Vec<u8>) {
+        crate::penc::put_var(w, self.0.len() as u64);
+        w.extend_from_slice(&self.0);
+    }
+    fn pdec(r: &mut crate::penc::PRd) -> Option<Self> {
+        let n = r.len()?;
+        Some(ColumnShifts(r.take(n)?.to_vec()))
     }
 }
 
@@ -468,7 +551,7 @@ fn lines_so_far(text: &str, seen: &mut (usize, u32)) -> u32 {
 
 /// Reads the crate root file (main.rs / lib.rs), expanding `mod x;`; display names the root (as `src/main.rs`)
 pub fn load_crate(root: &Path, display: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, SrcMap), String> {
-    load_crate_in(root, display, cfg, SrcMap::default())
+    load_crate_in(root, display, cfg, None, SrcMap::default())
 }
 
 /// The `extern crate` items among `externs` (byte ranges of `src`) that stand outside any block:
@@ -500,7 +583,13 @@ pub fn crate_aliases(src: &str, externs: &[(usize, usize)]) -> Vec<(String, Stri
 /// [`load_crate`], keeping the root file's `extern crate` items that the configuring blanks (SrcMap::externs): for
 /// `zustc check`, which reads the names they define
 pub fn load_crate_keeping_externs(root: &Path, display: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, SrcMap), String> {
-    load_crate_in(root, display, cfg, SrcMap { keep_externs: true, ..SrcMap::default() })
+    load_crate_in(root, display, cfg, None, SrcMap { keep_externs: true, ..SrcMap::default() })
+}
+
+/// Load the same bytes that a standalone check has already read for
+/// content validation. Modules and includes still come from disk.
+pub fn load_check_source(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, source: String) -> Result<(String, SrcMap), String> {
+    load_crate_in(root, display, cfg, Some(source), SrcMap { keep_externs: true, ..SrcMap::default() })
 }
 
 /// Loads workspace source, reading overlay text in place of the corresponding file on disk.
@@ -508,19 +597,19 @@ pub fn load_crate_keeping_externs(root: &Path, display: &str, cfg: &crate::cfg::
 /// The caller validates disabled item syntax when the workspace fingerprint changes.
 pub fn load_crate_overlay(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, overlay: &[(PathBuf, String)]) -> Result<(String, SrcMap), String> {
     let overlay = overlay.iter().map(|(p, t)| (file_key(p), t.clone())).collect();
-    let (text, mut map) = load_crate_in(root, display, cfg, SrcMap { overlay, defer_disabled_syntax: true, ..SrcMap::default() })?;
+    let (text, mut map) = load_crate_in(root, display, cfg, None, SrcMap { overlay, defer_disabled_syntax: true, ..SrcMap::default() })?;
     map.overlay = vec![];
     Ok((text, map))
 }
 
-fn load_crate_in(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, mut map: SrcMap) -> Result<(String, SrcMap), String> {
+fn load_crate_in(root: &Path, display: &str, cfg: &crate::cfg::CfgSet, source: Option<String>, mut map: SrcMap) -> Result<(String, SrcMap), String> {
     let dir = root.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let disp_dir = match display.rfind('/') {
         Some(i) => display[..i].to_string(),
         None => String::new(),
     };
     let mut open = vec![];
-    let text = load_file(root, display, dir.as_path(), &disp_dir, 1, &mut map, cfg, &mut open).map_err(|e| map.include_error(e))?;
+    let text = load_file(root, display, dir.as_path(), &disp_dir, 1, &mut map, cfg, &mut open, source).map_err(|e| map.include_error(e))?;
     map.finish_includes();
     Ok((text, map))
 }
@@ -575,7 +664,7 @@ fn lexical(p: &Path) -> String {
 /// Reads and expands file path; mod_dir holds child module files; start is its first line in the combined source.
 /// open: the files being read (from the root); the same file again is a cycle ("circular modules", as in rustc)
 #[allow(clippy::too_many_arguments)]
-fn load_file(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, start: u32, map: &mut SrcMap, cfg: &crate::cfg::CfgSet, open: &mut Vec<(String, String)>) -> Result<String, String> {
+fn load_file(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, start: u32, map: &mut SrcMap, cfg: &crate::cfg::CfgSet, open: &mut Vec<(String, String)>, source: Option<String>) -> Result<String, String> {
     let key = file_key(path);
     if let Some(i) = open.iter().position(|o| o.0 == key) {
         let chain: Vec<&str> = open[i..].iter().chain(std::iter::once(&open[i])).map(|o| o.1.as_str()).collect();
@@ -586,7 +675,7 @@ fn load_file(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, start: 
         return Err(format!("{display}: modules nested more than 256 deep"));
     }
     open.push((key, display.to_string()));
-    let r = load_file_in(path, display, mod_dir, disp_dir, start, map, cfg, open);
+    let r = load_file_in(path, display, mod_dir, disp_dir, start, map, cfg, open, source);
     open.pop();
     r
 }
@@ -598,11 +687,15 @@ fn env_values(src: String, cfg: &crate::cfg::CfgSet) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, start: u32, map: &mut SrcMap, cfg: &crate::cfg::CfgSet, open: &mut Vec<(String, String)>) -> Result<String, String> {
-    let key = if map.overlay.is_empty() { String::new() } else { file_key(path) };
-    let src = match map.overlay.iter().find(|o| o.0 == key) {
-        Some(o) => o.1.clone(),
-        None => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, start: u32, map: &mut SrcMap, cfg: &crate::cfg::CfgSet, open: &mut Vec<(String, String)>, source: Option<String>) -> Result<String, String> {
+    let src = if let Some(source) = source {
+        source
+    } else {
+        let key = if map.overlay.is_empty() { String::new() } else { file_key(path) };
+        match map.overlay.iter().find(|o| o.0 == key) {
+            Some(o) => o.1.clone(),
+            None => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        }
     };
     if let Some(error) = crate::lexer::raw_string_delimiter_error(&src, cfg.edition) {
         return Err(format!("{display}:{error}"));
@@ -725,6 +818,11 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     if !include_lines.segs.is_empty() {
         map.pending_includes.push((fi, include_lines));
     }
+    // Without a module declaration, neither blanking nor hoisting
+    // can change the file. Keep the loader's allocation in this case.
+    if memchr::memmem::find(src.as_bytes(), b"mod").is_none() {
+        return Ok(changed.unwrap_or(raw));
+    }
     let (blanked, kids) = blank_mod_decls(src, cfg).map_err(|e| {
         if e.split_once(':').is_some_and(|(line, _)| line.parse::<u32>().is_ok()) {
             format!("{display}:{e}")
@@ -835,7 +933,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         let attribute = if import_macros { "#[macro_use] " } else { "" };
         text.push_str(&format!("\n{attribute}{vis} mod {name} {{\n"));
         let at = start + lines_so_far(&text, &mut seen);
-        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)
+        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open, None)
             .map_err(|e| at_mod(e, &p, declaration))?;
         text.push_str(&body);
         text.push_str("\n}");
@@ -857,7 +955,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             let sub = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             text.push_str(&format!("{vis} mod {name} {{\n"));
             let at = start + lines_so_far(&text, &mut seen);
-            let body = load_file(p.as_path(), &disp, sub.as_path(), disp_dir, at, map, cfg, open)
+            let body = load_file(p.as_path(), &disp, sub.as_path(), disp_dir, at, map, cfg, open, None)
                 .map_err(|e| at_mod(e, &p, declaration))?;
             text.push_str(&body);
             text.push_str("\n}\n");
@@ -880,7 +978,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         };
         text.push_str(&format!("{vis} mod {name} {{\n"));
         let at = start + lines_so_far(&text, &mut seen);
-        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)
+        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open, None)
             .map_err(|e| at_mod(e, &p, declaration))?;
         text.push_str(&body);
         text.push_str("\n}\n");
@@ -903,7 +1001,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
         return Ok(text);
     }
     let b = text.as_bytes();
-    let mut toks = crate::lexer::tokenize(b);
+    let mut toks = crate::lexer::tokenize_shared(b);
     // (a raw name as one token, as load_mods does: `mod r#ref;` in a macro's body declares `ref.rs`)
     if text.contains("r#") {
         let mut m: Vec<(u8, usize, usize)> = Vec::with_capacity(toks.len());
@@ -917,7 +1015,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
             m.push(toks[k]);
             k += 1;
         }
-        toks = m;
+        toks = std::sync::Arc::new(m);
     }
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
@@ -1049,7 +1147,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
         };
         text.push_str(&format!("\npub mod {name} {{\n"));
         let at = start + lines_so_far(&text, &mut seen);
-        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
+        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open, None)?;
         text.push_str(&body);
         text.push_str("\n}\n");
         map.segs.push((start + lines_so_far(&text, &mut seen) - 1, fi, end_line));
@@ -1290,13 +1388,10 @@ fn enclosing_macro(src: &[u8], tokens: &[(u8, usize, usize)]) -> Option<usize> {
 
 #[inline(never)]
 fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<ModuleFile>), String> {
-    if memchr::memmem::find(src.as_bytes(), b"mod").is_none() {
-        return Ok((src.to_string(), vec![]));
-    }
     // (the branches of `cfg_if!` calls not taken: their `mod x;` is blanked and not read)
     let not_taken = crate::cfg::cfg_if_not_taken(src, cfg);
     let s = src.as_bytes();
-    let mut toks = crate::lexer::tokenize(s);
+    let mut toks = crate::lexer::tokenize_shared(s);
     // (a raw name, `r`, `#` and the name adjacent, as one: `mod r#ref;` (zerocopy, #374) declares `ref.rs`)
     if src.contains("r#") {
         let mut m: Vec<(u8, usize, usize)> = Vec::with_capacity(toks.len());
@@ -1310,7 +1405,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
             m.push(toks[k]);
             k += 1;
         }
-        toks = m;
+        toks = std::sync::Arc::new(m);
     }
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;

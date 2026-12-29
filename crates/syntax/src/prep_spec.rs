@@ -526,6 +526,9 @@ pub(crate) fn reusable(
     {
         return false;
     }
+    if rec.input == src {
+        return rec.text == prediction.text && rec.scope == prediction.scope;
+    }
     // A compact module may have a separate source for resolving
     // scopes. Only accept a verbatim copy with the original offsets.
     match (&rec.scope, &prediction.scope) {
@@ -535,9 +538,6 @@ pub(crate) fn reusable(
     }
     let (a, b) = (rec.input.as_bytes(), src.as_bytes());
     let p = common_prefix(a, b);
-    if p == a.len() {
-        return rec.text == prediction.text;
-    }
     let q = a.len() - common_suffix(a, b);
     if !b[p..q].iter().all(u8::is_ascii_digit) {
         return false;
@@ -623,6 +623,189 @@ pub(crate) fn reusable_member(
     }
 }
 
+pub(crate) fn reusable_literals(
+    rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>, predicted: &Predicted,
+) -> bool {
+    rec.key == key && rec.pure_lines == scope_lines && mapped_literals(rec, src, spans).is_some_and(|r| r == *predicted)
+}
+
+// The expanded token stream can contain built-in formatting
+// invocations. Allow plain words before the first format field,
+// never the field itself or escapes. A decimal must be an ordinary
+// expression, not a field index, suffix, identifier or attribute.
+fn editable_literal(s: &[u8], tokens: &[(u8, usize, usize)], i: usize, value: &[u8]) -> bool {
+    let (kind, lo, hi) = tokens[i];
+    let word = |j: usize| tokens.get(j).map_or(&[][..], |&(_, a, b)| &s[a..b]);
+    if i < 3 { return false; }
+    // Only a body expression, outside macro inputs and attributes.
+    let mut frames = Vec::new();
+    for j in 0..i {
+        match word(j) {
+            b"{" | b"[" | b"(" => frames.push(j),
+            b"}" | b"]" | b")" => { frames.pop(); }
+            _ => {}
+        }
+    }
+    if !frames.iter().any(|&j| word(j) == b"{")
+        || frames.iter().any(|&j| j > 0 && (word(j - 1) == b"#" || word(j - 1) == b"!" && !(kind == 2 && j == i - 1)))
+    {
+        return false;
+    }
+    if kind == 1 && s[lo].is_ascii_digit() && value[0].is_ascii_digit() {
+        return matches!(word(i - 1), b"(" | b"," | b"=" | b"return" | b"|")
+            && matches!(word(i + 1), b")" | b"," | b";" | b"}")
+            && (word(i - 1) != b"|" || word(i - 2) == b"|");
+    }
+    if kind != 2 || s[lo] != b'"' || s[hi - 1] != b'"' || word(i - 1) != b"(" || word(i - 2) != b"!"
+        || !matches!(word(i - 3), b"format" | b"format_args" | b"print" | b"println" | b"eprint" | b"eprintln")
+    {
+        return false;
+    }
+    let text = &s[lo..hi];
+    // std_renames_edits decides whether to inspect paths and
+    // imports using substring probes, including inside literals.
+    // The quotes bound the search. Even a false positive could
+    // change which scopes it consults, so fall back on either side.
+    let affects_renames = |s: &[u8]| {
+        let has = |word: &str| memchr::memmem::find(s, word.as_bytes()).is_some();
+        ["mod", "as", "use ", "std", "core", "alloc"].into_iter().any(has)
+            || crate::lexer::STD_RENAMES.iter().any(|&(module, name, _)| has(module) || has(name))
+    };
+    if affects_renames(text) || affects_renames(value) { return false; }
+    let last = hi - lo - common_suffix(text, value);
+    last > 1 && text[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ')
+        && value[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ') && text[0] == value[0]
+}
+
+/// Changed literals in the leading source of an optimized binary, before
+/// and after preparation. Validate all intervening bytes too (including
+/// comments, attributes and whitespace). Only one-byte unsuffixed digits
+/// and leading text in a direct format call may vary. Keep both scans
+/// bounded even on unrelated edits.
+pub fn body_edits(old: &str, new: &str) -> Option<Vec<(usize, usize)>> {
+    if old.len() != new.len() || old == new { return None; }
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let tokens = crate::lexer::tokenize(a);
+    let mut edits = Vec::new();
+    let mut start = 0;
+    for (i, &(kind, lo, hi)) in tokens.iter().enumerate() {
+        if a[lo..hi] == b[lo..hi] { continue; }
+        if edits.len() == 8 || a[start..lo] != b[start..lo] || !editable_literal(a, &tokens, i, &b[lo..hi]) {
+            return None;
+        }
+        match kind {
+            1 if hi == lo + 1 => {}
+            2 if &a[tokens[i - 3].1..tokens[i - 3].2] == b"format" => {
+                let text = &old[lo..hi];
+                let before = text.find('{')?;
+                if a[lo + before..hi] != b[lo + before..hi] || text[before..].starts_with("{{") {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        edits.push((lo, hi));
+        start = hi;
+    }
+    (!edits.is_empty() && a[start..] == b[start..]).then_some(edits)
+}
+
+/// The leading text of a direct format! invocation in expanded code.
+/// Its first field ends the editable range. No escapes or substitutions
+/// in that range, and no changes to a field, delimiter or expression.
+pub fn format_prefixes(src: &str) -> Vec<(u32, &str)> {
+    let b = src.as_bytes();
+    let toks = crate::lexer::tokenize(b);
+    let mut found = Vec::new();
+    for w in toks.windows(4) {
+        let (kind, lo, hi) = w[3];
+        if kind != 2 || b[lo] != b'"' || b[hi - 1] != b'"' || hi <= lo + 1
+            || &b[w[0].1..w[0].2] != b"format" || &b[w[1].1..w[1].2] != b"!" || &b[w[2].1..w[2].2] != b"("
+        {
+            continue;
+        }
+        let literal = &src[lo + 1..hi - 1];
+        if let Some((prefix, rest)) = literal.split_once('{')
+            && !rest.starts_with('{') && (4..=56).contains(&prefix.len())
+            && prefix.bytes().all(|c| c.is_ascii_alphabetic() || b" .,:_-".contains(&c))
+        {
+            found.push(((lo + 1) as u32, prefix));
+        }
+    }
+    found
+}
+
+/// Resolve a changed byte to the same single, fixed-width literal
+/// accepted by the incremental preparation pass.
+pub fn format_edit<'a>(old: &'a str, new: &'a str) -> Option<(u32, &'a str, &'a str)> {
+    if old.len() != new.len() || old == new { return None; }
+    let i = common_prefix(old.as_bytes(), new.as_bytes());
+    let (at, a) = format_prefixes(old).into_iter()
+        .find(|&(at, text)| (at as usize..at as usize + text.len()).contains(&i))?;
+    let start = at as usize;
+    let end = start + a.len();
+    let b = new.get(start..end)?;
+    if old[end..] != new[end..] { return None; }
+    let tokens = crate::lexer::tokenize(old.as_bytes());
+    let k = tokens.partition_point(|&(_, _, hi)| hi <= i);
+    let &(_, lo, hi) = tokens.get(k)?;
+    editable_literal(old.as_bytes(), &tokens, k, &new.as_bytes()[lo..hi]).then_some((at, a, b))
+}
+
+/// Equal-width literals in already expanded code. A compact module
+/// has a map from prepared positions back to the source before path
+/// rewriting. Use it in both directions to require the exact same
+/// literal, at a unique location, with the same syntactic role.
+fn mapped_literals(rec: &PrepRecord, src: &str, spans: Option<&MacroSpans>) -> Option<Predicted> {
+    let scope = rec.scope.as_deref()?;
+    let lines = rec.pure_lines.filter(|&n| n != usize::MAX && n != 0)?;
+    let (old, new) = (rec.input.as_bytes(), src.as_bytes());
+    if old.len() != new.len() || rec.spans_in.as_ref() != spans {
+        return None;
+    }
+    let end = line_offset(old, lines)?;
+    if old[end..] != new[end..] || scope.source.as_bytes().get(..end)? != &old[..end] {
+        return None;
+    }
+    let input = crate::lexer::tokenize(&old[..end]);
+    let mut edits = Vec::new();
+    let mut start = 0;
+    for (i, &(_, lo, hi)) in input.iter().enumerate() {
+        if old[lo..hi] == new[lo..hi] { continue; }
+        // Bound the number of token-prefix walks on unrelated edits.
+        if edits.len() >= 8 || old[start..lo] != new[start..lo] || !editable_literal(old, &input, i, &new[lo..hi]) { return None; }
+        edits.push((lo, hi));
+        start = hi;
+    }
+    if edits.is_empty() || old[start..end] != new[start..end] { return None; }
+
+    let output = rec.text.as_bytes();
+    let prepared = crate::lexer::tokenize(&output[..line_offset(output, lines)?]);
+    let mut matched = Vec::new();
+    for (i, &(kind, a, b)) in prepared.iter().enumerate() {
+        if !(kind == 2 || kind == 1 && output[a].is_ascii_digit()) { continue; }
+        let lo = scope.original_offset(a);
+        if let Ok(j) = edits.binary_search_by_key(&lo, |e| e.0) {
+            let hi = edits[j].1;
+            if matched.len() != j || scope.original_offset(b - 1) != hi - 1
+                || output[a..b] != old[lo..hi] || !editable_literal(output, &prepared, i, &new[lo..hi])
+            {
+                return None;
+            }
+            matched.push((a, b));
+        }
+    }
+    if matched.len() != edits.len() { return None; }
+    let mut text = rec.text.clone();
+    let mut scope = Box::new(scope.clone());
+    for ((lo, hi), (a, b)) in edits.into_iter().zip(matched) {
+        let replacement = src.get(lo..hi)?;
+        text.replace_range(a..b, replacement);
+        scope.source.replace_range(lo..hi, replacement);
+    }
+    Some(Predicted { text, fix: rec.fix.clone(), spans: rec.spans_out.clone(), scope: Some(scope) })
+}
+
 /// The prediction for input `src` (and the spans it is given) from the last build's record, when the edit is one it can
 /// take as written: the old lines it changes are as the record's text has them, no column shift, hoisted item or
 /// macro context is on them, and the new lines are plain (plain_lines)
@@ -630,7 +813,7 @@ pub(crate) fn predict(rec: &PrepRecord, key: u64, src: &str, spans_in: Option<&M
     let made = Made { text: &rec.text, fix: &rec.fix, spans: rec.spans_out.as_ref(), scope: rec.scope.as_deref() };
     let r = predict_why(rec, made, key, src, spans_in, false).or_else(|why| {
         if key != rec.key || rec.pure_lines.is_none() { return Err(why); }
-        predict_method(rec, src, spans_in).ok_or(why)
+        predict_method(rec, src, spans_in).or_else(|| mapped_literals(rec, src, spans_in)).ok_or(why)
     });
     if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
         eprintln!("prep: prediction: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
@@ -756,6 +939,9 @@ fn predict_why(rec: &PrepRecord, made: Made, key: u64, src: &str, spans_in: Opti
         if why == "r2" {
             return Err(why);
         }
+        if let Some(prediction) = predict_function(rec, made, src) {
+            return Ok(prediction);
+        }
         if let Some(prediction) = predict_rename(rec, made, src, spans_in) {
             return Ok(prediction);
         }
@@ -795,6 +981,74 @@ fn renamed_word<'a>(input: &'a str, src: &'a str) -> Option<(&'a str, &'a str)> 
         return None;
     }
     Some((was, now))
+}
+
+/// A renamed free function can lose its module prefix during flattening:
+/// "fn m__f" and "m__f()" become "fn g" and "m::g()". Try the new source
+/// lines verbatim at all three stages. This is only a prediction. In
+/// particular another use or a new collision can change other lines, so
+/// the complete preparation must still validate it before publication.
+fn predict_function(rec: &PrepRecord, made: Made, src: &str) -> Option<Predicted> {
+    if rec.input.len() == src.len() || made.scope.is_some() || !spans_recordable(made.spans) {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let (mut a, mut b, mut line) = (0, 0, 0);
+    let (mut definition, mut call) = (false, false);
+    let mut names = None;
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    loop {
+        let n = common_prefix(&rec.input.as_bytes()[a..], &src.as_bytes()[b..]);
+        if a + n == rec.input.len() && b + n == src.len() { break; }
+        if edits.len() >= 32 { return None; }
+        line += crate::newlines::count(&src.as_bytes()[b..b + n]);
+        let back = src.as_bytes()[b..b + n].iter().rev().take_while(|&&c| word(c)).count();
+        let (i, j) = (a + n - back, b + n - back);
+        let name = |s: &str| s.bytes().take_while(|&c| word(c)).count();
+        let was = &rec.input[i..i + name(rec.input.get(i..)?)];
+        let now = &src[j..j + name(src.get(j..)?)];
+        if was.is_empty() || now.is_empty() || was.len() == now.len()
+            || *names.get_or_insert((was, now)) != (was, now)
+            || !rec.input[i + was.len()..].starts_with('(')
+        {
+            return None;
+        }
+        if src[..j].ends_with("fn ") { definition = true; }
+        else if src[..j].ends_with("::") { call = true; }
+        else { return None; }
+        let start = src[..j].rfind('\n').map_or(0, |p| p + 1);
+        let tail = src[j + now.len()..].split('\n').next()?;
+        let new_line = &src[start..j + now.len() + tail.len()];
+        if new_line.len() > 1024 || !new_line.is_ascii() || rec.input[i + was.len()..].split('\n').next()? != tail {
+            return None;
+        }
+        let at = line_offset(made.text.as_bytes(), line)?;
+        let old_line = made.text[at..].split('\n').next()?;
+        if old_line.len() > 1024 || !old_line.is_ascii() || !old_line.contains(was) { return None; }
+        let p = common_prefix(old_line.as_bytes(), new_line.as_bytes());
+        let q = common_suffix(&old_line.as_bytes()[p..], &new_line.as_bytes()[p..]);
+        edits.push((line + 1, at + p, at + old_line.len() - q, &new_line[p..new_line.len() - q]));
+        a = i + was.len() + tail.len();
+        b = j + now.len() + tail.len();
+    }
+    if !definition || !call { return None; }
+    let mut text = String::with_capacity(made.text.len() + src.len().saturating_sub(rec.input.len()));
+    let mut from = 0;
+    for &(_, start, end, part) in &edits {
+        text.push_str(made.text.get(from..start)?);
+        text.push_str(part);
+        from = end;
+    }
+    text.push_str(&made.text[from..]);
+    let mut spans = made.spans.cloned();
+    if let Some(s) = &mut spans {
+        for &(_, start, end, part) in edits.iter().rev() {
+            s.replace(start, end - start, part.len(), [(0, s.at(start))]);
+        }
+    }
+    let mut fix = made.fix.to_vec();
+    fix.retain(|&(l, _, _)| !edits.iter().any(|e| e.0 == l as usize));
+    Some(Predicted { text, spans, scope: None, fix })
 }
 
 /// Changing the length of an ordinary method's name moves every following
@@ -1250,10 +1504,25 @@ fn digits_moved(fix: &[(u32, u32, i32)], spans: Option<&MacroSpans>, body_lines:
 
 const DOC_OPEN: &[u8] = b"# [doc = \"";
 
-/// The length of the doc attributes at `at` of `text`, one after another, as a derive's expansion writes them
-/// (`# [doc = ".." ] `, a literal with no escape); 0 when none is there
-fn doc_attrs_len(text: &[u8], at: usize) -> usize {
-    let mut i = at;
+/// Built-in derives left intact by macro expansion are processed after
+/// preparation. Match only the plain, single-name form printed by expansion.
+fn builtin_derive_len(text: &[u8]) -> usize {
+    const OPEN: &[u8] = b"# [derive (";
+    const CLOSE: &[u8] = b" ) ] ";
+    let Some(rest) = text.strip_prefix(OPEN) else { return 0 };
+    let Some(n) = memchr::memchr(b' ', rest) else { return 0 };
+    if rest[n..].starts_with(CLOSE) && matches!(&rest[..n],
+        b"Clone" | b"Copy" | b"Debug" | b"Default" | b"Eq" | b"Hash" | b"Ord" | b"PartialEq" | b"PartialOrd")
+    {
+        OPEN.len() + n + CLOSE.len()
+    } else {
+        0
+    }
+}
+
+/// A built-in derive followed by documentation, either part optional.
+fn outer_attrs_len(text: &[u8], at: usize) -> usize {
+    let mut i = at + builtin_derive_len(&text[at..]);
     while text[i..].starts_with(DOC_OPEN) {
         let lit = i + DOC_OPEN.len();
         let Some(close) = text[lit..].iter().position(|&c| matches!(c, b'"' | b'\\' | b'\n' | b'\r')) else { break };
@@ -1308,8 +1577,8 @@ fn derive_item(input: &[u8], first: usize, at: usize) -> bool {
     prev == b"]" && depth == Some(stack.len())
 }
 
-/// In an expanded crate, outer documentation on a derive's output no
-/// longer participates in macro expansion. Only replay an insertion when
+/// In an expanded crate, outer documentation and built-in derives on a
+/// procedural macro's output are inert during preparation. Reuse only when
 /// the declaration and all generated code are identical and the only
 /// other change is the matching padding at the end of that expansion.
 pub(crate) fn reusable_docs(
@@ -1319,8 +1588,7 @@ pub(crate) fn reusable_docs(
     if key != rec.key || rec.input.len() >= src.len() { return false; }
     let (a, b) = (rec.input.as_bytes(), src.as_bytes());
     let q = common_prefix(a, b);
-    if !b[q..].starts_with(DOC_OPEN) { return false; }
-    let size = doc_attrs_len(b, q);
+    let size = outer_attrs_len(b, q);
     if size == 0 { return false; }
     let first = memchr::memrchr(b'\n', &a[..q]).map_or(0, |at| at + 1);
     let rest = a[q..].strip_prefix(b"pub ").unwrap_or(&a[q..]);
@@ -1331,8 +1599,9 @@ pub(crate) fn reusable_docs(
     if memchr::memmem::find(&a[q..q + end], b"} /*zust:pm*/").is_none() { return false; }
     // Keep this to prose that cannot introduce path syntax, comment
     // delimiters, module declarations or expansion markers in a text scan.
-    let mut at = q;
-    let mut count = 0;
+    let derive = builtin_derive_len(&b[q..]);
+    let mut at = q + derive;
+    let mut count = usize::from(derive != 0);
     while at < q + size {
         let start = at + DOC_OPEN.len();
         let Some(n) = memchr::memchr(b'"', &b[start..q + size]) else { return false };
@@ -1368,7 +1637,7 @@ pub(crate) fn reusable_docs(
 /// parsing, type checking and code generation. Restrict the new tokens to
 /// a discarded decimal literal or a call through an unshadowed std path.
 /// No binding, item, macro, constructor or user type can be introduced.
-fn isolated_statement(src: &str, start: usize, end: usize, own: usize, crates: &[String]) -> Option<()> {
+pub fn isolated_statement(src: &str, start: usize, end: usize, own: usize, crates: &[String]) -> Option<()> {
     let line = src.get(start..end)?.strip_suffix('\n')?;
     if line.len() > 512 || line.contains(['\n', '\r']) || !plain_lines(line) {
         return None;
@@ -1470,6 +1739,106 @@ pub(crate) fn reusable_statement(
     predict_lines(rec, made, src, spans, false).is_ok_and(|r| r == *predicted)
 }
 
+/// A plain field read replaced by a decimal in a call argument cannot
+/// introduce a name, binding, item, macro or new scope. Require the old
+/// line to have survived preparation verbatim, outside any hoisted item.
+/// The normal analysis still type-checks and compiles the changed body.
+pub(crate) fn reusable_argument(
+    rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>,
+    predicted: &Predicted, own: usize,
+) -> bool {
+    if own == 0 || scope_lines.is_some_and(|n| n != own) || rec.key != key
+        || rec.pure_lines != Some(scope_lines.unwrap_or(usize::MAX)) || rec.scope.is_some()
+        || rec.input.len().abs_diff(src.len()) > 256
+    {
+        return false;
+    }
+    let (a, b) = (rec.input.as_bytes(), src.as_bytes());
+    let p = common_prefix(a, b);
+    if p == a.len().min(b.len()) { return false; }
+    let line = |s: &[u8], at: usize| {
+        let end = at + memchr::memchr(b'\n', &s[at..])?;
+        let start = memchr::memrchr(b'\n', &s[..at]).map_or(0, |i| i + 1);
+        (end - start <= 512).then_some((start, end))
+    };
+    let (Some((mut start, mut stop)), Some((mut from, mut to))) = (line(a, p), line(b, p)) else { return false };
+    // A previous message-only rebuild can have patched the object without
+    // touching the preparation record. Accept only a change of plain text
+    // inside one standalone print invocation, then inspect the next edit.
+    let mut message = None;
+    if a[stop..] != b[to..] {
+        let (old, new) = (&rec.input[start..stop], &src[from..to]);
+        let Some((prefix, _)) = old.split_once('"') else { return false };
+        if !matches!(prefix.trim_start(), "print!(" | "println!(" | "eprint!(" | "eprintln!(")
+            || !new.starts_with(prefix) || p <= start + prefix.len()
+        {
+            return false;
+        }
+        let plain = |s: &str| s.strip_prefix(prefix).and_then(|s| s.strip_prefix('"'))
+            .and_then(|s| s.strip_suffix("\");")).is_some_and(|s| {
+                let mut bytes = s.bytes();
+                while let Some(c) = bytes.next() {
+                    match c {
+                        b'\\' if matches!(bytes.next(), Some(b'n' | b't' | b'r')) => {}
+                        b'"' | b'\\' | b'{' | b'}' => return false,
+                        _ if !c.is_ascii() => return false,
+                        _ => {}
+                    }
+                }
+                true
+            });
+        if !plain(old) || !plain(new) { return false; }
+        message = Some(start + old.len() - old.trim_start().len());
+        let next = common_prefix(&a[stop..], &b[to..]);
+        if next == (a.len() - stop).min(b.len() - to) { return false; }
+        let (Some(older), Some(newer)) = (line(a, stop + next), line(b, to + next)) else { return false };
+        (start, stop) = older;
+        (from, to) = newer;
+    }
+    let (old, new) = (&rec.input[start..stop], &src[from..to]);
+    let Some(number) = new.trim().strip_suffix(',') else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !number.split_once('.').map_or_else(|| digits(number), |(x, y)| digits(x) && digits(y)) { return false; }
+    let Some((base, field)) = old.trim().strip_suffix(',').and_then(|s| s.split_once('.')) else { return false };
+    let name = |s: &str| s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && !crate::lexer::is_keyword(s.as_bytes()) && !s.contains("__")
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !name(base) || !name(field) || a[stop..] != b[to..] { return false; }
+
+    // Inspect the tokens, not just the line. A lookalike in a string,
+    // comment, pattern, attribute or macro input is not a call argument.
+    let Some(end) = line_offset(a, own) else { return false };
+    if stop >= end { return false; }
+    let tokens = crate::lexer::tokenize_text(&a[..end]);
+    if let Some(at) = message && !tokens.iter().any(|&(kind, lo, _)| kind == 0 && lo == at) { return false; }
+    let word = |k: usize| tokens.get(k).map_or(&[][..], |&(_, x, y)| &a[x..y]);
+    let at = start + old.len() - old.trim_start().len();
+    let k = tokens.partition_point(|&(_, x, _)| x < at);
+    if k < 2 || tokens.get(k) != Some(&(0, at, at + base.len())) || !matches!(word(k - 1), b"(" | b",")
+        || word(k + 1) != b"." || word(k + 2) != field.as_bytes() || word(k + 3) != b"," { return false; }
+    let mut stack = vec![];
+    for t in 0..k {
+        match word(t) {
+            b"(" | b"[" | b"{" => stack.push(t),
+            b")" | b"]" | b"}" => { if stack.pop().is_none() { return false; } }
+            _ => {}
+        }
+    }
+    let Some(call) = stack.pop() else { return false };
+    let Some(&body) = stack.first() else { return false };
+    let mut header = (0..body).rev().take_while(|&t| !matches!(word(t), b";" | b"{" | b"}"));
+    if call == 0 || word(call) != b"(" || tokens[call - 1].0 != 0 || crate::lexer::is_keyword(word(call - 1))
+        || stack.iter().any(|&t| word(t) != b"{"
+            || t > 0 && word(t - 1) == b"!" || t > 1 && word(t - 2) == b"!")
+        || !header.any(|t| word(t) == b"fn")
+        || !(body..call).any(|t| word(t) == b"let" && word(t + 1) == base.as_bytes() && word(t + 2) == b"=")
+    {
+        return false;
+    }
+    let made = Made { text: &rec.text, fix: &rec.fix, spans: rec.spans_out.as_ref(), scope: None };
+    predict_lines(rec, made, src, spans, false).is_ok_and(|r| r == *predicted)
+}
+
 pub(crate) fn verify_docs(
     src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<MacroSpans>, scope_lines: Option<usize>, prediction: &Predicted,
 ) {
@@ -1483,7 +1852,7 @@ fn chars(b: &[u8]) -> usize {
     b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
 }
 
-/// The prediction for doc comments added to, changed in or taken from an item a derive's expansion writes (the
+/// Predict outer attribute edits on an item a derive's expansion writes (the
 /// long line of the item and its derives' output, then the blank lines its source had, a doc comment's line being
 /// one of them): the doc attributes at one place of the line are others, and the blank lines after it more or fewer.
 /// The record's text has the line as the input had it up to that place (no rename before it): the attributes are
@@ -1499,10 +1868,10 @@ fn predict_doc_attrs(rec: &PrepRecord, made: Made, src: &str, spans_in: Option<&
     // when it reaches p; else p)
     let covering = |t: &[u8]| {
         let hi = (p + DOC_OPEN.len()).min(t.len());
-        memchr::memmem::rfind(&t[ls..hi], DOC_OPEN).map(|i| ls + i).filter(|&s| s + doc_attrs_len(t, s) >= p)
+        memchr::memmem::rfind(&t[ls..hi], DOC_OPEN).map(|i| ls + i).filter(|&s| s + outer_attrs_len(t, s) >= p)
     };
-    let q = covering(old).max(covering(new)).unwrap_or(p);
-    let (a, b) = (doc_attrs_len(old, q), doc_attrs_len(new, q));
+    let q = if builtin_derive_len(&new[p..]) > 0 { p } else { covering(old).max(covering(new)).unwrap_or(p) };
+    let (a, b) = (outer_attrs_len(old, q), outer_attrs_len(new, q));
     if (a == 0 && b == 0) || old[q..q + a] == new[q..q + b] {
         return Err("d2");
     }
@@ -1776,7 +2145,8 @@ pub(crate) fn start_split(
     // (mid and mid0 as their threads predict them, sent here when they are made)
     let (mid_tx, mid_rx) = std::sync::mpsc::channel::<Option<Arc<Predicted>>>();
     let (mid0_tx, mid0_rx) = std::sync::mpsc::channel::<Option<Arc<Predicted>>>();
-    // (the second stage: its text marked, the column shifts it added, its spans after it, whether it read nothing the
+    // (the second stage: its text marked, all the column shifts (the hoist changes those of the lines it renames items
+    // on: HoistColumns), its spans after it, whether it read nothing the
     // session reads after it, and whether its result is the prediction's, given mid's)
     let second = {
         let (rec, src, spans_in, predicted, crates) = (rec.clone(), src.clone(), spans_in.clone(), predicted.clone(), crates.clone());
@@ -1788,15 +2158,14 @@ pub(crate) fn start_split(
             let _ = mid_tx.send(mid.clone());
             let mid = mid?;
             let mut spans = mid.spans.clone();
-            let mut fix = vec![];
+            let mut fix = mid.fix.clone();
             let mut lap = crate::prep::PassLaps::new("prep_full's second stage");
             let ((text, moved), clear) = recorded(|| crate::prep::prep_after_flattening(&mid.text, &crates, &mut fix, spans.as_mut(), &mut lap));
             drop(lap);
             let p = crate::prep::Prep { text, moved, expanded_lint_source: None, module_scope_source: None };
             let text = crate::prep::marked_with_spans(p, spans.as_mut());
-            let n = mid.fix.len();
             let same = clear && predicted.as_ref().is_some_and(|predicted| predicted.scope.is_none() && text == predicted.text && spans == predicted.spans
-                && predicted.fix.len() == n + fix.len() && predicted.fix[..n] == mid.fix[..] && predicted.fix[n..] == fix[..]);
+                && predicted.fix == fix);
             if let Some(t0) = t0 {
                 eprintln!("prep: the second stage {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
             }
@@ -1904,8 +2273,7 @@ pub(crate) fn start_split(
         let (real, clear, same) = match second {
             Some((text, b_fix, b_spans, clear_b, same_b)) if first_same => {
                 drop(lap);
-                fix.extend(b_fix);
-                (Ok((text, fix, b_spans, None, None)), clear_b, same_b)
+                (Ok((text, b_fix, b_spans, None, None)), clear_b, same_b)
             }
             _ => {
                 let (p, clear_f) = recorded(|| a.finish(&src, &crates, &mut fix, spans.as_mut(), &mut lap));
@@ -1985,6 +2353,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn declaration_snapshot_only_allows_fixed_width_body_literals() {
+        let digit = "fn f(){ let f = || 1; }";
+        assert!(body_edits(digit, &digit.replace('1', "8")).is_some());
+        let label = r#"fn f(){ format!("Count: {count}"); }"#;
+        assert!(body_edits(label, &label.replace("Count", "Value")).is_some());
+        assert!(body_edits(label, &label.replace("count", "other")).is_none());
+        for src in [
+            "const N: u8 = 1;",
+            "fn f(){ let _ = 11; }",
+            "fn f(){ let _ = 1u8; }",
+            "fn f(){ let _ = [0; 1]; }",
+            "fn f(){ let _ = tuple.1; }",
+            "fn f(){ assert_eq!(v, 1); }",
+            "fn f(){ /* n = 1; */ }",
+            "fn f(){ #[test(n = 1)] fn g() {} }",
+            r#"fn f(){ let _ = "1"; }"#,
+        ] {
+            assert!(body_edits(src, &src.replace('1', "2")).is_none(), "{src}");
+        }
+        assert!(body_edits(digit, &digit.replace('1', "10")).is_none());
+        assert!(body_edits(digit, &digit.replace("|| 1", "|  8")).is_none());
+    }
+
+    #[test]
     fn doc_on_expanded_item_preserves_columns_and_hoists() {
         let prepare = |src: &str, lines: usize| {
             let mut memo = crate::prep::PrepMemo::default();
@@ -2004,6 +2396,8 @@ mod tests {
         let change = |docs: &str, pad: &str| src.replace("pub struct", &format!("{docs}pub struct")).replace("\n\nfn extra", &format!("\n{pad}\nfn extra"));
         for (docs, pad, n) in [
             ("# [doc = \" A type.\" ] ", "\n", 6),
+            ("# [derive (Eq ) ] ", "\n", 6),
+            ("# [derive (Hash ) ] # [doc = \" More\" ] ", "\n\n", 7),
             ("# [doc = \" First\" ] # [doc = \" Second\" ] ", "\n\n", 7),
         ] {
             let changed = change(docs, pad);
@@ -2021,6 +2415,11 @@ mod tests {
         }
         for changed in [
             change("# [doc = \" unsafe::path\" ] ", "\n"),
+            change("# [derive (Custom ) ] ", "\n"),
+            change("# [derive (other :: Hash ) ] ", "\n"),
+            change("# [derive (Hash , Debug ) ] ", "\n"),
+            change("# [derive (Debug ) ] ", ""),
+            change("# [derive (Hash ) ] ", "\n").replace("self.x", "self.y"),
             change("# [doc = \" mod hidden\" ] ", "\n"),
             change("# [doc = \" prose\" ] ", ""),
             change("# [doc = \" prose\" ] ", "\n").replace("self.x", "self.y"),
@@ -2045,6 +2444,75 @@ mod tests {
             assert!(!at_item(before, head), "{before:?}");
         }
         assert!(!at_item("", "# [derive (Clone ) ] # [attr ( [x] "));
+    }
+
+    #[test]
+    fn mapped_body_literals_match_a_fresh_preparation() {
+        let src = concat!(
+            "mod ui { pub fn input(n: i32) -> i32 { n } }\n",
+            "fn app() { let id = ui::input(0); let value = init(| | 0); println!(\"Count: {0}\", value); }\n",
+            "pub mod dep { pub fn id() -> i32 { 0 } }\n",
+        );
+        let mut memo = crate::prep::PrepMemo::default();
+        memo.spec_keep = true;
+        memo.expanded = true;
+        memo.rmeta_from = 2;
+        let crates = vec!["dep".to_string()];
+        let spans = MacroSpans::new(0);
+        crate::prep::prep_with_spans(src, &crates, &mut Vec::new(), None, &mut memo, Some(&mut spans.clone())).unwrap();
+        let rec = memo.spec_new.unwrap();
+        let identical = predict(&rec, rec.key, src, Some(&spans)).unwrap();
+        assert!(reusable(&rec, rec.key, src, Some(&spans), Some(2), &identical));
+        let label = src.replace("Count", "Value");
+        for input in [label.clone(), label.replace("| | 0", "| | 7"), src.replace("input(0)", "input(9)")] {
+            let predicted = mapped_literals(&rec, &input, Some(&spans)).unwrap();
+            assert_eq!(predict(&rec, rec.key, &input, Some(&spans)).unwrap(), predicted);
+            verify_docs(&input, &crates, None, Some(spans.clone()), Some(2), &predicted);
+        }
+        for input in [
+            src.replace("Count", "Result"), src.replace("{0}", "{1}"), src.replace("| | 0", "| | a"),
+            src.replace("input(0)", "input(20)"), src.replace("{ 0 }", "{ 4 }"), src.replace("Count", "Val\\n"),
+            src.replace("ui::input", "ui::other"), src.replace("let id", "let ix"),
+            src.replace("Count", "Write"), src.replace("Count", "use x"), src.replace("Count", "a fmt"),
+        ] {
+            assert!(mapped_literals(&rec, &input, Some(&spans)).is_none(), "{input}");
+        }
+        assert!(mapped_literals(&rec, &label, None).is_none());
+    }
+
+    #[test]
+    fn literal_call_argument_reuse_matches_full_preparation() {
+        let crates = vec!["dep".to_string()];
+        for (call, ok) in [("call", true), ("m::call", true), ("call!", false), ("x + ", false)] {
+            let src = format!("fn run() {{\n    let a = make();\n    println!(\"first message\");\n    {call}(1,\n        a.limit,\n    );\n}}\npub mod dep {{\n    pub fn f() {{ fn nested() {{}} nested(); }}\n}}\n");
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            memo.rmeta_from = 7;
+            memo.spec_compiler = 7;
+            crate::prep::prep(&src, &crates, &mut vec![], None, &mut memo).unwrap();
+            let rec = memo.spec_new.unwrap();
+            for (value, plain) in [("1.5", true), ("42", true), ("a.next", false), ("f()", false), ("1.0, 2", false)] {
+                let changed = src.replace("a.limit", value);
+                let prediction = predict(&rec, rec.key, &changed, None).unwrap();
+                let reuse = |key, own| reusable_argument(&rec, key, &changed, None, None, &prediction, own);
+                assert_eq!(reuse(rec.key, 7), ok && plain, "{changed}");
+                if ok && plain {
+                    verify_docs(&changed, &crates, None, None, None, &prediction);
+                    assert!(!reuse(rec.key + 1, 7));
+                    assert!(!reuse(rec.key, 4));
+                    for (earlier, valid) in [("another message", true), ("{}", false), ("a\\\\0", false)] {
+                        let updated = changed.replace("first message", earlier);
+                        if let Some(next) = predict(&rec, rec.key, &updated, None) {
+                            assert_eq!(reusable_argument(&rec, rec.key, &updated, None, None, &next, 7), valid);
+                            if valid { verify_docs(&updated, &crates, None, None, None, &next); }
+                        } else {
+                            assert!(!valid);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2183,6 +2651,42 @@ mod tests {
             let at = source.find("17").unwrap();
             assert_eq!(decimal_statement(source, at, at + 2), None, "{source}");
         }
+    }
+
+    #[test]
+    fn free_function_renames_still_verify_module_collisions() {
+        let crates = vec!["dep".to_string()];
+        let prepare = |src: &str, previous: Option<PrepRecord>| {
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            memo.spec_record = previous;
+            let mut fix = vec![];
+            let text = crate::prep::prep(src, &crates, &mut fix, None, &mut memo).unwrap();
+            (text, fix, memo)
+        };
+        let src = "fn run() { a::read(); }\nmod a {\n    pub fn read() {}\n}\nmod b {\n    pub fn read() {}\n}\npub mod dep {\n    pub fn read() {}\n}\n";
+        let changed = src.replacen("read(", "read_input(", 2);
+        let (_, _, old) = prepare(src, None);
+        let before = old.spec_new.unwrap();
+        let (expected, shifts, _) = prepare(&changed, None);
+        let prediction = predict(&before, before.key, &changed, None).unwrap();
+        assert!(!reusable_member(&before, before.key, &changed, None, None, &prediction, &crates));
+        assert_eq!(prediction.text, expected);
+        assert_eq!(prediction.fix, shifts);
+        let (_, _, mut verified) = prepare(&changed, Some(before));
+        assert_eq!(verified.finish_speculation(), Some(true));
+        // The reverse edit brings the collision back. The source lines are
+        // no longer the right answer and the full preparation must win.
+        let (expected, shifts, _) = prepare(src, None);
+        let (_, _, mut verify) = prepare(src, verified.spec_new);
+        assert_eq!(verify.finish_speculation(), Some(false));
+        let mut fix = vec![];
+        let text = crate::prep::prep(src, &crates, &mut fix, None, &mut verify).unwrap();
+        assert_eq!((text, fix), (expected, shifts));
+        let (_, _, previous) = prepare("fn café() {}", None);
+        let prev = previous.spec_new.unwrap();
+        assert!(predict(&prev, prev.key, "fn cafè_1() {}", None).is_none());
     }
 
     #[test]

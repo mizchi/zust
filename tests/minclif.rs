@@ -85,6 +85,77 @@ fn misc() -> (String, Vec<u8>, Vec<zustc::minclif::Reloc>, bool) {
     ("mc_misc".into(), c, r, true)
 }
 
+#[test]
+fn initializers_preserve_trap_and_relocation_offsets() {
+    for n in 0..=2 {
+        for observe_first in [false, true] {
+            let mut b = FunctionBuilder::new(vec![], vec![]);
+            let slots = [b.create_stack_slot(1, 1), b.create_stack_slot(16, 16)];
+            let zero = &slots[..n];
+            let hook = b.import_function("before_trap");
+            b.call(hook, &[], &[]);
+            b.trap_code(7);
+            let before = observe_first.then(|| {
+                b.set_zero(zero);
+                b.traps()
+            });
+            let (code, relocs, traps) = b.finish_with_traps(zero);
+            if let Some(before) = before { assert_eq!(traps, before); }
+            assert_eq!(relocs.len(), 1);
+            assert_eq!(code[relocs[0].offset as usize - 1], 0xe8); // call
+            assert_eq!(traps.len(), 1);
+            let (at, kind) = traps[0];
+            assert_eq!(kind, 7);
+            assert_eq!(&code[at as usize..][..2], &[0x0f, 0x0b]); // ud2
+        }
+    }
+}
+
+#[test]
+fn register_guard_returns_before_creating_a_frame() {
+    for (index, reg) in [7u8, 6, 2, 1, 8, 9].into_iter().enumerate() {
+        for (cc, constant, editable) in [
+            (IntCC::Equal, -128, false),
+            (IntCC::NotEqual, 127, false),
+            (IntCC::Equal, 128, false),
+            (IntCC::Equal, 1, true),
+        ] {
+            let mut b = FunctionBuilder::new(vec![Type::I64; 6], vec![]);
+            let start = b.create_block();
+            b.switch_to_block(start);
+            let mut vars = vec![];
+            for arg in b.func_params() {
+                let var = b.declare_var(Type::I64);
+                b.def_var(var, arg);
+                vars.push(var);
+            }
+            let a = b.use_var(vars[index]);
+            if editable { b.literal_ops.push((b.ops.len(), 1, 1)); }
+            let k = b.iconst(Type::I64, constant);
+            let test = b.icmp(cc, a, k);
+            let yes = b.create_block();
+            let no = b.create_block();
+            let done = b.create_block();
+            b.brif(test, yes, &[], no, &[]);
+            b.switch_to_block(yes);
+            b.return_(&[]);
+            b.switch_to_block(no);
+            b.jump(done, &[]);
+            b.switch_to_block(done);
+            b.trap_code(12);
+            let (code, _, traps) = b.finish_with_traps(&[]);
+            if editable || constant == 128 {
+                assert_eq!(code[0], 0x55); // push rbp
+            } else {
+                let skip = if cc == IntCC::Equal { 0x75 } else { 0x74 };
+                assert_eq!(code[..7], [0x48 | (reg >> 3), 0x83, 0xf8 | (reg & 7), constant as u8, skip, 1, 0xc3]);
+                assert_eq!(code[7], 0x55);
+            }
+            assert_eq!(&code[traps[0].0 as usize..][..2], &[0x0f, 0x0b]);
+        }
+    }
+}
+
 /// main: prints the results with printf (external fn calls; strings are passed from the calling C)
 #[test]
 fn link_and_run() {

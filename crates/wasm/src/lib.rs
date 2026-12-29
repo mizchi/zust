@@ -1061,6 +1061,52 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// Rotate the pair left by n mod 128. A right rotate uses -n.
+    fn rotate128(&mut self, x: Value, y: Value, left: bool) -> Result<(), String> {
+        let src = self.loc(x)?;
+        let (n, lo, hi) = (self.tmp64(5), self.tmp64(6), self.tmp64(7));
+        if !left { self.i64c(0); }
+        self.get_as(y, Type::I64)?;
+        if !left { self.op(0x7D); }
+        self.i64c(127);
+        self.op(0x83);
+        self.lset(n);
+        // Swap the halves when bit 6 is set.
+        for (a, b, dst) in [(src, src + 1, lo), (src + 1, src, hi)] {
+            self.lget(a);
+            self.lget(b);
+            self.lget(n);
+            self.i64c(64);
+            self.op(0x54);
+            self.op(0x1B);
+            self.lset(dst);
+        }
+        // Wasm masks i64 shifts to six bits. Skip the cross-half
+        // terms for 0 and 64, where both shifts would be by zero.
+        self.lget(n);
+        self.i64c(63);
+        self.op(0x83);
+        self.op(0xA7);
+        self.ops(&[0x04, 0x40]);
+        for (a, b) in [(lo, hi), (hi, lo)] {
+            self.lget(a);
+            self.lget(n);
+            self.op(0x86);
+            self.lget(b);
+            self.i64c(0);
+            self.lget(n);
+            self.op(0x7D);
+            self.op(0x88);
+            self.op(0x84);
+        }
+        self.lset(hi);
+        self.lset(lo);
+        self.op(0x0B);
+        self.lget(lo);
+        self.lget(hi);
+        Ok(())
+    }
+
     fn rotate(&mut self, x: Value, y: Value, left: bool) -> Result<(), String> {
         let t = self.ty(x);
         match t {
@@ -1097,7 +1143,8 @@ impl<'a> Body<'a> {
                 self.op(0x72);
                 self.norm(t);
             }
-            _ => return Err("wasm32: rotate of i128 is not supported".into()),
+            Type::I128 => self.rotate128(x, y, left)?,
+            _ => return Err("wasm32: rotate requires an integer".into()),
         }
         Ok(())
     }
@@ -2268,7 +2315,29 @@ fn lower_op(b: &mut Body, op: &Op, res: &[u32]) -> Result<(), String> {
                     b.get(*x)?;
                     b.op(0x79 + which);
                 }
-                Type::I128 => return Err("wasm32: bit counts of i128 are not supported yet".into()),
+                Type::I128 => {
+                    let lo = b.loc(*x)?;
+                    let hi = lo + 1;
+                    if which == 2 {
+                        for half in [lo, hi] {
+                            b.lget(half);
+                            b.op(0x7B);
+                        }
+                        b.op(0x7C);
+                    } else {
+                        let (first, second) = if which == 0 { (hi, lo) } else { (lo, hi) };
+                        b.lget(first);
+                        b.op(0x79 + which);
+                        b.lget(second);
+                        b.op(0x79 + which);
+                        b.i64c(0);
+                        b.lget(first);
+                        b.op(0x50);
+                        b.op(0x1B);
+                        b.op(0x7C);
+                    }
+                    b.i64c(0);
+                }
                 _ => {
                     let bits = narrow_bits(t).unwrap_or(32) as i32;
                     b.get(*x)?;

@@ -1,11 +1,13 @@
 //! The build part of session (feature `build`): turning fns into machine code (lower), fork parallelism, objects, linking, workspaces.
 //! Analysis and check (LSP) live in the parent session and do not depend on the backend
 
+mod templates;
 mod discarded;
 mod docs;
 mod expansion;
 mod image;
 mod failed_literal;
+pub(super) mod recordings;
 
 use super::*;
 use crate::acg::{DataSym, Target};
@@ -72,13 +74,13 @@ fn sysv_va_entry(params: &[crate::ir::Type], aggregate: u8, sret: bool) -> R<Vec
 }
 
 /// Turns the record into machine code and makes a Blob
-pub(super) fn lower_blob(a: &Analysis, id: u32, c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
+pub(super) fn lower_blob(a: &Analysis, id: u32, mut c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
     if let Some(body) = &c.naked {
         let (code, relocs) = assemble_naked(&body.text, &body.symbols)?;
         return Ok((c.into_blob(code, relocs, vec![])?, req));
     }
     let mut literals = Vec::new();
-    let (code, relocs, traps) = crate::lower::lower_tracking(&c.rec, &c.late, a.prog.opt, a.cl, a.backend_id == super::MIXED_X86, &mut literals)?;
+    let (code, relocs, traps) = recordings::lower(a, &mut c, &mut literals)?;
     if !c.rec.literals.is_empty() {
         if literals.is_empty() || c.va_start.is_some() {
             // One instance can use a different backend or a variadic shim.
@@ -302,7 +304,7 @@ impl Session {
 
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
     fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>, mut image: Option<&mut image::Pending>) -> R<Vec<u8>> {
-        let mut editable = image.is_some();
+        let mut editable = image.is_some() && a.dep_ranges.is_empty();
         // (minclif's code is x86-64's: another architecture's comes from a backend, Cranelift's (Options::backend))
         if a.target.is_aarch64() && a.cl.is_none() {
             return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
@@ -441,7 +443,7 @@ impl Session {
                     }
                 }
             }
-            let compiled = self.compile_many(a, &insts, &misses)?;
+            let compiled = self.compile_grouped(a, &insts, &misses, src)?;
             rep.fns_compiled += misses.len();
             // (the first error in the wave's order is the build's; the fns compiled before and beside it are kept in the
             // cache, which a build that fails saves too (build_one): the next build of the same text compiles none of
@@ -545,10 +547,11 @@ impl Session {
         if !errors.is_empty() { return Err(errors.join("\n")); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
-        if let Some(pending) = image.as_deref_mut() && self.prog_path.is_some() && rep.fns_hit == 0
+        if let Some(pending) = image.as_deref_mut() && self.prog_path.is_some()
+            && (rep.fns_hit == 0 || !a.dep_ranges.is_empty() && rep.fns_compiled > rep.fns_hit)
             && !a.archive && native_libs(&a.src, &a.items, &self.opts.lib_dirs).is_empty()
         {
-            pending.capture(src, a, &insts, &user_live, &blobs, &used_statics, &self.ctx.map.colfix);
+            pending.capture(src, a, &insts, &user_live, &blobs, &used_statics, &self.ctx);
         }
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.instance_count(), self.opts.jobs));
@@ -574,14 +577,18 @@ impl Session {
                 .filter(|c| a.ext_items.get(c.item as usize) != Some(&true))
                 .find_map(|c| super::unresolved_const_error(&a, src, c))
         {
-            return Err(error);
+            return Err(self.written_err(src, &a.src, error));
         }
         let mut mismatches = Vec::new();
         super::const_literal_errors(&a, src, &mut mismatches);
-        if !mismatches.is_empty() { return Err(mismatches.join("\n")); }
-        let obj = self.compile_object(&a, src, &mut rep, Some(tm), editable).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
+        if !mismatches.is_empty() {
+            let placed: Vec<String> = mismatches.into_iter().map(|e| self.written_err(src, &a.src, e)).collect();
+            return Err(placed.join("\n"));
+        }
+        let obj = self.compile_object(&a, src, &mut rep, Some(tm), editable)
+            .map_err(|e| build_const_err(super::unhoist_err(&a, self.written_err(src, &a.src, e)), src, &a))?;
         if let Some(e) = &a.late_err {
-            return Err(super::unhoist_err(&a, e.clone()));
+            return Err(super::unhoist_err(&a, self.written_err(src, &a.src, e.clone())));
         }
         tm.lap("object", format!("{} bytes", obj.len()));
         rep.object_bytes = obj.len();
@@ -681,7 +688,8 @@ impl Session {
             pending.write(cache, root);
         }
         if let Some(cache) = edits && rep.fns_hit == 0 && let Some(sites) = a.inl.editable.get() {
-            cache.save(src, &obj, sites, &a.inl.literal_offsets.lock().unwrap());
+            let image = (cfg!(unix) && rep.linked && !self.opts.keep_obj && self.opts.linker.is_none()).then_some(output);
+            cache.save(src, &obj, sites, &a.inl.literal_offsets.lock().unwrap(), image);
         }
         // (a skipped link: `--keep-obj` still finds the object, and one left by an earlier `--keep-obj` or by an
         // older zustc goes)
@@ -1115,6 +1123,23 @@ impl ObjectGraph {
     }
 }
 
+/// ICF compares the same machine code on each pass. Assign equal byte
+/// strings the same ID once. Code with no peer can never fold, regardless
+/// of which callees were made equivalent by the preceding pass.
+fn code_groups<'a>(code: impl ExactSizeIterator<Item = &'a [u8]>) -> Vec<Option<usize>> {
+    let mut groups = vec![None; code.len()];
+    let mut first = FxMap::default();
+    first.reserve(code.len());
+    for (i, bytes) in code.enumerate() {
+        let j = *first.entry(bytes).or_insert(i);
+        if i != j {
+            groups[j] = Some(j);
+            groups[i] = Some(j);
+        }
+    }
+    groups
+}
+
 fn fold_instances(
     prog: &Program, insts: &Insts, blobs: &FxMap<u32, Blob>, mut order: Vec<u32>,
 ) -> (Vec<u32>, FxMap<u32, u32>) {
@@ -1122,25 +1147,27 @@ fn fold_instances(
     order.sort_by(|a, b| sym_of(*a).cmp(sym_of(*b)));
     // Instances that become the same machine code are emitted only once (ICF)
     let mut fold: FxMap<u32, u32> = FxMap::default();
-    // (each one's signature as its key has it, the same in every round: one after another, and where each ends)
+    let groups = code_groups(order.iter().map(|id| blobs[id].code.as_slice()));
+    // The code group and the signature are independent of the fold map.
     let mut sigs = vec![];
-    let sig_ends: Vec<usize> = order.iter().map(|&iid| {
+    let candidates: Vec<_> = order.iter().zip(groups).filter_map(|(&iid, group)| {
+        let start = sigs.len();
+        sigs.extend_from_slice(&group?.to_le_bytes());
         sig_key(&acg::clif_sig(prog, &insts.get(iid).unwrap().sig), &mut sigs);
-        sigs.len()
+        Some((iid, start..sigs.len()))
     }).collect();
     for _ in 0..4 {
         let canon = |f: u32, fold: &FxMap<u32, u32>| *fold.get(&f).unwrap_or(&f);
         let mut seen: HashMap<Vec<u8>, u32> = HashMap::default();
         let mut changed = false;
-        for (n, &iid) in order.iter().enumerate() {
+        seen.reserve(candidates.len().saturating_sub(fold.len()));
+        for &(iid, ref span) in &candidates {
             if fold.contains_key(&iid) {
                 continue;
             }
             let b = &blobs[&iid];
-            let sig = &sigs[n.checked_sub(1).map_or(0, |before| sig_ends[before])..sig_ends[n]];
-            let mut key = Vec::with_capacity(b.code.len() + 64 + sig.len() + 24 * b.relocs.len());
-            key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
-            key.extend_from_slice(&b.code);
+            let sig = &sigs[span.clone()];
+            let mut key = Vec::with_capacity(64 + sig.len() + 24 * b.relocs.len());
             key.extend_from_slice(sig);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
@@ -1436,7 +1463,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                 // the pool even if another constant has the same bytes.
                 if !messages.is_empty() && let Some(&(line, _, _)) = messages.iter().find(|&&(_, f, index)| f == uid && index == k)
                     && let Some(text) = a.inl.messages.get(&line)
-                    && *d == acg::message_data(line, text)
+                    && (if prog.opt { d == text.as_bytes() } else { *d == acg::message_data(line, text) })
                     && blob.relocs.iter().filter(|r| matches!(r.target, Target::Data(i) if i as usize == k)).count() == 1
                     && !blob.data_relocs.iter().any(|r| r.2 as usize == k)
                 {
@@ -1952,6 +1979,13 @@ mod data_key_tests {
         // (the same contents in another order of the list: one key)
         let reordered = blob(vec![b"x".to_vec(), b"B".to_vec(), b"A".to_vec()], vec![(2, 0, 1)]);
         assert_eq!(k1, key(&reordered, 2));
+    }
+
+    #[test]
+    fn only_identical_code_can_share_a_fold_key() {
+        let code: [&[u8]; 8] = [b"abc", b"abd", b"a", b"abc", b"", b"abc", b"", b"xyz"];
+        assert_eq!(super::code_groups(code.into_iter()),
+                   [Some(0), None, None, Some(0), Some(4), Some(0), Some(4), None]);
     }
 
     /// Signatures that differ in a type, or in which side a type is on, have keys of their own
@@ -2701,11 +2735,107 @@ pub struct WsReport {
     pub from_stamp: bool,
 }
 
+#[test]
+fn workspace_dependencies_resolve_in_declaration_order() {
+    let path = std::env::temp_dir().join(format!("zust-dependency-index-{}.txt", std::process::id()));
+    let order = |input: &str| {
+        std::fs::write(&path, input).unwrap();
+        let specs = read_workspace(&path).unwrap();
+        topo(&specs, &crate_indices(&specs))
+    };
+    let result = order("bin cli main.rs wrapper\nlib wrapper wrapper.rs extern=dep=tool\nlib tool lib.rs\nbin tool tool.rs tool");
+    assert_eq!(result.unwrap(), [2, 1, 0, 3]);
+    assert_eq!(order("bin cli main.rs missing").unwrap_err(), "crate `cli`: unknown dependency `missing`");
+    assert_eq!(order("lib a a.rs b\nlib b b.rs a").unwrap_err(), "dependency cycle at crate `a`");
+    let duplicate = order("bin one main.rs\nlib one lib.rs\nbin two main.rs one");
+    assert_eq!(duplicate.unwrap_err(), "crate `two`: dependency `one` is not a lib");
+    std::fs::remove_file(path).unwrap();
+}
+
+// Resolve edges once, keeping the first match just as a linear search does.
+// A workspace may contain a binary and a library sharing a package name.
+fn crate_indices(crates: &[CrateSpec]) -> FxMap<&str, usize> {
+    let mut indices = FxMap::default();
+    for (i, c) in crates.iter().enumerate() {
+        indices.entry(c.name.as_str()).or_insert(i);
+    }
+    indices
+}
+
+// A crate's complete set of dependencies is queried for hashing, preparation,
+// compilation and linking. The topological order puts every input before its
+// users, so one pass can union the input sets. Store bit positions in this
+// order, independent of the order of the manifest or a crate's direct edges.
+struct WorkspaceReach {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl WorkspaceReach {
+    fn new(crates: &[CrateSpec], indices: &FxMap<&str, usize>, order: &[usize]) -> Self {
+        let words = crates.len().div_ceil(64);
+        let mut bits = vec![0u64; crates.len() * words];
+        let mut ranks = vec![0; crates.len()];
+        for (rank, &i) in order.iter().enumerate() {
+            ranks[i] = rank;
+            let start = i * words;
+            for d in &crates[i].deps {
+                let j = indices[d.as_str()]; // validated by topo
+                let position = ranks[j];
+                bits[start + position / 64] |= 1 << (position % 64);
+                for w in 0..=position / 64 {
+                    bits[start + w] |= bits[j * words + w];
+                }
+            }
+        }
+        Self { words, bits }
+    }
+
+    fn ordered(&self, i: usize, order: &[usize]) -> Vec<usize> {
+        let row = &self.bits[i * self.words..(i + 1) * self.words];
+        let mut out = Vec::with_capacity(row.iter().map(|word| word.count_ones() as usize).sum());
+        for (w, &mask) in row.iter().enumerate() {
+            let mut bits = mask;
+            while bits != 0 {
+                out.push(order[w * 64 + bits.trailing_zeros() as usize]);
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn workspace_reach_preserves_order_across_words() {
+    let path = std::env::temp_dir().join(format!("zust-dependency-rows-{}.txt", std::process::id()));
+    // A shared tail spans three words. The binary depends on both ends
+    // directly, and the unrelated library sits between the base and its users.
+    let mut input = "lib base leaf.rs\nlib other other.rs\nbin app main.rs n0 base n64\n".to_owned();
+    for i in 0..130 {
+        let next = if i == 129 { "base".to_owned() } else { format!("n{}", i + 1) };
+        input.push_str(&format!("lib n{i} leaf.rs {next}\n"));
+    }
+    std::fs::write(&path, input).unwrap();
+    let crates = read_workspace(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let indices = crate_indices(&crates);
+    let order = topo(&crates, &indices).unwrap();
+    let reach = WorkspaceReach::new(&crates, &indices, &order);
+    assert!(reach.ordered(0, &order).is_empty());
+    assert!(reach.ordered(1, &order).is_empty());
+    let mut expected = vec![0];
+    for i in (3..crates.len()).rev() {
+        assert_eq!(reach.ordered(i, &order), expected);
+        expected.push(i);
+    }
+    assert_eq!(reach.ordered(2, &order), expected);
+}
+
 /// Sorts in dependency order (what is depended on comes first)
-fn topo(crates: &[CrateSpec]) -> R<Vec<usize>> {
+fn topo(crates: &[CrateSpec], indices: &FxMap<&str, usize>) -> R<Vec<usize>> {
     let mut order: Vec<usize> = vec![];
     let mut state = vec![0u8; crates.len()];
-    fn visit(i: usize, crates: &[CrateSpec], state: &mut Vec<u8>, order: &mut Vec<usize>) -> R<()> {
+    fn visit(i: usize, crates: &[CrateSpec], indices: &FxMap<&str, usize>, state: &mut Vec<u8>, order: &mut Vec<usize>) -> R<()> {
         if state[i] == 2 {
             return Ok(());
         }
@@ -2714,11 +2844,11 @@ fn topo(crates: &[CrateSpec]) -> R<Vec<usize>> {
         }
         state[i] = 1;
         for d in &crates[i].deps {
-            let j = crates.iter().position(|c| &c.name == d).ok_or(format!("crate `{}`: unknown dependency `{d}`", crates[i].name))?;
+            let &j = indices.get(d.as_str()).ok_or_else(|| format!("crate `{}`: unknown dependency `{d}`", crates[i].name))?;
             if !crates[j].lib {
                 return Err(format!("crate `{}`: dependency `{d}` is not a lib", crates[i].name));
             }
-            visit(j, crates, state, order)?;
+            visit(j, crates, indices, state, order)?;
         }
         // (an alias names a dependency, and is a name: the flattening of the modules reads `crate:alias=name`)
         let ident = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && s != "_";
@@ -2732,7 +2862,7 @@ fn topo(crates: &[CrateSpec]) -> R<Vec<usize>> {
         Ok(())
     }
     for i in 0..crates.len() {
-        visit(i, crates, &mut state, &mut order)?;
+        visit(i, crates, indices, &mut state, &mut order)?;
     }
     Ok(order)
 }
@@ -2754,7 +2884,7 @@ pub fn interface_hash(text: &str) -> Key {
         _ => text,
     };
     let s = body.as_bytes();
-    let toks = lexer::tokenize(s);
+    let toks = lexer::tokenize_shared(s);
     let sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && t.2 == t.1 + 1 && s[t.1] == c);
     let word = |k: usize, w: &[u8]| toks.get(k).is_some_and(|t| t.0 == 0 && &s[t.1..t.2] == w);
     // (the token closing the bracket at k)
@@ -2939,40 +3069,72 @@ fn parse_hex(s: &str) -> Option<u128> {
     Some(v)
 }
 
-/// Keep one other object for a binary whose own source has not changed.
-/// Undoing a dependency edit (or returning to the same line layout) can
-/// then skip the binary's entire front end. The complete build fingerprint
-/// must match, including line numbers. The linker still sees the new objects.
-fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str) -> R<Option<bool>> {
-    let path = op.with_extension("prev-obj");
-    // Checksum both the key and the bytes. Saving the current object is
-    // optional and must not invalidate a hit we already read.
-    let previous = std::fs::read(&path).ok();
-    let hit = previous.as_deref().and_then(|data| {
+/// Invalidate both fingerprints before replacing an object. If a build
+/// stops here, the next edit must not save the new bytes under the old
+/// key (or restore the old bytes under the new one).
+fn replace_workspace_object(op: &std::path::Path, object: &[u8]) -> R<()> {
+    for file in [op.with_extension("fp2"), op.with_extension("fp")] {
+        if let Err(e) = std::fs::remove_file(&file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("{}: {e}", file.display()));
+        }
+    }
+    crate::fsw::replace(op.with_extension("obj-tmp"), op, object).map_err(|e| format!("{}: {e}", op.display()))
+}
+
+/// A binary can return to its previous dependency interface, or to
+/// either of its two most recent sources after a short series of edits.
+/// Keep the complete fingerprint with each object. The linker still
+/// sees the current dependency objects, including body-only changes.
+fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool, optimized: bool) -> R<Option<bool>> {
+    fn lookup<'a>(data: &'a [u8], fp: &str) -> Option<(&'a [u8], &'a [u8])> {
         let (payload, checksum) = data.split_at(data.len().checked_sub(16)?);
-        let object = payload.strip_prefix(fp.as_bytes())?;
-        (checksum == crate::key::text_key(payload).to_le_bytes()).then_some(object)
-    });
+        let record = payload.strip_prefix(fp.as_bytes())?.strip_prefix(b"rev2")?;
+        let (size, rest) = record.split_at_checked(4)?;
+        let (extra, object) = rest.split_at_checked(u32::from_le_bytes(size.try_into().ok()?) as usize)?;
+        (!object.is_empty() && checksum == crate::key::text_key(payload).to_le_bytes()).then_some((object, extra))
+    }
+
+    let path = op.with_extension("prev-obj");
+    let older = op.with_extension("older-obj");
+    let previous = std::fs::read(&path).ok();
+    let mut hit = previous.as_deref().and_then(|data| lookup(data, fp));
+    let second;
+    if edit && hit.is_none() {
+        second = std::fs::read(&older).ok();
+        hit = second.as_deref().and_then(|data| lookup(data, fp));
+    }
     let Ok(current) = std::fs::read(op) else { return Ok(None) };
-    let changed = hit.is_some_and(|obj| obj != current.as_slice());
-    let mut record = Vec::with_capacity(old.len() + 16 + current.len());
-    record.extend_from_slice(old.as_bytes());
-    record.extend_from_slice(&current);
-    record.extend_from_slice(&crate::key::text_key(&record).to_le_bytes());
-    let _ = crate::fsw::replace(path.with_extension("prev-tmp"), &path, record);
-    let Some(object) = hit else { return Ok(None) };
+    let changed = hit.is_some_and(|(obj, _)| obj != current.as_slice());
+    // A failed compile leaves the same primary object in place.
+    // Retrying it should not evict the other saved revision.
+    if previous.as_deref().and_then(|data| lookup(data, old)).is_none() {
+        if edit && previous.as_deref().is_some_and(|data| !data.starts_with(fp.as_bytes())) {
+            let _ = std::fs::remove_file(&older);
+            let _ = std::fs::rename(&path, &older);
+        }
+        // Keep the precise input key and format slots with the object.
+        // An undo can then be followed by another data-only edit.
+        let extra = if optimized { messages::saved_format(op, old) } else { None };
+        let size = extra.as_ref().map_or(0, Vec::len);
+        let mut record = Vec::with_capacity(old.len() + 24 + size + current.len());
+        record.extend_from_slice(old.as_bytes());
+        record.extend_from_slice(b"rev2");
+        record.extend_from_slice(&(size as u32).to_le_bytes());
+        if let Some(extra) = extra { record.extend_from_slice(&extra); }
+        record.extend_from_slice(&current);
+        record.extend_from_slice(&crate::key::text_key(&record).to_le_bytes());
+        let _ = crate::fsw::replace(path.with_extension("prev-tmp"), &path, record);
+    }
+    let Some((object, extra)) = hit else { return Ok(None) };
     let primary = op.with_extension("fp");
     if changed {
-        // Neither fingerprint may vouch for the replacement after an
-        // interrupted build. A subsequent build can compute .fp2 again.
-        for file in [op.with_extension("fp2"), primary.clone()] {
-            if let Err(e) = std::fs::remove_file(&file)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(format!("{}: {e}", file.display()));
-            }
-        }
-        crate::fsw::replace(op.with_extension("obj-tmp"), op, object).map_err(|e| format!("{}: {e}", op.display()))?;
+        replace_workspace_object(op, object)?;
+    }
+    if optimized && let Some((precise, slots)) = extra.split_at_checked(32) {
+        let _ = crate::fsw::write(op.with_extension("messages"), slots);
+        let _ = crate::fsw::write(op.with_extension("fp2"), precise);
     }
     crate::fsw::write(&primary, fp).map_err(|e| format!("{}: {e}", primary.display()))?;
     Ok(Some(changed))
@@ -3228,6 +3390,76 @@ fn builtin_of(name: &str) -> Option<crate::macros::ReexportedBuiltinMacro> {
     })
 }
 
+/// The independent library build holds some of the host graph's job
+/// budget until it exits. Reap it before returning the slots, even if it
+/// failed. The final target build validates its outputs separately.
+struct WorkspaceSeed {
+    pid: i32,
+    jobs: usize,
+}
+
+impl WorkspaceSeed {
+    fn released(&mut self) -> usize {
+        if self.pid > 0 {
+            let mut status = 0;
+            // SAFETY: wait only for the seed child. WNOHANG never blocks.
+            if unsafe { c_waitpid(self.pid, &mut status, 1) } != self.pid {
+                return 0;
+            }
+            self.pid = 0;
+        }
+        self.jobs
+    }
+}
+
+impl Drop for WorkspaceSeed {
+    fn drop(&mut self) {
+        if self.pid > 0 { wait_child(self.pid); }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn library_seed_releases_its_jobs_only_after_exit() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    // This seed cannot exit before the parent closes its pipe. A failed
+    // speculative build also gives its full allocation back to the host.
+    let mut child = Command::new("sh").args(["-c", "read line; exit 1"])
+        .stdin(Stdio::piped()).spawn().unwrap();
+    let mut seed = WorkspaceSeed { pid: child.id() as i32, jobs: 3 };
+    let busy = seed.released();
+    drop(child.stdin.take());
+    assert_eq!(busy, 0);
+    let start = Instant::now();
+    while seed.released() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(seed.pid, 0);
+    assert_eq!(seed.released(), 3);
+}
+
+/// Start large host crates while the independent target libraries are
+/// still building. Worker wrappers often have little source of their
+/// own but use thousands of dependency items. Give each item the weight
+/// of a short signature in the estimate. Ties retain dependency order.
+fn host_build_order(n: usize, work: impl Fn(usize) -> (usize, usize)) -> Vec<usize> {
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_by_key(|&k| {
+        let (bytes, items) = work(k);
+        std::cmp::Reverse(bytes.saturating_add(items.saturating_mul(96)))
+    });
+    order
+}
+
+#[test]
+fn host_build_order_prioritizes_large_inputs_and_preserves_ties() {
+    let jobs = [(900, 0), (300, 2), (900, 0), (10, 100), (2000, 0)];
+    let order = host_build_order(jobs.len(), |k| jobs[k]);
+    assert_eq!(order, [3, 4, 0, 2, 1]);
+}
+
 #[derive(Clone, Copy)]
 enum WorkspaceJob {
     Interface(usize), // index in crates
@@ -3318,7 +3550,7 @@ fn key_hex(k: Key) -> String {
 }
 
 /// The words a crate's reach (reach_by_name) is found from: each of own's identifiers with how it is read (bits: 1 as a
-/// member, crate::stub::member_position; 2 as a path; 4 after a dot, crate::stub::after_dot), and whether own imports a dependency's
+/// member, crate::stub::member_position; 2 as a path; 4 as a possible inherent member use, including after a dot), and whether own imports a dependency's
 /// names with a glob. A kept reach (<name>.reach) is found from the words of the builds since its dependencies'
 /// interfaces last changed, put together, so that it only grows: an edit and its revert, whose words differ, get the
 /// same dependencies' part of the source, which the preparation predicted from the last build's (prep_spec) needs
@@ -3335,7 +3567,7 @@ fn reach_word_additions_require_absence_and_unchanged_glob() {
     known.words.insert("run".to_string(), 1);
     let mut now = known.clone();
     now.words.insert("label".to_string(), 2);
-    let absent = |word: &str| !"pub fn run() {}".contains(word);
+    let absent = |word: &str, _: u8| !"pub fn run() {}".contains(word);
     assert!(known.additions_are_local(&now, absent));
     now.glob = true;
     assert!(!known.additions_are_local(&now, absent));
@@ -3344,19 +3576,29 @@ fn reach_word_additions_require_absence_and_unchanged_glob() {
     assert!(!known.additions_are_local(&now, absent));
     now.words.remove("run");
     now.words.insert("new_method".to_string(), 4);
-    assert!(!known.additions_are_local(&now, |w| !"fn new_method() {}".contains(w)));
+    assert!(!known.additions_are_local(&now, |w, _| !"fn new_method() {}".contains(w)));
 }
 
 impl ReachWords {
     /// own's words (c's own text, its dependencies deps)
     fn of(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec]) -> ReachWords {
         let b = own.as_bytes();
-        let own_toks = lexer::tokenize(b);
+        let own_toks = lexer::tokenize_shared(b);
         let mut words: FxMap<String, u8> = FxMap::default();
         for (q, t) in own_toks.iter().enumerate() {
             // (not a lifetime's name)
             if t.0 == 0 && !(t.1 > 0 && b[t.1 - 1] == b'\'') && let Ok(w) = std::str::from_utf8(&b[t.1..t.2]) {
-                let m = if crate::stub::member_position(b, &own_toks, q) { 1 } else { 2 } | if crate::stub::after_dot(b, &own_toks, q) { 4 } else { 0 };
+                // In `std::hint::black_box`, `hint` can name a module or type, but cannot call
+                // an inherent method. Keep the call bit for `Type::hint::<T>` and `x.hint()`.
+                let m = if crate::stub::member_position(b, &own_toks, q) {
+                    if crate::stub::after_dot(b, &own_toks, q) { 1 | 4 } else { 1 }
+                } else if q >= 2 && q + 3 < own_toks.len() && own_toks[q + 3].0 == 0
+                    && [q - 2, q - 1, q + 1, q + 2].iter().all(|&i| b[own_toks[i].1] == b':')
+                {
+                    2
+                } else {
+                    2 | 4
+                };
                 match words.get_mut(w) {
                     Some(x) => *x |= m,
                     None => {
@@ -3391,13 +3633,13 @@ impl ReachWords {
     /// if none can affect the dependency closure. All identifier keys
     /// in stub::items come from those texts (a synthetic glob key starts
     /// with '*'). A substring hit is inconclusive, so recompute as usual.
-    fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str) -> bool) -> bool {
+    fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str, u8) -> bool) -> bool {
         if other.glob && !self.glob { return false; }
         let mut probes = 0;
         for (word, &mask) in &other.words {
             if self.words.get(word).is_some_and(|&old| old & mask == mask) { continue; }
             probes += 1;
-            if probes > 8 || word == "impl" || !absent(word) { return false; }
+            if probes > 8 || word == "impl" || !absent(word, mask) { return false; }
         }
         true
     }
@@ -3512,6 +3754,19 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             can_name[t] |= own_bit;
         }
     }
+    // Inherent methods can be called on a value returned through
+    // several layers of dependencies, even when its defining crate
+    // is not directly in scope. Include all such callers, but avoid
+    // pulling methods in for a word from an unrelated crate.
+    let mut can_call = can_name.clone();
+    for via in 0..n {
+        let callers = can_call[via];
+        for mask in &mut can_call {
+            if *mask & (1 << via) != 0 {
+                *mask |= callers;
+            }
+        }
+    }
     // (a member's name, `x.nn()`, names its trait only where the trait is in scope: in a crate that can name the
     //  trait's, and in own where own imports it (then own writes its name) or a dependency's names with a glob)
     let own_glob = words.glob;
@@ -3539,9 +3794,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
         .flat_map(|it| it.names.iter().map(String::as_str)).collect()).collect();
     let defined_any: FxSet<&str> = defined.iter().flatten().copied().collect();
     // (a type alias's targets among the crates' types, `pub type AnsiString<'a> = AnsiGenericString<'a, str>;`: an impl
-    //  for the alias is one for them, reached by their names too, as a value of the type names no alias)
-    let mut alias_targets: FxMap<&str, Vec<&str>> = FxMap::default();
-    for it in (0..n).flat_map(|p| items(p).iter()) {
+    //  for the alias is one for them, reached by their names too, as a value of the type names no alias.
+    //  Only use aliases from the impl crate's dependency graph. An unrelated
+    //  crate may have an entirely different type with the same name.)
+    let mut alias_targets: FxMap<&str, Vec<(&str, u128)>> = FxMap::default();
+    for (owner, it) in (0..n).flat_map(|p| items(p).iter().map(move |it| (p, it))) {
         let [name] = it.names.as_slice() else { continue };
         if it.is_impl || it.is_use || it.keys.is_some() || it.parent.is_some()
             || it.idents.iter().position(|w| w == name).is_none_or(|q| q == 0 || it.idents[q - 1] != "type")
@@ -3549,12 +3806,12 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             continue;
         }
         let targets = it.idents.iter().map(String::as_str).filter(|w| *w != name && defined_any.contains(w));
-        alias_targets.entry(name.as_str()).or_default().extend(targets);
+        alias_targets.entry(name.as_str()).or_default().extend(targets.map(|t| (t, can_call[owner])));
     }
     // (and what a use renames, rgb's `pub use formats::rgb::Rgb as RGB;` with `impl<T: Add> Add for RGB<T>`)
-    for it in (0..n).flat_map(|p| items(p).iter()).filter(|it| it.is_use) {
+    for (owner, it) in (0..n).flat_map(|p| items(p).iter().map(move |it| (p, it))).filter(|(_, it)| it.is_use) {
         for renamed in it.names.windows(3).filter(|w| w[1] == "as" && w[0] != w[2] && defined_any.contains(w[0].as_str())) {
-            alias_targets.entry(renamed[2].as_str()).or_default().push(&renamed[0]);
+            alias_targets.entry(renamed[2].as_str()).or_default().push((renamed[0].as_str(), can_call[owner]));
         }
     }
     // (an item by its keys: scoped ones are reached by a word of a crate that can name the item's, the others by
@@ -3607,7 +3864,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                     }
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, Via::Gated(defined[p].contains(w.as_str()))));
-                        for &t in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
+                        for &(t, scope) in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
+                            if scope & (1 << p) == 0 { continue; }
                             by_name.entry(t).or_default().push((p, k, Via::Gated(defined[p].contains(t))));
                         }
                     }
@@ -3625,7 +3883,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 None => {
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, via));
-                        for &t in alias_targets.get(w.as_str()).filter(|_| it.is_impl).map_or(&[][..], Vec::as_slice) {
+                        for &(t, scope) in alias_targets.get(w.as_str()).filter(|_| it.is_impl).map_or(&[][..], Vec::as_slice) {
+                            if scope & (1 << p) == 0 { continue; }
                             by_name.entry(t).or_default().push((p, k, via));
                         }
                     }
@@ -3681,7 +3940,7 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
 
     let mut work: Vec<(&str, usize, bool)> = vec![];
     for (w, m) in words.sorted() {
-        if m & 6 != 0 {
+        if m & 4 != 0 {
             *read_call.entry(w).or_default() |= own_bit;
         }
         for path in [false, true] {
@@ -3746,11 +4005,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             }
         }
         // (a member of a reached impl, by its name: its impl's members are looked at when the impl is reached. A pub
-        //  one by a word of any crate: a crate calls the methods of a value whose type's crate it cannot name,
+        //  one by a word of any transitive dependent: a crate calls the methods of a value whose type's crate it cannot name,
         //  `spin::lock_api::new(7u8).get()` lock_api's)
         for &(p, k) in by_method.get(w).map_or(&[][..], Vec::as_slice) {
             let call = read_call.get(w).copied().unwrap_or(0);
-            let visible = call & if items(p)[k].is_pub { !0 } else { 1 << p } != 0;
+            let visible = call & if items(p)[k].is_pub { can_call[p] } else { 1 << p } != 0;
             if visible && items(p)[k].parent.is_some_and(|i| seen_item.contains(&(p, i))) && !seen_item.contains(&(p, k)) {
                 hit.push((p, k));
             }
@@ -3836,7 +4095,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 }
                 let reads = if trait_item { &read_in } else { &read_call };
                 let read = x.names.first().and_then(|name| reads.get(name.as_str())).copied().unwrap_or(0);
-                if read & if x.is_pub { !0 } else { 1 << p } != 0 {
+                let scope = if trait_item { !0 } else { can_call[p] };
+                if read & if x.is_pub { scope } else { 1 << p } != 0 {
                     hit.push((p, m));
                 }
             }
@@ -3899,15 +4159,26 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             names.extend(members.iter().map(String::as_str));
         }
         names.extend(pending.keys().copied());
-        for (&name, v) in by_method.iter().chain(&by_trait_fn) {
+        for (&name, v) in &by_trait_fn {
             if v.iter().any(|&(p, k)| items(p)[k].is_pub && !seen_item.contains(&(p, k))) {
                 names.push(name);
             }
         }
         names.sort_unstable();
         names.dedup();
+        // An unreached public inherent method can only be activated by a call.
+        // Keep it separate from names which also matter as ordinary paths.
+        let mut methods: Vec<&str> = by_method.iter().filter_map(|(&name, v)| {
+            v.iter().any(|&(p, k)| items(p)[k].is_pub && !seen_item.contains(&(p, k))).then_some(name)
+        }).collect();
+        methods.sort_unstable();
         watch.push('\t');
         for name in names {
+            watch.push_str(name);
+            watch.push('\t');
+        }
+        for name in methods {
+            watch.push('.');
             watch.push_str(name);
             watch.push('\t');
         }
@@ -4006,7 +4277,7 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool, stable: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 7");
+    h.add("reach by name 9");
     h.add(&stable);
     h.add(&std::env::var_os("ZUSTC_REACH_OR").is_some());
     h.add(&trait_fns);
@@ -4026,14 +4297,15 @@ fn reach_file_name(name: &str, trait_fns: bool) -> String {
     format!("{name}.{}", if trait_fns { "check-reach" } else { "reach" })
 }
 
-/// Keep a native development binary's full dependency layout stable
+/// Keep a native application binary's full dependency layout stable
 /// across source edits. It can then reuse the same reach, program,
 /// item offsets and caller keys even when the body record changes.
 /// For a single dependency pruning bodies has no cross-crate layout
 /// fanout, so retain the usual body pruning and retry behavior.
 fn stable_binary(c: &CrateSpec, deps: &[usize], opts: &Options) -> bool {
-    !c.lib && !c.test && !c.shared && !opts.opt && !opts.no_cache && opts.module_writer.is_none()
+    !c.lib && !c.test && !c.shared && !opts.no_cache && opts.module_writer.is_none()
         && deps.len() > 1 && opts.target == crate::target::Target::X86_64Linux
+        && (!opts.opt || !opts.test && !c.cap_lints && !opts.prefer_minclif)
 }
 
 /// A crate's reach (reach_by_name): (crate, item, the item's hash) of every item reached when every body is read,
@@ -4048,9 +4320,49 @@ struct Reach {
 }
 
 impl Reach {
-    fn excludes(&self, name: &str) -> bool {
+    fn excludes(&self, name: &str, mask: u8) -> bool {
         !self.watch.is_empty() && !self.watch.contains(&format!("\t{name}\t"))
+            && (mask & 4 == 0 || !self.watch.contains(&format!("\t.{name}\t")))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reach_uses_transitive_callers_and_excludes_unrelated_aliases() {
+    let file = std::env::temp_dir().join(format!("zust-reach-callers-{}.txt", std::process::id()));
+    std::fs::write(&file, "lib left left.rs\nlib mid mid.rs left\nlib right right.rs\nbin app main.rs mid right\n").unwrap();
+    let crates = read_workspace(&file).unwrap();
+    std::fs::remove_file(file).unwrap();
+    let deps = [0, 1, 2];
+    let items = [
+        Some(crate::stub::items("pub struct A; impl A { pub fn run(&self) {} pub fn hint(&self) {} pub fn touch(&self) {} } impl Clone for A { fn clone(&self) -> A { A } }")),
+        Some(crate::stub::items("pub fn get() -> left::A { loop {} }")),
+        Some(crate::stub::items("pub struct B; pub type A = B; impl Clone for A { fn clone(&self) -> B { B } } impl B { pub fn touch(&self) {} pub fn new<T>() -> B { B } } pub fn call(x: B) { x.touch() }")),
+    ];
+    let has = |src: &str, dep: usize, name: &str| {
+        let words = ReachWords::of(&crates[3], src, &deps, &crates);
+        reach_by_name(&crates[3], &words, &deps, &crates, &items, None, false, None)
+            .into_iter().any(|(p, k)| p == dep && items[p].as_ref().unwrap()[k].names.first().is_some_and(|w| w == name))
+    };
+    let both = "fn main() { mid::get().run(); right::call(right::B); }";
+    assert!(has(both, 0, "run"));
+    let path = "fn main() { std::hint::black_box(mid::get()); }";
+    let call = "fn main() { mid::get().hint(); }";
+    assert!(!has(path, 0, "hint"));
+    assert!(has(call, 0, "hint"));
+    assert!(has("fn main() { right::B::new::<i32>(); }", 2, "new"));
+    assert!(has("fn main() { let _ = right::B::touch; }", 2, "touch"));
+    let words = |s| ReachWords::of(&crates[3], s, &deps, &crates);
+    let kept = words(path);
+    assert_eq!(ReachWords::decode(&kept.encode()), Some(kept.clone()));
+    // Promoting the very same name to a call must invalidate the cached reach.
+    assert!(!kept.covers(&words("hint")));
+    assert!(!kept.covers(&words("std::hint::<i32>")));
+    assert!(!kept.covers(&words(call)));
+    assert!(has(both, 2, "touch"));
+    assert!(!has(both, 0, "touch"));
+    assert!(has("fn main() { right::B.clone(); }", 2, "Clone"));
+    assert!(!has("fn main() { right::B.clone(); }", 0, "Clone"));
 }
 
 #[cfg(test)]
@@ -4085,11 +4397,12 @@ pub fn unused() {}
     assert_eq!(reach, kept);
     if std::env::var_os("ZUSTC_REACH_OR").is_none() {
         for (call, local) in [("let temp = 0;", true), ("std::convert::identity(42);", true),
+            ("std::another::f();", true), ("dep::A::another(&dep::A);", false),
             ("dep::A.another();", false), ("dep::unused();", false), ("dep::A.call();", false),
             ("use dep::*;", false)]
         {
             let (changed, new) = measure(&format!("fn main() {{ dep::A.run(); {call} }}"));
-            let reusable = old.additions_are_local(&changed, |w| kept.excludes(w));
+            let reusable = old.additions_are_local(&changed, |w, mask| kept.excludes(w, mask));
             assert_eq!(reusable, local, "{call}");
             if reusable { assert_eq!(new.full, kept.full); }
         }
@@ -4331,6 +4644,9 @@ fn file_stat(p: &std::path::Path) -> Option<(u64, u128)> {
 /// What a workspace build's no-op stamp (out_dir/zust-ws.stamp) records, besides its key: the files the loading read
 /// or looked for (`mod x;`'s places, absent ones too) and the variables of the process's environment `env!` read
 const WS_STAMP: &str = "zust-ws.stamp";
+const WS_CHECK_INPUTS: &str = "zust-ws.check-inputs";
+
+const WS_SEED: &str = "zust-ws.seed";
 
 /// Files and process environment read when preparing a workspace or generated source.
 #[derive(Default)]
@@ -4357,6 +4673,12 @@ impl WorkspaceInputs {
             }
         }
         Some((key, inputs))
+    }
+
+    /// Per-library outputs from a completed build may be used as a
+    /// starting point. Only the workspace stamp can vouch for all inputs.
+    pub fn can_seed_libraries(out_dir: &std::path::Path) -> bool {
+        out_dir.join(WS_STAMP).is_file() || out_dir.join(WS_SEED).is_file()
     }
 
     pub fn from_workspace(out_dir: &std::path::Path) -> Option<Self> {
@@ -4410,8 +4732,10 @@ impl WorkspaceInputs {
     }
 
     pub fn normalize(&mut self) -> bool {
-        self.files.sort();
-        self.files.dedup();
+        // Stamp the exact path bytes. Repeatedly decomposing these
+        // paths into components is expensive in large workspaces.
+        self.files.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        self.files.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
         self.env.sort();
         self.env.dedup();
         // A variable read with two values changed during loading.
@@ -4435,6 +4759,55 @@ impl WorkspaceInputs {
 }
 
 impl Session {
+    /// Recover the check fingerprints computed during a build. A matching
+    /// build stamp identifies the inputs, but is never proof of a successful
+    /// check: each crate must still match a previous successful check.
+    fn checked_workspace(
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path,
+    ) -> Option<Vec<CrateCheck>> {
+        let encoded = std::fs::read_to_string(out_dir.join(WS_CHECK_INPUTS)).ok()?;
+        let (sum, data) = encoded.split_once('\n')?;
+        if key_hex(crate::key::text_key(data.as_bytes())) != sum { return None; }
+        let mut lines = data.lines();
+        let binding = lines.next()?;
+        let (prior, inputs) = WorkspaceInputs::read_stamp(&out_dir.join(WS_STAMP))?;
+        if binding != prior { return None; }
+        let separate = if prior.len() == 64 { Some(self.message_root(crates, order, false)?) } else { None };
+        if self.ws_stamp_key(crates, order, out_dir, false, &inputs, separate)? != prior { return None; }
+        let mut checks = Vec::with_capacity(order.len());
+        let mut updates = vec![];
+        for &i in order {
+            let name = &crates[i].name;
+            let line = lines.next()?;
+            let (fp, discarded) = line.split_at_checked(32)?;
+            let path = out_dir.join(format!("{name}.chk"));
+            let old = std::fs::read_to_string(&path).ok()?;
+            if old != fp {
+                // Never replace cached diagnostics. As on the slow path, a
+                // previously checked discarded integer can refresh the key.
+                if old.len() != 32 || parse_hex(&old).is_none() || discarded.len() != 32
+                    || std::env::var_os("ZUSTC_NO_DISCARDED_CACHE").is_some()
+                    || std::fs::read(out_dir.join(format!("{name}.check-discarded"))).ok()? != parse_hex(discarded)?.to_le_bytes()
+                {
+                    return None;
+                }
+                updates.push((path, fp));
+            }
+            checks.push(CrateCheck { name: name.clone(), errors: vec![], blocked_by: None });
+        }
+        if lines.next().is_some() { return None; }
+        for (path, fp) in updates {
+            let _ = crate::fsw::write(path, fp);
+        }
+        if self.opts.time {
+            for check in &checks {
+                eprintln!("  {:<12} fresh (checked)", check.name);
+            }
+            eprintln!("  (check inputs from workspace stamp)");
+        }
+        Some(checks)
+    }
+
     /// The key of the workspace stamp: the compiler and the settings, each crate as specified and configured, its
     /// fingerprint and object, each executable and what it was linked from, and the state of every file and variable
     /// the loading read (`env`: the values, as the loading saw them or as they are now). None if an object, a
@@ -4580,6 +4953,7 @@ impl Session {
     fn write_ws_stamp(
         &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool,
         maps: &[Option<(String, crate::srcmap::SrcMap)>], env: &[(String, Option<String>)], loaded_at: std::time::SystemTime,
+        check_inputs: Option<(&[String], &[Option<Key>])>,
     ) {
         let mut inputs = WorkspaceInputs { files: vec![], env: env.to_vec() };
         for (_, m) in maps.iter().flatten() {
@@ -4600,9 +4974,19 @@ impl Session {
                 && !maps.iter().enumerate().any(|(j, m)| j != i && m.as_ref().is_some_and(|(_, m)|
                     m.inputs.iter().chain(&m.included).chain(&m.probes).any(|p| *p == c.root)))
                 && out_dir.join(format!("{}.messages", c.name)).is_file()
-                && std::fs::read(&c.root).is_ok_and(|b| b == src.as_bytes())
+                && std::fs::read(&c.root).is_ok_and(|b| crate::key::same_bytes(&b, src.as_bytes()))
         });
         let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs, separate) else { return };
+        if let Some((fps, discarded)) = check_inputs {
+            let mut data = key.clone();
+            for &i in order {
+                data.push('\n');
+                data.push_str(&fps[i]);
+                if let Some(k) = discarded[i] { data.push_str(&key_hex(k)); }
+            }
+            let sum = key_hex(crate::key::text_key(data.as_bytes()));
+            let _ = crate::fsw::write(out_dir.join(WS_CHECK_INPUTS), format!("{sum}\n{data}"));
+        }
         inputs.write_stamp(&out_dir.join(WS_STAMP), key);
     }
 }
@@ -5005,6 +5389,39 @@ fn externs_of(
     externs
 }
 
+/// Undo one line inserted strictly inside a source segment. All following
+/// segments move in the joined text. Only continuations of the edited file
+/// move in the physical source. The caller compares the result to the old key.
+fn before_inserted_line(segs: &[(u32, u32, u32)], line: u32) -> Option<Vec<(u32, u32, u32)>> {
+    let next = segs.partition_point(|&(start, _, _)| start <= line);
+    let (start, file, _) = segs[next.checked_sub(1)?];
+    if start == line || segs.get(next).is_none_or(|s| s.0 <= line.saturating_add(1)) {
+        return None;
+    }
+    let mut old = segs.to_vec();
+    for (start, id, physical) in &mut old[next..] {
+        *start = start.checked_sub(1)?;
+        if *id == file {
+            *physical = physical.checked_sub(1).filter(|&n| n > 0)?;
+        }
+    }
+    Some(old)
+}
+
+#[test]
+fn undo_line_shifts_only_for_the_edited_source_file() {
+    let current = [(1, 0, 1), (10, 1, 1), (15, 0, 9), (20, 2, 1), (30, 0, 13)];
+    let old = before_inserted_line(&current, 4).unwrap();
+    assert_eq!(old, [(1, 0, 1), (9, 1, 1), (14, 0, 8), (19, 2, 1), (29, 0, 12)]);
+    let old = before_inserted_line(&current, 12).unwrap();
+    assert_eq!(old, [(1, 0, 1), (10, 1, 1), (14, 0, 9), (19, 2, 1), (29, 0, 13)]);
+    for line in [0, 1, 9, 10, 14, 30, u32::MAX] {
+        assert!(before_inserted_line(&current, line).is_none());
+    }
+    assert!(before_inserted_line(&[], 1).is_none());
+    assert!(before_inserted_line(&[(1, 0, 1), (7, 0, 1)], 3).is_none());
+}
+
 fn n_lines(s: &str) -> u32 {
     crate::newlines::count(s.as_bytes()) as u32
 }
@@ -5067,7 +5484,7 @@ impl Session {
             if map.files.len() == 1 {
                 return e;
             }
-            let e = self.ctx.map.relocate_err(&e);
+            let e = self.ctx.map.relocate_written(&e);
             match e.strip_prefix(map.files[0].as_str()).and_then(|rest| rest.strip_prefix(':')) {
                 Some(own) if map.inputs.len() == 1 && own.starts_with(|c: char| c.is_ascii_digit()) => own.to_string(),
                 _ => e,
@@ -5229,13 +5646,14 @@ impl Session {
             map.macro_spans = None;
         }
         // (the crates visible from dependency crate j: j itself and j's transitive dependencies)
+        let indices = std::cell::OnceCell::new();
         for (k, &j) in deps.iter().enumerate() {
             let mut seen = vec![false; crates.len()];
             let mut st = vec![j];
             seen[j] = true;
             while let Some(x) = st.pop() {
                 for d in &crates[x].deps {
-                    if let Some(y) = crates.iter().position(|c| &c.name == d) {
+                    if let Some(&y) = indices.get_or_init(|| crate_indices(crates)).get(d.as_str()) {
                         if !seen[y] {
                             seen[y] = true;
                             st.push(y);
@@ -5268,6 +5686,7 @@ impl Session {
             cfgs: c.cfgs.clone(),
             env: c.env.clone(),
             test_harness: c.test,
+            all_lints_capped: c.cap_lints && deps.iter().all(|&j| crates[j].cap_lints),
             // (only on the lines of the expanded text: an expansion keeps a call's lines)
             written: self.ws_written.get(i).cloned().flatten().filter(|w| n_lines(w) == own_lines - 1),
             editable_deps: deps.iter().enumerate().filter_map(|(k, &j)| {
@@ -5415,7 +5834,7 @@ impl Session {
             if std::env::var_os("ZUSTC_DROP_DEBUG").is_some() {
                 eprintln!("crate `{name}`: checked again with every dependency body");
                 for d in diags.iter().take(5) {
-                    eprintln!("  {}", self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
+                    eprintln!("  {}", self.ctx.map.relocate_written_err(&format!("{}:{}: {}", d.line, d.col, d.msg), &src));
                 }
             }
             // (the bodies left out near those diagnostics, by the left-out text's lines: kept by the next checks if the
@@ -5452,57 +5871,16 @@ impl Session {
         self.disk_check = crate::build_cache::BuildCache::empty();
         // (a program's type renamed against the prelude's: its own name, as zustc shows it; in the message only, not
         // in the file's path)
-        let out = diags.iter().map(|d| self.ctx.map.relocate_expanded_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")), &src)).collect();
+        let out = diags.iter().map(|d| self.ctx.map.relocate_written_err(&format!("{}:{}: {}", d.line, d.col, d.msg.replace("__u_", "")), &src)).collect();
         // (its types at their files' places, as its errors are put)
         if self.record_types {
             let map = &self.ctx.map;
             // (by file: the parts are in the combined source's order, a file's lines together. A part is of one item,
-            // in one file: placed again by its first line, its entries shared; fixed where the combined source's
-            // columns differ from the file's (SrcMap::colfix), and those kept for the next check)
-            let mut colfix = map.colfix.clone();
-            colfix.sort_unstable();
-            let fixed = &mut self.rec.fixed;
-            let mut seen: FxSet<std::sync::Arc<str>> = FxSet::default();
+            // in one file: placed again by its first line, its entries shared)
             let mut t: Vec<(String, Vec<super::TypeSeg>)> = vec![];
             for mut s in std::mem::take(&mut self.type_table) {
                 let (f, fl) = map.locate(s.start);
                 let d = fl as i64 - s.start as i64;
-                let (lo, hi) = (colfix.partition_point(|x| x.0 < s.start), colfix.partition_point(|x| x.0 <= s.end));
-                if lo < hi {
-                    let fixes: Vec<(u32, u32, i32)> = colfix[lo..hi].iter().map(|&(l, c, cum)| (l - s.start, c, cum)).collect();
-                    seen.insert(s.root.clone());
-                    let hit = fixed.get(&s.root).filter(|e| std::sync::Arc::ptr_eq(&e.0, &s.ents) && e.1 == fixes).map(|e| e.2.clone());
-                    s.ents = match hit {
-                        Some(e) => e,
-                        None => {
-                            let (off, start) = (s.off, s.start);
-                            // (SrcMap::fix_col on the part's lines' fixes only)
-                            let col_of = |line: u32, col: u32| -> u32 {
-                                let mut sh = 0;
-                                for &(l, c, cum) in &fixes {
-                                    if l + start == line && c <= col {
-                                        sh = cum;
-                                    }
-                                }
-                                (col as i64 - sh as i64).max(0) as u32
-                            };
-                            // (the combined source's column of an entry of the item's first line counts from the
-                            // line's start; kept from the item's start, as TypeSeg's are)
-                            let c0 = s.col0;
-                            let e: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>> = std::sync::Arc::new(
-                                s.ents
-                                    .iter()
-                                    .map(|(l, c, ty)| {
-                                        let sh = if *l == 1 { c0 } else { 0 };
-                                        (*l, col_of((*l as i64 + off) as u32, c + sh + 1).saturating_sub(1 + sh), ty.clone())
-                                    })
-                                    .collect(),
-                            );
-                            fixed.insert(s.root.clone(), (s.ents.clone(), fixes, e.clone()));
-                            e
-                        }
-                    };
-                }
                 s.off += d;
                 s.start = (s.start as i64 + d) as u32;
                 s.end = (s.end as i64 + d) as u32;
@@ -5511,7 +5889,6 @@ impl Session {
                     _ => t.push((f.to_string(), vec![s])),
                 }
             }
-            fixed.retain(|r, _| seen.contains(r));
             self.ws_table.push((name.clone(), t));
             let rec = std::mem::take(&mut self.rec);
             self.ws_types.insert(name.clone(), rec);
@@ -5539,9 +5916,13 @@ impl Session {
         let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
         let op = out_dir.join(format!("{}.o", c.name).as_str());
         let cp = out_dir.join(format!("{}.cache", c.name).as_str());
-        if !self.opts.no_cache {
-            self.disk = crate::build_cache::BuildCache::open(cp.as_path());
-        }
+        // An immutable registry library with no editable dependencies is
+        // reused as a whole object. Keep its normal fingerprints, dependency
+        // interface and analysis cache. An attached proc macro contributes
+        // its expansion here, not an editable Rust body.
+        let whole_object = !self.opts.no_cache && c.shared && c.lib && !c.test
+            && deps.iter().all(|&j| crates[j].shared || crates[j].proc_macro.is_some());
+        let cache_edits = !self.opts.no_cache && !whole_object;
         let mut r = BuildReport::default();
         // (the dependency bodies the last build reached none of are left out (session/bodies.rs). If one was needed,
         // or an error is not in the crate's own lines, the crate is built again with every body: an error comes from
@@ -5569,13 +5950,46 @@ impl Session {
             .then(|| out_dir.join(format!("{}.build-error", c.name)));
         let mut diag = diag_path.as_deref().and_then(failed_literal::Previous::read);
         let mut verify = None;
-        if !self.opts.no_cache && diag.is_none() {
-            self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+        let workspace = !self.opts.opt && stable_binary(c, deps, &self.opts) && !self.opts.test && !c.cap_lints && diag.is_none()
+            && std::env::var_os("ZUSTC_NO_STAMP").is_none()
+            && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none()
+            && std::env::var_os("ZUSTC_NO_WORKSPACE_IMAGE").is_none();
+        let path = op.with_extension("wimage");
+        let mut pending = image::Pending::default();
+        // A workspace image contains its own analysis and machine code.
+        // Avoid opening the normal caches unless the image misses.
+        if !workspace && !self.opts.no_cache {
+            self.disk = crate::build_cache::BuildCache::open(cp.as_path());
+            if cache_edits && diag.is_none() {
+                self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+            }
         }
+        let mut key = 0;
         let (a, obj) = loop {
             // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
             let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
             let src = self.ws_source(out_dir, crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
+            if workspace {
+                key = image::workspace_key(self, c);
+                if let Some(rebuilt) = image::object_at(self, &src, &path, key, true) {
+                    let obj = rebuilt.bytes;
+                    if let Some((table, gap)) = rebuilt.docs && let Some((own, own_map)) = &loaded[i] {
+                        docs::save_at(&op, own, own_map, &obj, table, Some(gap));
+                    }
+                    replace_workspace_object(&op, &obj)?;
+                    crate::fsw::write(&fp_path, fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
+                    self.drop_ctx();
+                    self.finish_writes();
+                    r.object_bytes = obj.len();
+                    r.fns_compiled = rebuilt.compiled;
+                    r.fns_hit = rebuilt.hits;
+                    r.items_parsed = 1;
+                    if self.opts.time { eprintln!("  {:<12} recompiled edited function from workspace image", c.name); }
+                    return Ok((r, true, now_ns() - t1));
+                }
+                self.disk = crate::build_cache::BuildCache::open(cp.as_path());
+                self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+            }
             if let Some(prior) = diag.take() {
                 if let Some(error) = prior.error(&c.name, self, &src) {
                     if self.opts.time { eprintln!("  {:<12} reused literal type mismatch", c.name); }
@@ -5589,14 +6003,32 @@ impl Session {
             let dropped = self.ctx.bodies_dropped;
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
-                self.spec_path = (!self.opts.no_cache).then(|| out_dir.join(format!("{}.pspec", c.name).as_str()));
+                self.spec_path = cache_edits.then(|| out_dir.join(format!("{}.pspec", c.name).as_str()));
                 // (the codegen runs beside the full preparation that verifies a predicted one (analyze_then): of the
                 // analysis done again too, with the counts as they were before it)
                 let counts = (r.fns_hit, r.fns_compiled);
+                if whole_object {
+                    // Keep the same split by dependency as a workspace analysis
+                    // with a preparation record, without serializing the parts.
+                    self.sel.deps = Default::default();
+                    self.sel.deps.compiler = self.cid;
+                    self.sel.deps.on = true;
+                }
                 let (a, obj) = self.analyze_then(&src, |s, a| {
                     (r.fns_hit, r.fns_compiled) = counts;
-                    s.compile_object(a, &src, &mut r, None, None)
+                    // Siblings still use the machine code in memory, even on
+                    // a clean build. Only persist entries used by analysis
+                    // for immutable libraries so a later check can read them.
+                    let analysis_keys = whole_object.then(|| std::mem::take(&mut s.used));
+                    let obj = s.compile_object(a, &src, &mut r, None, workspace.then_some(&mut pending));
+                    if let Some(keys) = analysis_keys {
+                        s.used = keys;
+                    }
+                    obj
                 });
+                if whole_object {
+                    self.sel.deps = Default::default();
+                }
                 let a = a.map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
                     ((bodies::err_line(&e), None), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src)))
@@ -5644,6 +6076,7 @@ impl Session {
                 }
             }
         };
+        if workspace { pending.write_at(path, key, &op, Some(self)); }
         self.save_blanket_scopes(&a);
         r.items_parsed = a.n_parsed;
         if !self.opts.no_cache && !self.opts.opt && !c.lib && !c.shared && !c.test && !self.opts.test && let Some(&table) = a.doc_table.get()
@@ -5652,13 +6085,17 @@ impl Session {
         }
         if !self.opts.no_cache && !a.inl.messages.is_empty() {
             let slots = a.inl.message_offsets.lock().unwrap();
-            messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, message_input, &slots, &obj);
+            let own = &loaded[i].as_ref().unwrap().0;
+            if self.opts.opt {
+                messages::save_formats(&op, fp, own, &a.inl.messages, &slots, &obj);
+            } else {
+                messages::save(&op, fp, own, message_input, &slots, &obj);
+            }
         }
         self.drop_later(a);
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
             self.save_cache_keep(cp.as_path())?;
-            crate::fsw::write(fp_path.as_path(), fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
             if let (Some(mut rec), Some(old)) = (self.ctx.body_record.take(), &record) {
                 rec.settle(old, &needed);
                 rec.write(bp.as_path());
@@ -5669,10 +6106,12 @@ impl Session {
             let _ = std::fs::remove_file(fp_path.as_path());
             let _ = std::fs::remove_file(out_dir.join(format!("{}.fp2", c.name).as_str()));
         }
-        let mut changed = false;
-        if !std::fs::read(op.as_path()).is_ok_and(|old| old == obj) {
-            crate::fsw::write(op.as_path(), &obj).map_err(|e| format!("{}: {e}", op.display()))?;
-            changed = true;
+        let changed = !std::fs::read(&op).is_ok_and(|old| old == obj);
+        if changed {
+            replace_workspace_object(&op, &obj)?;
+        }
+        if !self.opts.no_cache {
+            crate::fsw::write(&fp_path, fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
         }
         self.drop_ctx();
         self.finish_writes();
@@ -5766,27 +6205,26 @@ impl Session {
         if !single_threaded() {
             return self.build_workspace_tracking_errors(crates, out_dir, failed);
         }
-        struct Reap(i32);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                if self.0 > 0 { wait_child(self.0); }
-            }
-        }
-
         let pid = fork_counted();
         if pid == 0 {
             let _exit = ChildExit;
             let mut seed = Session::new(options);
             let result = seed.build_workspace(libraries, seed_dir);
             seed.finish();
+            // Even a successful build can lack a stamp if a source file
+            // appears newer than the start of the build. Keep the completed
+            // libraries available for individual fingerprint checks.
+            if result.is_ok() && !seed_dir.join(WS_STAMP).is_file() {
+                let _ = std::fs::write(seed_dir.join(WS_SEED), []);
+            }
             // SAFETY: as in build_workspace's own workers, do not run
             // destructors for the calling process or release its locks.
             unsafe { c_exit(if result.is_ok() { 0 } else { 1 }) }
         }
         // Also join the child on error or unwind, before releasing the
         // profile lock. If fork failed the ordinary build does all the work.
-        let _reap = Reap(pid);
-        self.build_workspace_tracking_errors(crates, out_dir, failed)
+        let seed = WorkspaceSeed { pid, jobs: options.jobs };
+        self.build_workspace_tracking_seed(crates, out_dir, failed, Some(seed))
     }
 
     /// Builds a workspace: makes a .o per crate in out_dir (not written if unchanged),
@@ -5799,7 +6237,14 @@ impl Session {
     /// fails. In that case the caller can reuse the fallback decision
     /// while the inputs to the failed compilation are unchanged.
     pub fn build_workspace_tracking_errors(
-        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path, mut failed: Option<&mut Option<WorkspaceInputs>>,
+        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path, failed: Option<&mut Option<WorkspaceInputs>>,
+    ) -> R<WsReport> {
+        self.build_workspace_tracking_seed(crates, out_dir, failed, None)
+    }
+
+    fn build_workspace_tracking_seed(
+        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path,
+        mut failed: Option<&mut Option<WorkspaceInputs>>, seed: Option<WorkspaceSeed>,
     ) -> R<WsReport> {
         if let Some(out) = failed.as_deref_mut() { *out = None; }
         // (wasm32: a crate's object is the parts of the module (write_parts); a bin's "link" writes the module from its
@@ -5809,7 +6254,7 @@ impl Session {
             self.opts.module_writer = Some(write_parts);
         }
         let previous_ctx = std::mem::take(&mut self.ctx);
-        let r = self.build_workspace_in(crates, out_dir, module_writer, failed);
+        let r = self.build_workspace_in(crates, out_dir, module_writer, failed, seed);
         self.opts.module_writer = module_writer;
         // (the crate's context a failed build left: freed aside, or by the exit (drop_later), not before its error is
         // shown)
@@ -5851,7 +6296,10 @@ impl Session {
         std::mem::take(&mut self.ws_table)
     }
 
-    fn build_workspace_in(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path, module_writer: Option<ModuleWriter>, failure_inputs: Option<&mut Option<WorkspaceInputs>>) -> R<WsReport> {
+    fn build_workspace_in(
+        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path, module_writer: Option<ModuleWriter>,
+        failure_inputs: Option<&mut Option<WorkspaceInputs>>, mut seed: Option<WorkspaceSeed>,
+    ) -> R<WsReport> {
         let t0 = now_ns();
         // (a test crate is configured with `test`: in its fingerprint too)
         let with_test: Vec<CrateSpec>;
@@ -5870,7 +6318,8 @@ impl Session {
         } else {
             crates
         };
-        let order = topo(crates)?;
+        let indices = crate_indices(crates);
+        let order = topo(crates, &indices)?;
         mkdir_all(out_dir)?;
         // (a check (check_workspace): a crate whose source cannot be read, or expanded, has that error, and the
         // crates that use it are not checked; the others are)
@@ -5879,13 +6328,42 @@ impl Session {
         // after a build that ended well, and not for a check or an editor's unsaved texts)
         let wasm = module_writer.is_some();
         let stamped = !self.opts.no_cache && !checking && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        let checked_before = checking && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        if checked_before && !wasm && self.ws_diags.as_ref().is_some_and(Vec::is_empty)
+            && let Some(checks) = self.checked_workspace(crates, &order, out_dir)
+        {
+            self.ws_diags = Some(checks);
+            return Ok(WsReport::default());
+        }
+        // Only write the extra keys for workspaces with an existing check.
+        let keep_check_inputs = stamped && !wasm && !self.record_types && order.first().is_some_and(|&i|
+            out_dir.join(format!("{}.chk", crates[i].name)).is_file());
+        let mut check_fps = keep_check_inputs.then(|| vec![String::new(); crates.len()]);
         // (transitive dependencies: in dependency order)
+        // Do no work on stamp hits. Bound the index to 2 MiB and retain
+        // the linear-space walk for very large workspaces.
+        let reach = std::cell::OnceCell::new();
         let all_deps = |i: usize| -> Vec<usize> {
+            match crates[i].deps.as_slice() {
+                [] => return Vec::new(),
+                // A single edge to a leaf is already in topological order.
+                // In particular, a library and its binary need no index.
+                [d] => {
+                    let j = indices[d.as_str()];
+                    if crates[j].deps.is_empty() {
+                        return vec![j];
+                    }
+                }
+                _ => {}
+            }
+            if crates.len() <= 4096 {
+                return reach.get_or_init(|| WorkspaceReach::new(crates, &indices, &order)).ordered(i, &order);
+            }
             let mut seen = vec![false; crates.len()];
             let mut st: Vec<usize> = vec![i];
             while let Some(k) = st.pop() {
                 for d in &crates[k].deps {
-                    if let Some(j) = crates.iter().position(|c| &c.name == d) {
+                    if let Some(&j) = indices.get(d.as_str()) {
                         if !seen[j] {
                             seen[j] = true;
                             st.push(j);
@@ -6139,8 +6617,7 @@ impl Session {
         // Stale crates: (index, fingerprint)
         let mut stale: Vec<(usize, String)> = vec![];
         let mut replayed = FxMap::default();
-        let checked_before = checking && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty();
-        let mut check_context = vec![None; if checked_before { crates.len() } else { 0 }];
+        let mut check_context = vec![None; if checked_before || keep_check_inputs { crates.len() } else { 0 }];
         let mut discarded_keys = vec![None; check_context.len()];
         for &i in &order {
             let c = &crates[i];
@@ -6214,8 +6691,9 @@ impl Session {
                 h.add(&text_key);
                 key_hex(h.finish())
             };
-            if checked_before && !c.shared && !c.test && c.proc_macro.is_none()
+            if (checked_before || keep_check_inputs) && !c.shared && !c.test && c.proc_macro.is_none()
                 && std::env::var_os("ZUSTC_NO_DISCARDED_CACHE").is_none()
+                && (checking || out_dir.join(format!("{}.check-discarded", c.name)).is_file())
             {
                 let mut ctx = h.clone();
                 ctx.add(&self.opts.target.id());
@@ -6228,6 +6706,15 @@ impl Session {
                 check_context[i] = Some(ctx.finish());
             }
             let fp = fingerprint(text_keys[i]);
+            if let Some(fps) = &mut check_fps {
+                fps[i] = if alternate {
+                    let mut h = h.clone();
+                    h.add(&text_keys[i]);
+                    key_hex(h.finish())
+                } else {
+                    fp.clone()
+                };
+            }
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
             // Editors need type records and must still run the check.
@@ -6291,12 +6778,28 @@ impl Session {
                 rep.crates.push((c.name.clone(), BuildReport::default()));
                 continue;
             }
+            // Reuse saved revisions only within the same build context.
+            // If the context changed, consider only the same source.
             if alternate && let Some(old) = prior
-                && old.len() == fp.len() && old.ends_with(&key_hex(text_keys[i]))
-                && let Some(written) = previous_binary_object(&op, &old, &fp)?
+                && old.len() == fp.len()
+                && let edit = old.starts_with(&fp[..32])
+                && (if edit {
+                    // Both debug and release include the optimization
+                    // mode and backend in the context fingerprint.
+                    !self.opts.test && !c.test
+                        && loaded[i].as_ref().is_some_and(|(_, map)| !map.volatile)
+                        // A workspace image already keeps compiled code for
+                        // small edits. Avoid copying and hashing another
+                        // entire object on those incremental paths.
+                        && !op.with_extension("wimage").is_file()
+                } else {
+                    old.ends_with(&fp[32..])
+                })
+                && let Some(written) = previous_binary_object(&op, &old, &fp, edit, self.opts.opt)?
             {
                 if self.opts.time {
-                    eprintln!("  {:<12} fresh (previous dependency interface)", c.name);
+                    let why = if edit { "source" } else { "dependency interface" };
+                    eprintln!("  {:<12} fresh (previous {why})", c.name);
                 }
                 changed[i] = written;
                 if written {
@@ -6601,9 +7104,10 @@ impl Session {
                 }
                 if !builtin_reexports.is_empty() || expand_lines {
                     kh.add(&map.segs);
-                    // An include's call can move the physical lines without changing the text after loading.
                     if expand_lines {
-                        rk.add(&map.segs);
+                        // Includes can move physical lines independently of edits to the
+                        // loaded text. Require an exact segment key for either such input.
+                        rk.add(&map.included.is_empty());
                     } else {
                         rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
                     }
@@ -6663,7 +7167,12 @@ impl Session {
                 let pkey = key_hex(kh.finish());
                 // (the key of all but the text: a local crate's last text and expansion are for its next edit's (splice_expansion))
                 rk.add("splice");
-                let rkey = key_hex(rk.finish());
+                let splice_key = |segs: &[(u32, u32, u32)]| {
+                    let mut key = rk.clone();
+                    if expand_lines { key.add(segs); }
+                    key_hex(key.finish())
+                };
+                let rkey = splice_key(&map.segs);
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
@@ -6797,19 +7306,29 @@ impl Session {
                     let (exports_len, body) = rest.split_once('\n')?;
                     let (own_len, exports_len) = (own_len.parse::<usize>().ok()?, exports_len.parse::<usize>().ok()?);
                     let exports_start = body.len().checked_sub(exports_len)?;
-                    if rk != rkey || pk != k || own_len > exports_start || !body.is_char_boundary(own_len) || !body.is_char_boundary(exports_start) {
+                    let check_shift = rk != rkey && expand_lines && map.included.is_empty() && before.len() < text.len();
+                    if (rk != rkey && !check_shift) || pk != k || own_len > exports_start || !body.is_char_boundary(own_len) || !body.is_char_boundary(exports_start) {
                         if std::env::var_os("ZUSTC_SPLICE_LOG").is_some() {
                             eprintln!("splice {}: keys (rest {}, last {})", crates[i].name, rk == rkey, pk == k);
                         }
                         return None;
                     }
-                    if !crates[i].lib && !crates[i].test && pms.is_empty() && own_spans.is_none() && exports_len == 0
+                    if !check_shift && !crates[i].lib && !crates[i].test && pms.is_empty() && own_spans.is_none() && exports_len == 0
                         && std::env::var_os("ZUSTC_NO_SPLICE").is_none()
                         && let Some(own) = messages::splice_print(before, &text, &body[..own_len], &dd)
                     {
                         return Some((own, String::new(), None));
                     }
                     let edit = crate::macros::splice_expansion(before, &text, &body[..own_len], &dd, keep_lines, !pms.is_empty())?;
+                    if check_shift {
+                        // splice_expansion checked that no macro after the insertion
+                        // in this file can observe a moved line. Verify the previous
+                        // map and the entire remaining key with just this shift undone.
+                        let [e] = &edit.edits[..] else { return None };
+                        if e.old_len != 0 || e.lines != 1 || rk != splice_key(&before_inserted_line(&map.segs, e.line)?) {
+                            return None;
+                        }
+                    }
                     // (a proc macro's output, as when it expanded here: the hoisting looks for its marked lines)
                     if !pms.is_empty() && edit.text.contains(crate::lexer::PM_MARK) {
                         crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6883,20 +7402,28 @@ impl Session {
                         (crate::pm::ItemCache::load(&mut pms, &path, &key_hex(context.finish())), path)
                     });
                     if ahead.is_none() && pms.is_empty()
-                        && queue.start(i, &pkey, &full, &cfg, &crates[i].name, &spans)
+                        && queue.start(i, &pkey, &full, &cfg, crate_module, &spans)
                     {
                         continue;
                     }
                     let (expanded, has_exports) = if let Some(done) = ahead.filter(|x| pms.is_empty() && x.reusable(&pkey)) {
-                        done.finish(&full, &cfg, &crates[i].name, &mut spans, &mut generated_exports)
+                        done.finish(&full, &cfg, &crates[i], &mut spans, &mut generated_exports)
                     } else {
-                        let result = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports);
+                        let arms = (can_splice && splice_check.is_none() && dd.len() >= 4096
+                            && std::env::var_os("ZUSTC_NO_ARM_CACHE").is_none())
+                            .then(|| crate::macros::ArmCache::new(out_dir.join(format!("{}.arms", crates[i].name)), self.cid));
+                        let result = crate::macros::expand_workspace_cached(
+                            &full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports, arms.as_ref(),
+                        );
+                        if result.is_ok() && let Some(arms) = arms {
+                            arms.save();
+                        }
                         (result, crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()))
                     };
                     let expanded = expanded.and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
-                                if let Some(k) = result.find(marker) {
+                                if let Some(k) = memchr::memmem::find(result.as_bytes(), marker.as_bytes()) {
                                     result.truncate(k);
                                 }
                                 result
@@ -7015,7 +7542,9 @@ impl Session {
             for i in (0..crates.len()).filter(|&i| compiled[i]) {
                 let Some((own, _)) = own_v[i].as_mut() else { continue };
                 if crates[i].cap_lints {
-                    if let Some(capped) = super::cap_lint_levels(own) {
+                    // Keep the rewritten source for an uncapped downstream
+                    // crate, but avoid walking every byte without a lint level.
+                    if may_deny_lint(own) && let Some(capped) = super::cap_lint_levels(own) {
                         *own = capped;
                     }
                 } else if let Some((text, _)) = &loaded[i]
@@ -7035,7 +7564,7 @@ impl Session {
             // An explicitly typed integer in a discarded runtime call cannot
             // affect checking. Match the complete loaded and expanded source
             // around the changed digits, including the dependency context.
-            if checked_before {
+            if checked_before || keep_check_inputs {
                 stale.retain(|(i, fp)| {
                     let i = *i;
                     let (Some(context), Some((src, raw)), Some((expanded, map))) =
@@ -7054,6 +7583,7 @@ impl Session {
                     }
                     let Some(key) = discarded::key(h.finish(), src, expanded) else { return true };
                     discarded_keys[i] = Some(key);
+                    if !checking { return true; }
                     let name = &crates[i].name;
                     if std::fs::read(out_dir.join(format!("{name}.check-discarded"))).is_ok_and(|b| b == key.to_le_bytes()) {
                         let _ = crate::fsw::write(out_dir.join(format!("{name}.chk")), fp);
@@ -7170,8 +7700,8 @@ impl Session {
                 let (words, mut kept, extended) = match stored {
                     Some((words, kept)) if words.covers(&cur) => (words, Some(kept), false),
                     Some((mut words, previous)) if words.beyond(&cur) <= 256 => {
-                        let local = words.additions_are_local(&cur, |word| {
-                            if !previous.watch.is_empty() { return previous.excludes(word); }
+                        let local = words.additions_are_local(&cur, |word, mask| {
+                            if !previous.watch.is_empty() { return previous.excludes(word, mask); }
                             let find = memchr::memmem::Finder::new(word.as_bytes());
                             deps.iter().all(|&j| dep_v[j].as_ref().is_some_and(|(t, _)| find.find(t.as_bytes()).is_none()))
                         });
@@ -7259,10 +7789,12 @@ impl Session {
                     rep.crates.push((crates[i].name.clone(), BuildReport::default()));
                     continue;
                 }
-                if !self.opts.no_cache && !checking && !self.opts.opt && !wasm && !crates[i].lib
-                    && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024 && own.contains("print")
+                if !self.opts.no_cache && !checking && !wasm && !crates[i].lib
+                    && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024
+                    && own.contains(if self.opts.opt { "format" } else { "print" })
                     && messages::update(&op, own, &fp, Some(&fp2), |old| {
-                        self.precise_fp(&crates[i], old, own_map, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)
+                        let prior = messages::previous_map(old, own, own_map);
+                        self.precise_fp(&crates[i], old, &prior, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)
                     }).is_some()
                 {
                     if self.opts.time {
@@ -7465,12 +7997,31 @@ impl Session {
             // For short builds, let the second batch inherit the entire first
             // batch's cache. With more work, refill slots as workers finish.
             // Keep result slots in their original order for diagnostics.
-            let refill = pipelined || stale.len() > par.saturating_mul(2);
-            let mut builds = 0..stale.len();
+            // A proc-macro crate here is just a stub. Its worker has
+            // already been built. Let the next crate use that slot as
+            // soon as the stub finishes, even in a short second batch.
+            let refill = pipelined || seed.is_some() || stale.len() > par.saturating_mul(2)
+                || stale.len() > par && stale.iter().any(|(i, _)| crates[*i].proc_macro.is_some());
+            // Only reorder a long host queue with all inputs ready.
+            // Keep the original indices for inherited caches, errors and linking.
+            let order = (seed.is_some() && !pipelined && stale.len() > par.saturating_mul(2)).then(|| {
+                host_build_order(stale.len(), |k| {
+                    let i = stale[k].0;
+                    let bytes = own_v[i].as_ref().map_or(0, |(src, _)| src.len());
+                    let items = reach_of[i].as_ref().map_or(0, |(full, _)| full.len());
+                    (bytes, items)
+                })
+            });
+            let mut builds = (0..stale.len()).map(|k| order.as_ref().map_or(k, |o| o[k]));
             let mut kids = Vec::new();
             let mut failed = None;
             loop {
-                while kids.len() < par && failed.is_none() {
+                // A host build can outlast the speculative target libraries.
+                // Borrow their jobs at the next refill, leaving the session's
+                // own limits and the result order unchanged.
+                let released = seed.as_mut().map_or(0, WorkspaceSeed::released);
+                let limit = par.saturating_add(released / inner);
+                while kids.len() < limit && failed.is_none() {
                     let job = if pipelined {
                         let Some(at) = ready.iter().position(|(_, deps)| deps.iter().all(|&j| !pending[j])) else { break };
                         ready.remove(at).0
@@ -7659,7 +8210,8 @@ impl Session {
             }
         }
         if stamped {
-            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
+            let check_inputs = check_fps.as_deref().map(|fps| (fps, discarded_keys.as_slice()));
+            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at, check_inputs);
         }
         self.drop_ctx();
         self.finish_writes();

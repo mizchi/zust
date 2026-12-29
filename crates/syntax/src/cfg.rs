@@ -216,6 +216,52 @@ pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
     i
 }
 
+/// A disabled generic parameter ends at its comma or just before the
+/// list's closing angle. In particular, a final parameter on an impl
+/// must not take the impl body with it.
+fn disabled_param_end(s: &[u8], toks: &[Tok], at: usize, first: usize) -> Option<usize> {
+    let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
+    if !matches!(t(at.checked_sub(1)?), b"<" | b",") {
+        return None;
+    }
+    // Confirm the enclosing declaration. Commas in arguments, fields
+    // and matches can also precede an attribute.
+    let (mut groups, mut angles) = (0usize, 0usize);
+    let open = (0..at).rev().find(|&k| {
+        if toks[k].0 != 1 { return false; }
+        match t(k) {
+            b")" | b"]" | b"}" => groups += 1,
+            b"(" | b"[" | b"{" if groups == 0 => return true,
+            b"(" | b"[" | b"{" => groups -= 1,
+            _ if groups > 0 => {}
+            b";" => return true,
+            b">" if k == 0 || t(k - 1) != b"-" => angles += 1,
+            b"<" if angles == 0 => return true,
+            b"<" => angles -= 1,
+            _ => {}
+        }
+        false
+    })?;
+    if t(open) != b"<" || !(open >= 1 && t(open - 1) == b"impl"
+        || open >= 2 && toks[open - 1].0 == 0 && matches!(t(open - 2), b"fn" | b"struct" | b"enum" | b"union" | b"trait" | b"type"))
+    {
+        return None;
+    }
+    let mut k = first;
+    while k < toks.len() {
+        match t(k) {
+            b"," => return Some(k),
+            b">" if k > first && t(k - 1) != b"-" => return Some(k - 1),
+            b"<" => k = angle_close(s, toks, k)?,
+            b"(" | b"[" | b"{" => k = matching(s, toks, k),
+            b";" | b")" | b"]" | b"}" => return None,
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
 /// The end of the "thing" after an attribute (the position of its last token). i is the first token of the target
 pub(crate) fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
@@ -687,7 +733,9 @@ fn strip_noting_inner(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &m
     let has_cfg = memchr::memmem::find(src.as_bytes(), b"cfg").is_some();
     if !may_strip_items(src, c, has_cfg) {
         if !has_cfg { return None; }
-        if memchr::memmem::find(src.as_bytes(), b"env").is_none() {
+        // Variables called cfg and env are common together. If neither
+        // starts a macro call, there is no reason to walk all the tokens.
+        if !crate::macros::may_use_env(src) {
             *env = Some(false);
             return None;
         }
@@ -811,8 +859,9 @@ fn may_configure(src: &str) -> bool {
     })
 }
 
-/// The first outer attribute of the attributes just before the one at i (`#[a] #[b] #[cfg(x)]`: `#[a]`'s byte offset)
-fn attrs_start(s: &[u8], toks: &[Tok], i: usize) -> usize {
+/// The byte offset including outer docs and the token index of the
+/// first consecutive outer attribute up to and including token i.
+fn attrs_start(s: &[u8], toks: &[Tok], i: usize) -> (usize, usize) {
     let t = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut j = i;
     while j >= 3 && toks[j - 1].0 == 1 && t(j - 1) == b"]" {
@@ -837,7 +886,7 @@ fn attrs_start(s: &[u8], toks: &[Tok], i: usize) -> usize {
         }
         j = o - 1;
     }
-    outer_docs_start(s, if j > 0 { toks[j - 1].2 } else { 0 }, toks[j].1)
+    (outer_docs_start(s, if j > 0 { toks[j - 1].2 } else { 0 }, toks[j].1), j)
 }
 
 /// Before the byte p (an item or its first attribute), the outer doc comments (`///`, `/** */`) between it and the
@@ -907,7 +956,8 @@ pub(crate) fn extern_crate_names(src: &[u8], toks: &[(u8, usize, usize)], start:
 /// where it names the crate otherwise or exports it (out of strip_toks's loop: its code is not the loop's)
 #[cold]
 #[inline(never)]
-fn extern_crate_as_use(s: &[u8], toks: &[(u8, usize, usize)], out: &mut [u8], i: usize, name: usize, alias: Option<usize>, e: usize) {
+fn extern_crate_as_use(s: &[u8], toks: &[(u8, usize, usize)], out: &mut [u8], i: usize, name: usize, alias: Option<usize>, e: usize,
+    blank: &mut impl FnMut(&mut [u8], usize, usize)) {
     let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, b)| &s[a..b]);
     blank(out, toks[i].1, toks[e].2);
     // A public crate remains available through its exporting module: a standard one, or a dependency
@@ -940,8 +990,19 @@ fn extern_crate_as_use(s: &[u8], toks: &[(u8, usize, usize)], out: &mut [u8], i:
 
 fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let shared = crate::lexer::tokenize_shared(s);
+    let toks = shared.as_slice();
     let mut out = s.to_vec();
+    let track = crate::lexer::tracks_tokens(s.len());
+    let mut edits = Vec::new();
+    // Replacements (including cfg! and extern crate) only write inside
+    // the ranges first blanked by this pass.
+    let mut blank = |out: &mut [u8], a: usize, b: usize| {
+        blank(out, a, b);
+        if track && a < b {
+            edits.push((a, b, b - a));
+        }
+    };
     let mut tuple_tails = Vec::new();
     let mut changed = false;
     let t = |k: usize| -> &[u8] {
@@ -965,14 +1026,35 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         }
         // `cfg!(p)` → `true` / `false`
         if ti == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
-            let close = matching(s, &toks, i + 2);
+            let close = matching(s, toks, i + 2);
+            // A path can name a different macro (e.g. rustversion::cfg!).
+            // Its tokens belong to that macro, including any nested cfg!.
+            let start = if i >= 2 && t(i - 2) == b":" && t(i - 1) == b":" {
+                if i < 3 || !matches!(t(i - 3), b"std" | b"core") {
+                    i = close + 1;
+                    continue;
+                }
+                if i >= 5 && t(i - 5) == b":" && t(i - 4) == b":" {
+                    if i >= 6 && toks[i - 6].0 == 0
+                        && (!crate::lexer::is_keyword(t(i - 6)) || matches!(t(i - 6), b"crate" | b"self" | b"super" | b"Self"))
+                    {
+                        i = close + 1;
+                        continue;
+                    }
+                    i - 5
+                } else {
+                    i - 3
+                }
+            } else {
+                i
+            };
             // (`cfg!(version(..))` is unstable: left for acg, which says so (E0658))
             if (i + 3..close).any(|k| t(k) == b"version" && t(k + 1) == b"(") {
                 i = close + 1;
                 continue;
             }
-            let (v, _) = eval(s, &toks, i + 3, c);
-            let (a, b) = (toks[i].1, toks[close].2);
+            let (v, _) = eval(s, toks, i + 3, c);
+            let (a, b) = (toks[start].1, toks[close].2);
             blank(&mut out, a, b);
             let w: &[u8] = if v { b"true" } else { b"false" };
             if b - a >= w.len() {
@@ -1006,7 +1088,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 None
             };
             if let Some(g) = g {
-                let end = matching(s, &toks, g);
+                let end = matching(s, toks, g);
                 // (`include!(concat!(env!("OUT_DIR"), ..))`, `env!($k)` in a macro_rules! body)
                 *env = *env || (end < toks.len() && crate::macros::may_use_env(&src[toks[g].1..toks[end].2]));
                 // (also in the arguments of a std macro that takes expressions: `println!(cfg_select! { .. })`)
@@ -1018,10 +1100,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         }
         // `extern crate x [as y];`
         if ti == b"extern" && t(i + 1) == b"crate"
-            && let Some((name, alias, e)) = extern_crate_names(s, &toks, i)
+            && let Some((name, alias, e)) = extern_crate_names(s, toks, i)
         {
             externs.push((toks[i].1, toks[e].2));
-            extern_crate_as_use(s, &toks, &mut out, i, name, alias, e);
+            extern_crate_as_use(s, toks, &mut out, i, name, alias, e, &mut blank);
             changed = true;
             i = e + 1;
             continue;
@@ -1033,7 +1115,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 toks[k].0 == 0 || matches!(t(k), b":" | b"{" | b"}" | b"," | b"*" | b"#")
             }).find(|&k| t(k) == b"#" && (t(k + 1) == b"[" || t(k + 1) == b"!" && t(k + 2) == b"["));
             if attr.is_some() {
-                let end = thing_end(s, &toks, i, i);
+                let end = thing_end(s, toks, i, i);
                 if let Some(record) = disabled.as_deref_mut() {
                     record(toks[i].1, toks[end].2);
                 }
@@ -1051,7 +1133,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             i += 1;
             continue;
         }
-        let rb = matching(s, &toks, lb);
+        let rb = matching(s, toks, lb);
         let name = t(lb + 1);
         let inactive_test = TRACK_TEST_ITEMS && !inner
             && (name == b"test" && rb == lb + 2
@@ -1074,13 +1156,13 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 }
             }
             scopes_at = i;
-            let head = item_head(s, &toks, rb + 1);
+            let head = item_head(s, toks, rb + 1);
             if module_scopes.last().copied().unwrap_or(true) && t(head) == b"fn" && toks.get(head + 1).is_some_and(|tok| tok.0 == 0) {
-                let e = thing_end(s, &toks, rb + 1, head);
+                let e = thing_end(s, toks, rb + 1, head);
                 if let Some(record) = disabled.as_deref_mut() {
                     record(toks[rb + 1].1, toks[e].2);
                 }
-                blank(&mut out, attrs_start(s, &toks, i), toks[e].2);
+                blank(&mut out, attrs_start(s, toks, i).0, toks[e].2);
                 changed = true;
                 i = e + 1;
                 continue;
@@ -1090,7 +1172,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             if !inner {
                 let mut target = rb + 1;
                 while t(target) == b"#" && t(target + 1) == b"[" {
-                    target = matching(s, &toks, target + 1) + 1;
+                    target = matching(s, toks, target + 1) + 1;
                 }
                 // Leave unattached attributes for the parser to diagnose.
                 if target == toks.len() || is_close(t(target)) {
@@ -1104,14 +1186,14 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                     continue;
                 }
             }
-            let pclose = matching(s, &toks, lb + 2);
-            let (mut v, after) = eval(s, &toks, lb + 3, c);
+            let pclose = matching(s, toks, lb + 2);
+            let (mut v, after) = eval(s, toks, lb + 3, c);
             changed = true;
             let attrs_end = if pclose > after && t(pclose - 1) == b"," { pclose - 1 } else { pclose };
             // (`#[cfg_attr(p, cfg(q))]` with p true is `#[cfg(q)]`)
             let mut name = name;
-            if name == b"cfg_attr" && v && t(after) == b"," && t(after + 1) == b"cfg" && t(after + 2) == b"(" && matching(s, &toks, after + 2) + 1 == attrs_end {
-                v = eval(s, &toks, after + 3, c).0;
+            if name == b"cfg_attr" && v && t(after) == b"," && t(after + 1) == b"cfg" && t(after + 2) == b"(" && matching(s, toks, after + 2) + 1 == attrs_end {
+                v = eval(s, toks, after + 3, c).0;
                 name = b"cfg";
             }
             if name == b"cfg_attr" {
@@ -1150,10 +1232,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                             }
                             start -= 1;
                         }
-                        let head = item_head(s, &toks, start);
+                        let head = item_head(s, toks, start);
                         // (`extern "C" {`: the head is the block itself)
                         let item = matches!(t(head), b"impl" | b"mod" | b"fn" | b"trait") || (head == opening && start < opening);
-                        if item && let end = matching(s, &toks, opening) && end < toks.len() {
+                        if item && let end = matching(s, toks, opening) && end < toks.len() {
                             blank(&mut out, toks[start].1, toks[end].2);
                             changed = true;
                             i = end + 1;
@@ -1172,8 +1254,14 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             } else {
                 // (with the attributes before it: `#[derive(Debug)] #[cfg(x)] struct A;` would leave the derive on the
                 // next item)
-                let head = item_head(s, &toks, rb + 1);
-                let e = thing_end(s, &toks, rb + 1, head);
+                let (start, at) = attrs_start(s, toks, i);
+                if let Some(end) = disabled_param_end(s, toks, at, rb + 1) {
+                    blank(&mut out, start, toks[end].2);
+                    i = end + 1;
+                    continue;
+                }
+                let head = item_head(s, toks, rb + 1);
+                let e = thing_end(s, toks, rb + 1, head);
                 if let Some(record) = disabled.as_deref_mut() {
                     let item = match t(head) {
                         b"fn" | b"struct" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" | b"macro_rules" => true,
@@ -1193,10 +1281,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 if i > 0 && t(i - 1) == b"(" && t(e) == b","
                     && (i < 2 || matches!(t(i - 2), b"=" | b"(" | b"[" | b"{" | b"," | b";" | b"return" | b"break" | b"=>"))
                 {
-                    let close = matching(s, &toks, i - 1);
+                    let close = matching(s, toks, i - 1);
                     if close < toks.len() && close > e { tuple_tails.push((e + 1, close)); }
                 }
-                blank(&mut out, attrs_start(s, &toks, i), toks[e.max(rb)].2);
+                blank(&mut out, start, toks[e.max(rb)].2);
                 i = e.max(rb) + 1;
             }
             continue;
@@ -1216,7 +1304,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             }
             if t(k) == b"," { one = false; break; }
             one = true;
-            if matches!(t(k), b"(" | b"[" | b"{") { k = matching(s, &toks, k); }
+            if matches!(t(k), b"(" | b"[" | b"{") { k = matching(s, toks, k); }
             k = k.saturating_add(1);
         }
         if one { commas.push(toks[close].1); }
@@ -1226,7 +1314,20 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         out.insert(at, b',');
         inserted(at, 1);
     }
-    if changed { String::from_utf8(out).ok() } else { None }
+    if !changed { return None; }
+    // Inserting tuple commas shifts offsets. Leave that uncommon case
+    // to a fresh tokenization. Adjacent attributes can overlap.
+    if !edits.is_empty() && out.len() == s.len() {
+        edits.sort_unstable();
+        edits.dedup_by(|next, prev| {
+            if next.0 > prev.1 { return false; }
+            prev.1 = prev.1.max(next.1);
+            prev.2 = prev.1 - prev.0;
+            true
+        });
+        crate::lexer::note_rewrite(s, &out, &edits);
+    }
+    String::from_utf8(out).ok()
 }
 
 fn record_disabled_error(src: &str, start: usize, end: usize, error: &mut Option<String>) {
@@ -1269,6 +1370,17 @@ mod tests {
         let o = strip(src, &c).unwrap_or_else(|| src.to_string());
         assert_eq!(o.len(), src.len());
         o.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn qualified_cfg_respects_the_macro_owner() {
+        for call in ["rustversion::cfg!(nightly)", "other :: cfg!{cfg!(all())}", "::other::cfg![x]", "lib::std::cfg!(test)", "self::core::cfg!(test)"] {
+            assert_eq!(run(call, &[]), call);
+        }
+        assert_eq!(run("return ::core::cfg!(all())", &[]), "return true");
+        for call in ["cfg!(all())", "std::cfg!(all())", "::core::cfg!(all())"] {
+            assert_eq!(run(call, &[]), "true");
+        }
     }
 
     #[test]
@@ -1448,6 +1560,33 @@ mod tests {
     }
 
     #[test]
+    fn blank_comments_preserves_literal_boundaries_and_offsets() {
+        // Compare against walking every byte, including raw prefixes
+        // which lit_end must reject when the r ends an identifier.
+        fn check(src: &str) {
+            let b = src.as_bytes();
+            let mut expected = b.to_vec();
+            let mut i = 0;
+            while i < b.len() {
+                if let Some(end) = super::lit_end(b, i) {
+                    if b[i] == b'/' {
+                        expected[i..end].fill(b' ');
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            assert_eq!(super::blank_comments(src).as_bytes(), expected, "{src:?}");
+        }
+        for left in ["", "r", "br", "cr", "for", "r##", "br##", "cr##", "'a", "'é'", "'/'", "'\"'", "r#ident"] {
+            for right in ["", "\"a\\\"/* t */\"", "\"a\"//x\"##", "\"a\"/*t*/\"##", "/*x/*y*/z*/", "// é\n", "\"", "/"] {
+                check(&format!("{left}{right} /* comment */ \"//\" // last\nx"));
+            }
+        }
+    }
+
+    #[test]
     fn outer_docs_are_comments_only() {
         fn start(src: &str) -> &str {
             let p = src.find("#[").unwrap();
@@ -1541,6 +1680,10 @@ mod tests {
         assert_eq!(env("#[cfg(x)] fn f() {} include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));"), Some(true));
         assert_eq!(env("#[cfg(x)] fn f() {} const S: &str = \"env!(A)\"; use std::env;"), Some(false));
         assert_eq!(env("fn f() {}"), None);
+        assert_eq!(env("fn f(cfg: usize, env: usize) { let _ = (cfg, env); }"), Some(false));
+        assert_eq!(env("fn f(cfg: usize) { env /* a /* b */ c */ !(\"A\"); }"), Some(true));
+        assert_eq!(env("fn f(cfg: usize) { option_env // a\n ! (\"A\"); }"), Some(true));
+        assert_eq!(env("fn f(cfg: usize) { wrap!(env /* a /* b */ c */ !(\"A\")); }"), Some(true));
         // (the attributes before a false `#[cfg]` go with its item, not on to the next one)
         assert_eq!(run("#[derive(Debug)] #[cfg(test)] struct A; struct B;", &[]), "struct B;");
         assert_eq!(run("#[inline] fn a() {} #[pm::traced]\n#[cfg(any())] fn h() {} fn b() {}", &[]), "#[inline] fn a() {} fn b() {}");
@@ -1687,28 +1830,36 @@ pub fn lit_end(b: &[u8], i: usize) -> Option<usize> {
 
 /// A text with its comments as spaces (comments are whitespace, `all(/* note */)`); literals are kept as written
 pub fn blank_comments(v: &str) -> std::borrow::Cow<'_, str> {
-    if !v.contains("//") && !v.contains("/*") {
-        return std::borrow::Cow::Borrowed(v);
-    }
     let b = v.as_bytes();
-    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-    while i < b.len() {
-        match lit_end(b, i) {
-            Some(e) if b[i] == b'/' => {
-                out.extend(std::iter::repeat_n(b' ', e - i));
-                i = e;
+    let mut i = 0;
+    let mut out = None;
+    // Only a slash or quote can begin a comment or literal. For a raw
+    // string, give lit_end the r and hashes just before the opening quote.
+    while let Some(n) = memchr::memchr3(b'/', b'"', b'\'', &b[i..]) {
+        let at = i + n;
+        if b[at] == b'"' {
+            let mut r = at;
+            while r > i && b[r - 1] == b'#' {
+                r -= 1;
             }
-            Some(e) => {
-                out.extend_from_slice(&b[i..e]);
-                i = e;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
+            if r > i && b[r - 1] == b'r' && let Some(end) = lit_end(b, r - 1) {
+                i = end;
+                continue;
             }
         }
+        if let Some(end) = lit_end(b, at) {
+            if b[at] == b'/' {
+                out.get_or_insert_with(|| b.to_vec())[at..end].fill(b' ');
+            }
+            i = end;
+        } else {
+            i = at + 1;
+        }
     }
-    std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| v.to_string()))
+    match out {
+        None => std::borrow::Cow::Borrowed(v),
+        Some(bytes) => std::borrow::Cow::Owned(String::from_utf8(bytes).unwrap_or_else(|_| v.to_string())),
+    }
 }
 
 /// The value of a string literal as an attribute takes it (see `str_lit`), with a plain string's escapes decoded:
@@ -2066,7 +2217,7 @@ pub fn cfg_check(p: &str) -> Result<(), String> {
 }
 
 /// Past the whitespace and comments at `k` (comments are whitespace: `cfg /* note */ !(unix)`)
-fn skip_trivia(b: &[u8], mut k: usize) -> usize {
+pub(crate) fn skip_trivia(b: &[u8], mut k: usize) -> usize {
     while k < b.len() {
         if b[k].is_ascii_whitespace() {
             k += 1;

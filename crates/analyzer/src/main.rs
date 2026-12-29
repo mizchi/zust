@@ -3,7 +3,7 @@
 // Use the same allocator as zago for indexing and repeated navigation.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: zago::allocator::Allocator = zago::allocator::Allocator;
 
 // The server indexes many files in short-lived jobs. Return unused
 // pages promptly between jobs instead of keeping each thread's peak.

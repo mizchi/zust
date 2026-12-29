@@ -33,6 +33,117 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn constructor_addresses_are_local_to_each_workspace_library() {
+    let dir = std::env::temp_dir().join(format!("zust_ctor_workspace_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace"), "lib a a.rs\nlib b b.rs\nbin app app.rs a b\n").unwrap();
+    let src = r#"pub struct Pair(pub u32);
+pub fn call(n: u32) -> u32 {
+    let f: fn(u32) -> Pair = Pair;
+    let p = Pair as *const ();
+    assert!(f as *const () == p);
+    f(n).0
+}
+"#;
+    for file in ["a.rs", "b.rs"] { std::fs::write(dir.join(file), src).unwrap(); }
+    std::fs::write(dir.join("app.rs"), r#"fn main() { println!("{} {}", a::call(7), b::call(9)); }"#).unwrap();
+    for _ in 0..2 {
+        let output = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "workspace", "-o", "target"]).current_dir(&dir).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(run(&dir.join("target/app"), &dir, 0), ("7 9\n".to_owned(), String::new(), Some(0)));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_dependency_crate_name_does_not_rename_local_types() {
+    let dir = std::env::temp_dir().join(format!("zust_type_name_workspace_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace"), "lib other dep.rs\nbin app app.rs other\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "#![crate_name=\"other\"]\npub fn number() -> u32 { 5 }\n").unwrap();
+    for (attr, name) in [("", "app"), ("#![crate_name=\"renamed\"]", "renamed"), ("", "app")] {
+        let src = format!("{attr}\nstruct Flag;\nfn main() {{ println!(\"{{}} {{}}\", other::number(), std::any::type_name::<Flag>()); }}\n");
+        std::fs::write(dir.join("app.rs"), src).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "workspace", "-o", "target"]).current_dir(&dir).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(run(&dir.join("target/app"), &dir, 0), (format!("5 {name}::Flag\n"), String::new(), Some(0)));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn adding_a_line_before_another_file_preserves_the_files_line_numbers() {
+    let dir = std::env::temp_dir().join(format!("zustc_splice_lines_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace"), "bin app app.rs\n").unwrap();
+    std::fs::write(dir.join("helper.rs"), "\npub fn here() -> u32 { line!() }\n").unwrap();
+    std::fs::write(dir.join("more.rs"), "pub fn add() -> u32 { 1 }\n").unwrap();
+    for tail in ["", "fn local() -> u32 { line!() }\n", "include!(\"more.rs\");\nfn local() -> u32 { line!() }\n"] {
+        for (count, added) in [(0, false), (1, true), (2, true), (1, false)] {
+            let insert = "    let _ = 7u32;\n".repeat(count);
+            let value = if tail.is_empty() { "value" } else { "local()" };
+            let source = format!("fn main() {{\n{insert}    let value = helper::here();\n    println!(\"{{}} {{}}\", value, {value});\n}}\nmod helper;\n{tail}");
+            std::fs::write(dir.join("app.rs"), &source).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_zustc"))
+                .args(["build", "workspace", "-o", "target"]).current_dir(&dir)
+                .env("ZUSTC_SPLICE_VERIFY", "1").env("ZUSTC_SPLICE_LOG", "1")
+                .env_remove("ZUSTC_NO_SPLICE").output().unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            let spliced = log.lines().any(|l| l.starts_with("splice app:") && l.ends_with("spliced true"));
+            assert_eq!(spliced, tail.is_empty() && added, "{log}");
+            let line = source.split_once("line!()").map_or(2, |(before, _)| before.lines().count());
+            assert_eq!(run(&dir.join("target/app"), &dir, 0), (format!("2 {line}\n"), String::new(), Some(0)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generic_formatter_uses_its_defining_crates_imports() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_fmt_scopes_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fmtdep.rs"), r#"
+use std::fmt;
+pub struct Flag<T>(pub bool, pub T);
+impl<T> Flag<T> {
+    fn value(&self) -> bool { self.0 }
+}
+impl<T> fmt::Display for Flag<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value().fmt(f)
+    }
+}
+"#).unwrap();
+    std::fs::write(dir.join("ext.rs"), r#"
+pub trait Fragment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+}
+impl Fragment for bool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("extension")
+    }
+}
+"#).unwrap();
+    // Neither import extends into the formatter instantiated by this crate.
+    std::fs::write(dir.join("app.rs"), r#"
+use std::fmt::Debug;
+use ext::Fragment;
+fn main() { println!("{}", fmtdep::Flag(true, 0)); }
+"#).unwrap();
+    let spec = dir.join("workspace.txt");
+    std::fs::write(&spec, "lib fmtdep fmtdep.rs\nlib ext ext.rs\nbin app app.rs fmtdep ext\n").unwrap();
+    let crates = read_workspace(&spec).unwrap();
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    session.build_workspace(&crates, &dir.join("target")).unwrap();
+    assert_eq!(run(&dir.join("target/app"), &dir, 0), ("true\n".into(), String::new(), Some(0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn field_check_records_require_complete_renames_and_prior_success() {
     use zustc::session::{Options, Session, read_workspace};
     let dir = std::env::temp_dir().join(format!("zustc_field_changes_{}", std::process::id()));
@@ -195,6 +306,16 @@ policy!(#[policy(deny(rule))] POLICY);
     assert!(check.iter().all(|crate_check| crate_check.errors.is_empty()), "{check:?}");
     session.build_workspace(&crates, &target).unwrap();
     assert_eq!(run(&target.join("app"), &dir, 0).0, "3 #[deny(unused)] true deny\n");
+
+    // Both libraries now have wholly capped dependency graphs. The
+    // same session must still enforce the application's own lint level.
+    let mut crates = crates;
+    crates[0].cap_lints = true;
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "3 #[deny(unused)] true deny\n");
+    std::fs::write(dir.join("app.rs"), "#![deny(unused_parens)]\nfn main() { let x = (1); }\n").unwrap();
+    let error = session.build_workspace(&crates, &target).unwrap_err();
+    assert!(error.contains("app.rs:2:") && error.contains("unnecessary parentheses around assigned value"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -305,6 +426,55 @@ fn dependency_deny_warnings_does_not_deny_consumer_imports() {
     std::fs::write(&app, format!("#![deny(unused_imports)]\n{body}")).unwrap();
     let check = session.check_workspace(&crates, &target, vec![]).unwrap();
     assert!(check[1].errors.iter().any(|error| error.contains("app.rs:2:1: unused import: `std::cmp::Ordering`")), "{check:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn registry_objects_follow_features_and_keep_editable_dependency_caches() {
+    use zustc::session::{read_workspace, Options, Session};
+    let dir = std::env::temp_dir().join(format!("zustc_registry_edits_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target");
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib fixed fixed.rs\nlib local local.rs\nlib bridge bridge.rs local\nbin app app.rs fixed bridge\n").unwrap();
+    std::fs::write(dir.join("fixed.rs"), r#"
+#[cfg(feature = "extra")]
+pub fn value() -> i32 { 10 }
+#[cfg(not(feature = "extra"))]
+pub fn value() -> i32 { 1 }
+"#).unwrap();
+    let local = dir.join("local.rs");
+    std::fs::write(&local, "pub fn value() -> i32 { 2 }\n").unwrap();
+    std::fs::write(dir.join("bridge.rs"), "pub fn pass() -> i32 { local::value() }\n").unwrap();
+    std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{}\", fixed::value() + bridge::pass()); }\n").unwrap();
+    let mut crates = read_workspace(&ws).unwrap();
+    for c in &mut crates {
+        c.shared = matches!(c.name.as_str(), "fixed" | "bridge");
+        // A lint cap alone does not make a local dependency immutable.
+        c.cap_lints = c.name == "local";
+    }
+    let build = |crates: &[_], expected: &str| {
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        let report = session.build_workspace(crates, &target).unwrap();
+        assert_eq!(run(&target.join("app"), &dir, 0).0, expected);
+        report
+    };
+    build(&crates, "3\n");
+    assert!(target.join("fixed.o").is_file());
+    assert!(target.join("fixed.fp").is_file());
+    for suffix in ["pspec", "prog", "front-deps", "sum-keys"] {
+        assert!(!target.join(format!("fixed.{suffix}")).exists(), "{suffix}");
+    }
+    assert!(target.join("bridge.pspec").is_file());
+    assert!(target.join("local.pspec").is_file());
+    let fresh = build(&crates, "3\n");
+    assert_eq!(fresh.objects_written, 0);
+    assert_eq!(fresh.linked, 0);
+    crates[0].features.push("extra".to_owned());
+    build(&crates, "12\n");
+    std::fs::write(&local, "pub fn value() -> i32 { 7 }\n").unwrap();
+    build(&crates, "17\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -674,6 +844,47 @@ fn main() {
     );
     assert_eq!(actual, expected);
     assert_eq!(actual, "Some(3)\n");
+}
+
+#[test]
+fn a_renamed_trait_reexport_is_visible_only_at_its_imports() {
+    use zustc::session::{read_workspace, Options, Session};
+    let dir = std::env::temp_dir().join(format!("zustc_trait_reexport_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib detail detail.rs edition=2021\nlib facade facade.rs detail edition=2021\nbin app app.rs facade edition=2021\n").unwrap();
+    std::fs::write(dir.join("detail.rs"), r#"
+pub trait Explain<T> { fn explain(self, msg: &str) -> T; }
+impl<T> Explain<T> for Option<T> {
+    fn explain(self, msg: &str) -> T { self.expect(msg) }
+}
+"#).unwrap();
+    std::fs::write(dir.join("facade.rs"), r#"
+mod api { pub use detail::{Explain as Hint}; }
+pub use api::*;
+"#).unwrap();
+    let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+    let out = dir.join("target");
+    let mut build = |import: &str| {
+        let main = r#"fn main() { println!("{}", Some(42u32).explain("number")); }"#;
+        std::fs::write(dir.join("app.rs"), format!("{import}\n{main}\n")).unwrap();
+        session.build_workspace(&read_workspace(&ws).unwrap(), &out)
+    };
+    build("use facade::Hint;").unwrap();
+    assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
+    let error = build("mod other { use facade::Hint; }").unwrap_err();
+    assert!(error.contains("no method named `explain`"), "{error}");
+    build("use facade::Hint as _;").unwrap();
+    assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
+    // Changing the dependency must invalidate the alias candidates.
+    std::fs::write(dir.join("facade.rs"), "pub mod empty {} // pub use detail::Explain as Advice;\n").unwrap();
+    let error = build("use facade::*;").unwrap_err();
+    assert!(error.contains("no method named `explain`"), "{error}");
+    std::fs::write(dir.join("facade.rs"), "pub use detail::Explain as Advice;\n").unwrap();
+    build("use facade::Advice;").unwrap();
+    assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -3872,6 +4083,47 @@ fn main() {
 }
 
 #[test]
+fn imported_macros_prefer_the_direct_dependency_over_transitive_exports() {
+    let (got, want) = zustc_and_rustc(
+        "direct_macro_import",
+        &[
+            ("older.rs", r#"
+#[macro_export]
+macro_rules! read { () => { $crate::get() } }
+pub fn get() -> u32 { 21 }
+pub fn value() -> u32 { 23 }
+"#),
+            ("newer.rs", r#"
+#[macro_export]
+macro_rules! read { () => { $crate::get() } }
+pub fn get() -> u32 { 31 }
+"#),
+            ("mid.rs", "pub fn value() -> u32 { newer::get() }"),
+            ("app.rs", r#"
+use api::{value, read};
+mod glob {
+    use api::*;
+    pub fn run() -> u32 { read!() }
+}
+mod renamed {
+    use api as local;
+    use local::read;
+    pub fn run() -> u32 { read!() }
+}
+fn main() {
+    let before = read!();
+    macro_rules! read { () => { 41 } }
+    println!("{} {} {} {} {} {} {}", value(), mid::value(), before, glob::run(), renamed::run(), read!(), api::read!());
+}
+"#),
+            ("ws.txt", "lib older older.rs\nlib newer newer.rs\nlib mid mid.rs newer\nbin app app.rs mid extern=api=older\n"),
+        ],
+    );
+    assert_eq!(want, "23 31 21 21 21 41 21\n");
+    assert_eq!(got, want);
+}
+
+#[test]
 fn dependency_macro_reexports_keep_their_defining_crate() {
     let (got, want) = zustc_and_rustc(
         "dependency_macro_reexports",
@@ -5441,6 +5693,58 @@ fn main() { println!("{}", value(data::get())); }
             assert!(build.is_err(), "field removal reused stale code");
         }
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn check_after_build_revalidates_previous_checks_and_live_inputs() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_check_inputs_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("target");
+    let ws = dir.join("workspace.txt");
+    let dep = dir.join("dep.rs");
+    let app = dir.join("app.rs");
+    let input = out.join("zust-ws.check-inputs");
+    std::fs::write(&ws, "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let crates = read_workspace(&ws).unwrap();
+    let session = || Session::new(Options { edition: 2021, ..Options::default() });
+    let check = || session().check_workspace(&crates, &out, vec![]).unwrap();
+    let write_app = |n| std::fs::write(&app, format!("fn main() {{\n    let _ = dep::use_it({n}u8);\n}}\n")).unwrap();
+    std::fs::write(&dep, "pub fn use_it(x: u8) -> u8 { x }").unwrap();
+    write_app(14);
+    session().build_workspace(&crates, &out).unwrap();
+    assert!(!input.exists());
+    assert!(check().iter().all(|c| c.errors.is_empty()));
+    let old = std::fs::read(out.join("app.chk")).unwrap();
+
+    write_app(15);
+    session().build_workspace(&crates, &out).unwrap();
+    assert!(input.exists());
+    assert_eq!(std::fs::read(out.join("app.chk")).unwrap(), old);
+    assert!(check().iter().all(|c| c.errors.is_empty()));
+    assert_ne!(std::fs::read(out.join("app.chk")).unwrap(), old);
+
+    let failed = vec![("dep".to_string(), "plan failed".to_string())];
+    let reports = session().check_workspace(&crates, &out, failed).unwrap();
+    assert_eq!(reports[0].errors, ["plan failed"]);
+    assert!(reports[1].blocked_by.is_some());
+    let overlay = [(app.clone(), "fn main() { let _: u32 = false; }".to_string())];
+    let reports = session().check_workspace_with(&crates, &out, vec![], None, &overlay).unwrap();
+    assert!(!reports[1].errors.is_empty());
+
+    // A build alone cannot replace missing check results, and an
+    // incomplete hint must never be necessary to check a workspace.
+    std::fs::remove_file(out.join("dep.chk")).unwrap();
+    assert!(check().iter().all(|c| c.errors.is_empty()));
+    assert!(out.join("dep.chk").exists());
+    std::fs::write(&input, b"incomplete").unwrap();
+    assert!(check().iter().all(|c| c.errors.is_empty()));
+    write_app(16);
+    session().build_workspace(&crates, &out).unwrap();
+    std::fs::write(dep, "pub fn use_it(x: bool) -> bool { x }").unwrap();
+    let reports = check();
+    assert!(!reports[1].errors.is_empty(), "{reports:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

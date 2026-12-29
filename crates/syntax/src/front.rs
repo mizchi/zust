@@ -73,14 +73,15 @@ impl DepMemo {
         let Some(at) = crate::newlines::after_nth(src.as_bytes(), own_lines) else { return false };
         let rest = src[at..].trim_start();
         let at = src.len() - rest.len();
-        if !rest.starts_with("pub mod ") || !src[..at].is_ascii() || !lexer::starts_token(src.as_bytes(), at) {
+        let ascii_ident = |(kind, a, b): (u8, usize, usize)| kind != 0 || src.as_bytes()[a..b].is_ascii();
+        if !rest.starts_with("pub mod ") || !lexer::starts_token_after(src.as_bytes(), at, ascii_ident) {
             return false;
         }
         let mut h = crate::key::KeyHasher::new();
         h.add("front: ASCII identifiers in dependency interfaces");
         h.add(&crate::key::text_key(rest.as_bytes()));
         let ascii = || lexer::tokenize_shared(src.as_bytes()).iter()
-            .all(|&(kind, a, b)| kind != 0 || src[a..b].is_ascii());
+            .copied().all(ascii_ident);
         let result = self.get_or(h.finish(), || Some(vec![ascii() as u8]));
         let hit = result.as_deref() == Some(&[1][..]);
         if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() {
@@ -207,13 +208,39 @@ fn put_u32(b: &mut Vec<u8>, v: u32) {
 
 /// Items as bytes (read_items); None when a position does not fit in 32 bits
 fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
+    encode_items::<false>(items)
+}
+
+// Standalone tables are compressed as one block. Relative offsets
+// preserve repeated patterns between items at different positions.
+fn encode_items<const RELATIVE: bool>(items: &[SrcItem]) -> Option<Vec<u8>> {
     let mut b = Vec::with_capacity(items.len() * 48);
-    put_u32(&mut b, u32::try_from(items.len()).ok()?);
-    for it in items {
-        for v in [it.start, it.end, it.line] {
-            put_u32(&mut b, u32::try_from(v).ok()?);
+    let count = u32::try_from(items.len()).ok()?;
+    // Keep incompressible hashes together. The high bit of the item
+    // count distinguishes older flat tables with interleaved hashes.
+    if RELATIVE && count >> 31 != 0 { return None; }
+    put_u32(&mut b, count | (u32::from(RELATIVE) << 31));
+    if RELATIVE {
+        for it in items {
+            b.extend_from_slice(&it.hash.to_le_bytes());
         }
-        b.extend_from_slice(&it.hash.to_le_bytes());
+    }
+    let (mut pos, mut row) = (0u32, 0u32);
+    for it in items {
+        let start = u32::try_from(it.start).ok()?;
+        let end = u32::try_from(it.end).ok()?;
+        let line = u32::try_from(it.line).ok()?;
+        if RELATIVE {
+            put_u32(&mut b, start.wrapping_sub(pos));
+            put_u32(&mut b, end.checked_sub(start)?);
+            put_u32(&mut b, line.wrapping_sub(row));
+            (pos, row) = (start, line);
+        } else {
+            put_u32(&mut b, start);
+            put_u32(&mut b, end);
+            put_u32(&mut b, line);
+            b.extend_from_slice(&it.hash.to_le_bytes());
+        }
         let (tag, h) = match it.kind {
             ItemKind::Normal => (0u8, 0),
             ItemKind::ImplHeader => (1, 0),
@@ -236,9 +263,10 @@ fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
         put_u32(&mut b, h);
         b.push(it.float_literal as u8);
         put_u32(&mut b, u32::try_from(it.idents.len()).ok()?);
+        let base = if RELATIVE { it.start as u32 } else { 0 };
         for &(x, y) in &it.idents {
-            put_u32(&mut b, x);
-            put_u32(&mut b, y);
+            put_u32(&mut b, x.checked_sub(base)?);
+            put_u32(&mut b, y.checked_sub(base)?);
         }
     }
     Some(b)
@@ -246,20 +274,36 @@ fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
 
 /// put_items' items, moved by `at` bytes, `lines` lines and `n` items (the index of a member's header)
 fn read_items(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>> {
+    decode_items::<false>(b, at, lines, n)
+}
+
+fn decode_items<const RELATIVE: bool>(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>> {
     let mut r = b;
     let mut take = |k: usize| -> Option<&[u8]> {
         let (a, rest) = r.split_at_checked(k)?;
         r = rest;
         Some(a)
     };
-    let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
+    let split = RELATIVE && count >> 31 != 0;
+    let count = if split { count & 0x7fff_ffff } else { count } as usize;
     if count > b.len() / 38 { return None; }
+    let mut hashes = if split { take(count * 16)? } else { &[] }.chunks_exact(16);
     let mut out = Vec::with_capacity(count);
+    let (mut pos, mut row) = (0u32, 0u32);
     for _ in 0..count {
-        let start = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + at;
-        let end = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + at;
-        let line = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + lines;
-        let hash = crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?);
+        let start = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let end = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let line = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let (start, end, line, hash) = if split {
+            pos = pos.wrapping_add(start);
+            row = row.wrapping_add(line);
+            (pos, pos.checked_add(end)?, row, hashes.next()?)
+        } else {
+            (start, end, line, take(16)?)
+        };
+        let (start, end, line) = (start as usize + at, end as usize + at, line as usize + lines);
+        let hash = crate::key::Key::from_le_bytes(hash.try_into().ok()?);
         let tag = take(1)?[0];
         let def_hash = if tag & 0x80 != 0 { crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?) } else { hash };
         let shape = if tag & 0x40 != 0 {
@@ -282,7 +326,7 @@ fn read_items(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>>
         let float_literal = take(1)?[0] == 1;
         let ni = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
         let raw = take(ni * 8)?;
-        let at = at as u32;
+        let at = if RELATIVE { start as u32 } else { at as u32 };
         let idents = raw.chunks_exact(8).map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()) + at, u32::from_le_bytes(c[4..8].try_into().unwrap()) + at)).collect();
         out.push(SrcItem { start, end, line, hash, def_hash, shape, idents, float_literal, kind });
     }
@@ -602,6 +646,8 @@ fn decimal_edit(old: &str, new: &str, at: usize) -> Option<usize> {
     Some(start)
 }
 
+const MAX_FLAT: usize = 64 << 20;
+
 fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
     use crate::key::text_key;
     let (sum, bytes) = bytes.split_at_checked(16)?;
@@ -615,10 +661,11 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
     let word = |i| u32::from_le_bytes(hdr[i..i + 4].try_into().unwrap()) as usize;
     let (len, full, user, lines) = (word(16), word(20), word(24), word(28));
     let associated_trait = hdr[32] != 0;
-    let (text, encoded) = bytes.split_at_checked(full)?;
+    let decoded = crate::cache_codec::unpack(bytes, MAX_FLAT)?;
+    let (text, encoded) = decoded.split_at_checked(full)?;
     let (old, extra) = text.split_at_checked(len)?;
-    let same = old == src.as_bytes();
-    let mut items = read_items(encoded, 0, 0, 0)?;
+    let same = crate::key::same_bytes(old, src.as_bytes());
+    let mut items = decode_items::<true>(encoded, 0, 0, 0)?;
     let mut lines = lines;
     if !same {
         let at = common_prefix(old, src.as_bytes());
@@ -628,7 +675,7 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
         } else {
             let start = old[..at].iter().rposition(|b| *b == b'\n')? + 1;
             let end = start.checked_add(src.len().checked_sub(len)?)?;
-            if old[start..] != src.as_bytes()[end..] {
+            if !crate::key::same_bytes(&old[start..], &src.as_bytes()[end..]) {
                 return None;
             }
             let i = items.get(..user)?.iter().find(|it| it.start < start && it.end > start)?;
@@ -688,7 +735,7 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
 
 fn write_flat(key: u128, src: &str, result: &Prepared, associated_trait: bool) -> Option<Vec<u8>> {
     let (text, items, user, lines) = result;
-    if !text.starts_with(src)
+    if crate::key::after_source(text, src).is_none()
         || (*lines == 0 && text.len() != src.len())
         || (*lines > 0
             && (*lines != crate::newlines::count(src.as_bytes()) + 1 || text.as_bytes().get(src.len()) != Some(&b'\n')))
@@ -704,8 +751,13 @@ fn write_flat(key: u128, src: &str, result: &Prepared, associated_trait: bool) -
     // The session consults this selection result before checking bindings
     // such as Iterator<Item = T>. The item list alone does not preserve it.
     bytes.push(associated_trait as u8);
-    bytes.extend_from_slice(text.as_bytes());
-    bytes.extend_from_slice(&put_items(items)?);
+    let table = encode_items::<true>(items)?;
+    let n = text.len().checked_add(table.len())?;
+    if n > MAX_FLAT { return None; }
+    let mut payload = Vec::with_capacity(n);
+    payload.extend_from_slice(text.as_bytes());
+    payload.extend_from_slice(&table);
+    crate::cache_codec::pack(&mut bytes, &payload);
     let sum = crate::key::text_key(&bytes[16..]);
     bytes[..16].copy_from_slice(&sum.to_le_bytes());
     Some(bytes)
@@ -731,7 +783,7 @@ pub fn with_prelude_with_spans(
         return prepare(src, crates, fix, cfg, cache, spans);
     };
     let mut h = crate::key::KeyHasher::new();
-    h.add("flat-2");
+    h.add("flat-3");
     h.add(&compiler);
     h.add(&crate::prep_spec::key(0, crates, cfg, false, false, false));
     let key = h.finish();
@@ -1027,14 +1079,40 @@ mod tests {
     fn unicode_in_dependencies_is_classified_in_context() {
         let mut deps = super::DepMemo { on: true, ..Default::default() };
         let tail = "pub mod x { /* 猫 */ const S: &str = \"猫\"; }\n";
-        for own in ["fn f() {}", "fn g() { let n = 1; }"] {
+        for own in [
+            "fn f() {}", "fn g() { let n = 1; }", "// a × b",
+            r#"fn f() { let _ = "猫"; let _ = '猫'; }"#, "/* 猫 */",
+        ] {
             assert!(deps.ascii_identifiers(&format!("{own}\n{tail}"), 1));
         }
         assert_eq!(deps.kept.len(), 1);
         // A comment beginning in the edited prefix changes tokenization.
         assert!(!deps.ascii_identifiers(&format!("/*\n{tail}"), 1));
         assert!(!deps.ascii_identifiers(&format!("fn 猫() {{}}\n{tail}"), 1));
+        assert!(!deps.ascii_identifiers(&format!("fn r#猫() {{}}\n{tail}"), 1));
+        assert!(!deps.ascii_identifiers(&format!("/* 猫\n{tail}"), 1));
+        assert!(!deps.ascii_identifiers(&format!("let s = r#\"猫\n{tail}"), 1));
         assert!(!deps.ascii_identifiers("fn f() {}\npub mod x { pub fn 猫() {} }", 1));
+    }
+
+    #[test]
+    fn flat_items_read_split_and_interleaved_hashes() {
+        use super::{decode_items, encode_items, same_items};
+        let src = "struct S;\ntrait Tr { fn f(); }\nimpl Tr for S { fn f() {} }\nfn g() { S::f() }\n";
+        let items = crate::lexer::split(src).unwrap();
+        let current = encode_items::<true>(&items).unwrap();
+        assert!(same_items(&decode_items::<true>(&current, 0, 0, 0).unwrap(), &items));
+        assert!(decode_items::<true>(&current[..current.len() - 1], 0, 0, 0).is_none());
+        // Old standalone tables used the dependency layout with relative identifiers.
+        let mut old = crate::lexer::split(src).unwrap();
+        for item in &mut old {
+            for (a, b) in &mut item.idents {
+                *a -= item.start as u32;
+                *b -= item.start as u32;
+            }
+        }
+        let previous = encode_items::<false>(&old).unwrap();
+        assert!(same_items(&decode_items::<true>(&previous, 0, 0, 0).unwrap(), &items));
     }
 
     #[test]
@@ -1051,6 +1129,24 @@ mod tests {
         }
         // Of two interfaces only the first needed another entry.
         assert_eq!(deps.kept.len(), 3);
+    }
+
+    #[test]
+    fn drain_imports_and_path_offsets_survive_other_interface_edits() {
+        let mut deps = super::DepMemo { on: true, own_lines: 1, newlines: 3, dependency_ends: vec![2, 3], ..Default::default() };
+        let crates = vec!["a".to_owned(), "b".to_owned()];
+        let mut check = |own, import, field| {
+            let src = format!("{own}\npub mod a {{ {import} struct A {{ {field}: usize }} }}\npub mod b {{ type D = vec::Drain<'static, u8>; }}\n");
+            let actual = crate::prelude::std_vec_drain_in(&src, &src, &crates, &mut deps);
+            assert_eq!(actual, crate::prelude::std_vec_drain(&src, &src, &crates));
+            actual.is_some()
+        };
+        assert!(check("", "use std::vec;", "x"));
+        assert!(check("", "use std::vec;", "longer_field"));
+        assert!(!check("", "", "x"));
+        assert!(check("use std::vec;", "", "x"));
+        assert!(!check("mod vec {}", "use std::vec;", "x"));
+        assert!(!check("use other::vec;", "use std::vec;", "x"));
     }
 
     #[test]

@@ -63,6 +63,7 @@ pub struct Emitter {
     /// Trap locations (ud2 offsets) and codes (corresponding to Cranelift's TrapCode::user)
     traps: Vec<(u32, u8)>,
     entry_jump: usize,
+    frame_at: usize,
     /// Whether the current block ended with a terminator (jump / brif / return / trap)
     terminated: bool,
     /// If the previous instruction is "write rax to value v's slot", (v, the code position after it).
@@ -150,6 +151,45 @@ fn mov_rr(dst: u8, src: u8) -> [u8; 3] {
     [0x48 | ((src >> 3) << 2) | (dst >> 3), 0x89, 0xC0 | ((src & 7) << 3) | (dst & 7)]
 }
 
+const ARG_REG: [u8; 6] = [7, 6, 2, 1, 8, 9];
+
+/// Copy incoming arguments to their allocated registers in parallel.
+/// Each source and destination occurs at most once. If only cycles
+/// remain, break one using rax (never an argument or allocation).
+fn entry_moves(mut moves: &mut [(u8, u8)], mut emit: impl FnMut(u8, u8)) {
+    while !moves.is_empty() {
+        if let Some(i) = moves.iter().position(|&(dst, _)| !moves.iter().any(|&(_, src)| src == dst)) {
+            let (dst, src) = moves[i];
+            emit(dst, src);
+            let last = moves.len() - 1;
+            moves[i] = moves[last];
+            moves = &mut moves[..last];
+        } else {
+            emit(0, moves[0].1);
+            moves[0].1 = 0;
+        }
+    }
+}
+
+#[test]
+fn parallel_entry_moves_cover_argument_permutations() {
+    fn check(i: usize, destinations: &mut [u8; 6]) {
+        // Include prefixes (open chains) as well as full permutations.
+        let mut regs = std::array::from_fn::<_, 16, _>(|r| r as u8);
+        let mut moves = (0..i).map(|k| (destinations[k], ARG_REG[k])).filter(|&(dst, src)| dst != src).collect::<Vec<_>>();
+        entry_moves(&mut moves, |dst, src| regs[dst as usize] = regs[src as usize]);
+        for k in 0..i {
+            assert_eq!(regs[destinations[k] as usize], ARG_REG[k]);
+        }
+        for j in i..destinations.len() {
+            destinations.swap(i, j);
+            check(i + 1, destinations);
+            destinations.swap(i, j);
+        }
+    }
+    check(0, &mut ARG_REG.clone());
+}
+
 /// movaps xmm_dst, xmm_src
 fn movaps(dst: u8, src: u8) -> Vec<u8> {
     let mut o = vec![];
@@ -176,6 +216,10 @@ struct BlockData {
 
 impl Emitter {
     pub fn new(params: Vec<Type>, rets: Vec<Type>, plan: Option<Plan>) -> Emitter {
+        Self::with_entry(params, rets, plan, &[])
+    }
+
+    fn with_entry(params: Vec<Type>, rets: Vec<Type>, plan: Option<Plan>, entry: &[u8]) -> Emitter {
         let track = if plan.is_none() {
             // (The segment before the entry: continues to the first block)
             let mut t = Track::default();
@@ -201,6 +245,7 @@ impl Emitter {
             entry_params: vec![],
             traps: vec![],
             entry_jump: 0,
+            frame_at: entry.len() + 7,
             terminated: false,
             rax_holds: None,
             op: 0,
@@ -211,6 +256,7 @@ impl Emitter {
             var_paddr: vec![],
             kval: vec![],
         };
+        b.code.extend_from_slice(entry);
         // Prologue: push rbp; mov rbp, rsp; sub rsp, <frame> (frame is written at the end)
         b.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0, 0, 0, 0]);
         // (Saving the allocated registers)
@@ -221,8 +267,11 @@ impl Emitter {
                 b.code.extend_from_slice(&mov_mr(ALLOC_REGS[i], d, false));
             }
         }
-        // Arguments into slots
-        const ARG_STORE: [[u8; 3]; 6] = [[0x48, 0x89, 0xBD], [0x48, 0x89, 0xB5], [0x48, 0x89, 0x95], [0x48, 0x89, 0x8D], [0x4C, 0x89, 0x85], [0x4C, 0x89, 0x8D]];
+        // Spill memory arguments before any register moves. Defer
+        // stack argument reloads until all incoming registers are free.
+        let mut moves = [(0, 0); ARG_REG.len()];
+        let mut n_moves = 0;
+        let mut first_stack = params.len();
         let (mut ni, mut nf) = (0usize, 0u8);
         let mut ns = 0i32;
         for (_, &t) in params.iter().enumerate() {
@@ -241,12 +290,20 @@ impl Emitter {
             // (An i128 takes 2 registers (low, high). If 2 are not left, the whole goes on the stack)
             let parts = if t.bytes() == 16 { 2 } else { 1 };
             if ni + parts <= 6 {
-                for k in 0..parts {
-                    b.code.extend_from_slice(&ARG_STORE[ni + k]);
-                    b.code.extend_from_slice(&(off + 8 * k as i32).to_le_bytes());
+                let dst = b.loc(v);
+                if parts == 1 && dst != MEM {
+                    if dst != ARG_REG[ni] {
+                        moves[n_moves] = (dst, ARG_REG[ni]);
+                        n_moves += 1;
+                    }
+                } else {
+                    for k in 0..parts {
+                        b.code.extend_from_slice(&mov_mr(ARG_REG[ni + k], off + 8 * k as i32, false));
+                    }
                 }
                 ni += parts;
             } else {
+                first_stack = first_stack.min(b.entry_params.len());
                 ni = 6;
                 for k in 0..parts {
                     // Passed on the stack: [rbp + 16 + 8*n]
@@ -258,15 +315,15 @@ impl Emitter {
                 }
             }
             b.entry_params.push(v);
-            // (Integer arguments can be kept in registers: treated as written at the entry (instruction 0), and in the real run loaded into the register below)
+            // Integer arguments are defined at entry (instruction 0).
             if t.bytes() == 16 {
                 b.force_mem(v);
             } else {
                 b.ev_def(v.0);
             }
         }
-        // (If there are slots to zero at the entry, finish_zeroing jumps from here: normally this just jumps to the next instruction)
-        for k in 0..b.entry_params.len() {
+        entry_moves(&mut moves[..n_moves], |dst, src| b.code.extend_from_slice(&mov_rr(dst, src)));
+        for k in first_stack..b.entry_params.len() {
             let v = b.entry_params[k];
             let r = b.loc(v);
             if r != MEM {
@@ -274,6 +331,7 @@ impl Emitter {
                 b.code.extend_from_slice(&mov_mr(r, o, true));
             }
         }
+        // If there are slots to zero at entry, finish_zeroing jumps from here.
         b.entry_jump = b.code.len();
         b.code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
         b
@@ -1243,7 +1301,6 @@ impl Emitter {
             self.load_rax_at(o);
             self.emit(&[0x50]);
         }
-        const ARG_REG: [u8; 6] = [7, 6, 2, 1, 8, 9];
         // (If an argument's value is in an argument register, writing them in order breaks it with an earlier write: then go through the stack)
         let clash = regs.iter().any(|&(v, hi)| !hi && self.value_type(v).bytes() != 16 && ARG_REG.contains(&self.loc(v)));
         if clash {
@@ -1353,7 +1410,7 @@ impl Emitter {
     pub fn finish(mut self) -> (Vec<u8>, Vec<Reloc>) {
         // Frame size (16-byte boundary)
         let frame = (self.frame + 15) / 16 * 16;
-        self.code[7..11].copy_from_slice(&frame.to_le_bytes());
+        self.code[self.frame_at..self.frame_at + 4].copy_from_slice(&frame.to_le_bytes());
         for &(at, b) in &self.fixups {
             let target = self.blocks[b.0 as usize].offset.expect("jump to a block that was never switched to") as i32;
             let rel = target - (at as i32 + 4);
@@ -2751,22 +2808,25 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
     let (prom, fields, ftys) = sroa(tr, nvals, paddr, nslots, zero);
     let nf = ftys.len();
     // (Add the field reads / writes to the read / write record: keeping instruction order)
-    let mut ev: Vec<(u32, u32, bool)> = Vec::with_capacity(tr.ev.len() + tr.acc.len());
-    {
+    // Only promoted fields add events. Otherwise use the recorded
+    // sequence directly for both liveness passes.
+    let mut merged = Vec::new();
+    let ev = if fields.is_empty() {
+        &tr.ev
+    } else {
+        merged.reserve(tr.ev.len() + tr.acc.len());
         let mut k = 0;
         for &(op, sl, off, _, st) in &tr.acc {
             let Some(&f) = fields.get(&(sl, off)) else { continue };
             while k < tr.ev.len() && tr.ev[k].1 <= op {
-                ev.push(tr.ev[k]);
+                merged.push(tr.ev[k]);
                 k += 1;
             }
-            ev.push((FIELD_BASE + f, op, st));
+            merged.push((FIELD_BASE + f, op, st));
         }
-        while k < tr.ev.len() {
-            ev.push(tr.ev[k]);
-            k += 1;
-        }
-    }
+        merged.extend_from_slice(&tr.ev[k..]);
+        &merged
+    };
     let n = nvals + nvars + nf;
     let idx = |id: u32| -> usize {
         if id >= FIELD_BASE {
@@ -2788,19 +2848,13 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
         }
     };
     let segs = &tr.segs;
-    // Instruction number → segment (segments are in order of start)
-    let seg_of = |op: u32| -> usize {
-        let mut lo = 0usize;
-        let mut hi = segs.len();
-        while lo + 1 < hi {
-            let m = (lo + hi) / 2;
-            if segs[m].start <= op {
-                lo = m;
-            } else {
-                hi = m;
-            }
+    // Both passes visit events in instruction order. Advance past all
+    // segments starting at this instruction, including empty segments.
+    let advance = |k: &mut usize, op: u32| {
+        while *k + 1 < segs.len() && segs[*k + 1].start <= op {
+            *k += 1;
         }
-        lo
+        debug_assert!(*k == 0 || segs[*k].start <= op);
     };
     const NONE: u32 = u32::MAX;
     let mut first = vec![NONE; n];
@@ -2808,12 +2862,15 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
     let mut first_def = vec![false; n];
     let mut seg1 = vec![usize::MAX; n];
     let mut multi = vec![false; n];
-    for &(id, op, def) in &ev {
+    let mut uses = vec![0u32; n];
+    let mut s = 0;
+    for &(id, op, def) in ev {
         let i = idx(id);
         if i >= n {
             continue;
         }
-        let s = seg_of(op);
+        advance(&mut s, op);
+        uses[i] += 1;
         if first[i] == NONE {
             first[i] = op;
             first_def[i] = def;
@@ -2828,26 +2885,32 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
     // Things that cross segments (and things read before being written within a segment): look at them with dataflow
     let mut gid = vec![usize::MAX; n];
     let mut globals: Vec<usize> = vec![];
+    let mut order = Vec::with_capacity(n);
     for i in 0..n {
-        if first[i] != NONE && cand(i) && (multi[i] || !first_def[i]) {
+        if first[i] == NONE || !cand(i) {
+            continue;
+        }
+        order.push(i);
+        if multi[i] || !first_def[i] {
             gid[i] = globals.len();
             globals.push(i);
         }
     }
-    let mut lo: Vec<u32> = first.clone();
-    let mut hi: Vec<u32> = last.clone();
+    let mut lo = first;
+    let mut hi = last;
     if !globals.is_empty() && !segs.is_empty() {
         let g = globals.len();
         let words = (g + 63) / 64;
         let ns = segs.len();
         let mut gens = vec![0u64; ns * words];
         let mut kill = vec![0u64; ns * words];
-        for &(id, op, def) in &ev {
+        let mut s = 0;
+        for &(id, op, def) in ev {
             let i = idx(id);
             if i >= n || gid[i] == usize::MAX {
                 continue;
             }
-            let s = seg_of(op);
+            advance(&mut s, op);
             let (w, bit) = (gid[i] / 64, 1u64 << (gid[i] % 64));
             if def {
                 kill[s * words + w] |= bit;
@@ -2897,45 +2960,39 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
                 break;
             }
         }
-        for (gi, &i) in globals.iter().enumerate() {
-            let (w, bit) = (gi / 64, 1u64 << (gi % 64));
+        // Only the first live-in and last live-out can extend a
+        // range. Visit each set bit once in the corresponding direction.
+        for w in 0..words {
+            let mut seen = 0u64;
             for k in 0..ns {
-                if lin[k * words + w] & bit != 0 && segs[k].start < lo[i] {
-                    lo[i] = segs[k].start;
+                let mut live = lin[k * words + w] & !seen;
+                seen |= live;
+                while live != 0 {
+                    let i = globals[w * 64 + live.trailing_zeros() as usize];
+                    lo[i] = lo[i].min(segs[k].start);
+                    live &= live - 1;
                 }
-                if lout[k * words + w] & bit != 0 && segs[k].end > hi[i] {
-                    hi[i] = segs[k].end;
+            }
+            let mut seen = 0u64;
+            for k in (0..ns).rev() {
+                let mut live = lout[k * words + w] & !seen;
+                seen |= live;
+                while live != 0 {
+                    let i = globals[w * 64 + live.trailing_zeros() as usize];
+                    hi[i] = hi[i].max(segs[k].end);
+                    live &= live - 1;
                 }
             }
         }
     }
     // Linear scan: in order of start, into a free register. A range containing a call gets only callee-saved registers.
     // If there is none, the one with the smallest "uses / length" (the current one, or one holding a register of the same kind) goes to a slot
-    let mut uses = vec![0u32; n];
-    for &(id, _, _) in &ev {
-        let i = idx(id);
-        if i < n {
-            uses[i] += 1;
-        }
-    }
     let mut calls = tr.calls.clone();
     calls.sort_unstable();
-    let has_call = |a: u32, b: u32| -> bool {
-        // (The first call at or after a: binary search)
-        let (mut l, mut h) = (0usize, calls.len());
-        while l < h {
-            let m = (l + h) / 2;
-            if calls[m] < a {
-                l = m + 1;
-            } else {
-                h = m;
-            }
-        }
-        l < calls.len() && calls[l] <= b
-    };
+    let mut next_call = 0;
     let weight = |i: usize| -> f64 { uses[i] as f64 / (hi[i] - lo[i] + 1) as f64 };
-    let mut order: Vec<usize> = (0..n).filter(|&i| first[i] != NONE && cand(i)).collect();
-    order.sort_by_key(|&i| (lo[i], i));
+    // The stable sort keeps increasing value IDs at equal starts.
+    order.sort_by_key(|&i| lo[i]);
     let mut loc = vec![MEM; n];
     let mut active: Vec<usize> = vec![];
     let mut free_saved: Vec<u8> = vec![4, 3, 2, 1, 0];
@@ -2970,7 +3027,12 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
                 k += 1;
             }
         }
-        let crosses = has_call(lo[i], hi[i]);
+        // Ranges are sorted by start. A call before this range cannot
+        // intersect any later one either.
+        while next_call < calls.len() && calls[next_call] < lo[i] {
+            next_call += 1;
+        }
+        let crosses = next_call < calls.len() && calls[next_call] <= hi[i];
         if is_float(i) {
             if !crosses {
                 if let Some(r) = free_xmm.pop() {
@@ -3094,8 +3156,34 @@ impl FunctionBuilder {
         self.zero = z.iter().map(|s| s.0).collect();
     }
 
+    /// Hoist an initial "if argument == constant { return }" before
+    /// the stack frame. Require direct parameter bindings and no other
+    /// operations before the branch. The normal path remains intact.
+    fn early_return(&self) -> Option<[u8; 7]> {
+        use Op::*;
+        let n = self.params.len();
+        if !self.rets.is_empty() || n == 0 || n > ARG_REG.len() || !self.literal_ops.is_empty() { return None; }
+        let [CreateBlock, SwitchToBlock(Block(0)), ops @ ..] = self.ops.as_slice() else { return None };
+        let [UseVar(var), Iconst(Type::I64, k), Icmp(cc, a, b), CreateBlock, CreateBlock, CreateBlock,
+            Brif(cond, yes, args, _, _), SwitchToBlock(block), Return_(values), ..] = ops.get(2 * n..)? else { return None };
+        if yes != block || !args.is_empty() || !values.is_empty() || a.0 != n as u32
+            || b.0 != a.0 + 1 || cond.0 != b.0 + 1 || var.0 as usize >= n { return None; }
+        for (i, pair) in ops[..2*n].chunks_exact(2).enumerate() {
+            let [DeclareVar(Type::I64), DefVar(v, arg)] = pair else { return None };
+            if self.params[i] != Type::I64 || v.0 as usize != i || arg.0 as usize != i { return None; }
+        }
+        let skip = match cc {
+            IntCC::Equal => 0x75,
+            IntCC::NotEqual => 0x74,
+            _ => return None,
+        };
+        let r = ARG_REG[var.0 as usize];
+        // cmp r64, sign-extended imm8 / jcc +1 / ret
+        Some([0x48 | (r >> 3), 0x83, 0xf8 | (r & 7), i8::try_from(*k).ok()? as u8, skip, 1, 0xc3])
+    }
+
     /// Decides the allocation and assembles the real run (only once)
-    fn realize(&mut self) {
+    fn realize(&mut self, inline_zero: Option<&[StackSlot]>) {
         if self.real.is_some() {
             return;
         }
@@ -3104,7 +3192,14 @@ impl FunctionBuilder {
         let ops = &self.ops;
         tr.calls.retain(|&c| !matches!(ops.get(c as usize + 1), Some(Op::Trap | Op::TrapCode(_))));
         let pl = if std::env::var_os("MINCLIF_NO_REGALLOC").is_some() { Plan::default() } else { plan(&tr, self.dry.values.len(), self.dry.vars.len(), &self.dry.paddr, self.dry.slots.len(), &self.zero) };
-        let mut e = Emitter::new(self.params.clone(), self.rets.clone(), Some(pl));
+        let entry = self.early_return();
+        let mut e = Emitter::with_entry(self.params.clone(), self.rets.clone(), Some(pl), entry.as_ref().map_or(&[], |bytes| bytes.as_slice()));
+        // When the caller supplies the final list up front, replace
+        // the jump to the initializer stub with the stores themselves.
+        // Reserve their exact size before computing any code offsets.
+        if let Some(zero) = inline_zero {
+            e.code.resize(e.entry_jump + 7 * zero.len(), 0);
+        }
         // (Read count per value: if only a brif reads an icmp's value, combine them into cmp + jcc)
         let mut reads = vec![0u32; self.dry.values.len()];
         for &(id, _, def) in &tr.ev {
@@ -3140,21 +3235,44 @@ impl FunctionBuilder {
             replay(&mut e, &ops[i]);
             i += 1;
         }
+        if let Some(zero) = inline_zero {
+            // Use the real run's slot offsets. mov byte [rbp+disp32], 0.
+            for (s, store) in zero.iter().zip(e.code[e.entry_jump..].chunks_exact_mut(7)) {
+                store[..2].copy_from_slice(&[0xc6, 0x85]);
+                store[2..6].copy_from_slice(&e.slots[s.0 as usize].to_le_bytes());
+                store[6] = 0;
+            }
+        }
         self.real = Some(e);
     }
+    /// Finalize the prologue, trap offsets and machine code together.
+    pub fn finish_with_traps(mut self, zero: &[StackSlot]) -> (Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>) {
+        // A previous traps() may already have exposed offsets.
+        if let Some(mut e) = self.real.take() {
+            let traps = std::mem::take(&mut e.traps);
+            let (code, relocs) = e.finish_zeroing(zero);
+            return (code, relocs, traps);
+        }
+        self.set_zero(zero);
+        self.realize(Some(zero));
+        let mut e = self.real.take().unwrap();
+        let traps = std::mem::take(&mut e.traps);
+        let (code, relocs) = e.finish();
+        (code, relocs, traps)
+    }
     pub fn traps(&mut self) -> Vec<(u32, u8)> {
-        self.realize();
+        self.realize(None);
         self.real.as_ref().unwrap().traps()
     }
     pub fn finish(mut self) -> (Vec<u8>, Vec<Reloc>) {
-        self.realize();
+        self.realize(None);
         self.real.take().unwrap().finish()
     }
     pub fn finish_zeroing(mut self, zero: &[StackSlot]) -> (Vec<u8>, Vec<Reloc>) {
         if self.real.is_none() {
             self.set_zero(zero);
         }
-        self.realize();
+        self.realize(None);
         self.real.take().unwrap().finish_zeroing(zero)
     }
     pub fn create_block(&mut self) -> Block {

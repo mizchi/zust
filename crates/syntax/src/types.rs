@@ -643,6 +643,32 @@ pub enum VariantKind {
 pub struct Summary {
     /// (name, signature). One for an fn item, several for an extern block
     pub fns: Vec<(String, SigSyn)>,
+    /// For an impl header, the name of the self type
+    pub impl_self: Option<String>,
+    /// The type parameters of an impl header (`impl<T> Option<T>`)
+    pub impl_generics: Vec<(String, Vec<String>)>,
+    /// The (name, type, source of the expression) of `const N: T = e;`. Embedded as an expression at the use site
+    pub consts: Vec<(String, TySyn, String)>,
+    /// The closures in the fn body (preorder). See [`crate::closure`]
+    pub closures: Vec<ClosureSyn>,
+    /// The concrete (non-parameter, non-primitive) types bounded in the item's where clauses (`where Local: Any`):
+    /// Program checks that they exist
+    pub where_types: Vec<String>,
+    /// A member of `impl<T> Tr for &T` / `&mut T`: the method it defines
+    pub ref_impl_fns: Vec<String>,
+    /// That method, when it has a receiver and does more than forward to T's method (ast_summary::forwards_to_referent),
+    /// or T is bounded by another trait than Tr: a call on the reference that takes the impl runs it (Program::ref_dispatch)
+    pub ref_impl_bad: Vec<String>,
+    /// The std marker traits (ast_summary::MARKER_TRAITS, one bit each) the item writes right before a `<`, in a fn's
+    /// signature or any other item's text (`T: Copy<U>`, `?Sized<i32>`): read only where one is (E0107 in session)
+    pub marker_args: u8,
+    /// Most function items need only their signatures and closure data.
+    /// Leave type and impl details shared until an item supplies them.
+    details: Option<Box<SummaryDetails>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SummaryDetails {
     /// A trait member's `const ZERO: Self;` (with or without a default): `Trait::ZERO` (Program::self_consts)
     pub self_consts: Vec<String>,
     /// The name and declared type of a trait's associated constant.
@@ -666,8 +692,6 @@ pub struct Summary {
     /// An error in a struct / enum / union definition (unused parameter ..), reported for the program's own items only
     /// (the prelude's types may break these rules)
     pub adt_err: Option<String>,
-    /// For an impl header, the name of the self type
-    pub impl_self: Option<String>,
     /// (name, variants). One for an enum item
     pub enums: Vec<(String, Vec<VariantSyn>)>,
     /// For a trait header, its name
@@ -701,8 +725,6 @@ pub struct Summary {
     pub impl_head: Option<Box<RHeadSyn>>,
     /// The regions of the struct / enum defined (None: it names no lifetime, so it has no region of its own)
     pub adt_regions: Option<Box<RAdtSyn>>,
-    /// The type parameters and self type of an impl header (`impl<T> Option<T>`)
-    pub impl_generics: Vec<(String, Vec<String>)>,
     pub impl_self_ty: Option<TySyn>,
     /// The self type is written with a path, `impl From<TokenStream> for proc_macro::TokenStream`: another type than
     /// a same-named one of this module, though the summary's name may be the last segment
@@ -716,12 +738,8 @@ pub struct Summary {
     /// The header's trait path or self type writes a lifetime (`impl Tr<&'a u8>`, `impl Tr<&'static u8>`,
     /// `impl Tr<u8> for Option<&'static str>`): its regions are not all elided ones (regionck's impl_sig_mismatch)
     pub impl_trait_lts: bool,
-    /// The (name, type, source of the expression) of `const N: T = e;`. Embedded as an expression at the use site
-    pub consts: Vec<(String, TySyn, String)>,
     /// The (name, type, source of the initial value, mut) of `static [mut] N: T = e;`
     pub statics: Vec<(String, TySyn, String, bool)>,
-    /// The closures in the fn body (preorder). See [`crate::closure`]
-    pub closures: Vec<ClosureSyn>,
     /// The associated types of an impl (`type Item = u32;`)
     pub assocs: Vec<AssocSyn>,
     /// a trait's associated type declaration with bounds (`type Y: Clone;`): (trait, name, bounds)
@@ -746,23 +764,56 @@ pub struct Summary {
     /// `type Out = &'static u32`): by the index in assocs, the region codes of the value against the impl's lifetimes
     /// (a projection written in a body instantiates them with those its self type writes: `<&'static () as Foo>::Out`)
     pub assoc_regions: Vec<(u64, Vec<u8>)>,
-    /// The concrete (non-parameter, non-primitive) types bounded in the item's where clauses (`where Local: Any`):
-    /// Program checks that they exist
-    pub where_types: Vec<String>,
-    /// A member of `impl<T> Tr for &T` / `&mut T`: the method it defines
-    pub ref_impl_fns: Vec<String>,
-    /// That method, when it has a receiver and does more than forward to T's method (ast_summary::forwards_to_referent),
-    /// or T is bounded by another trait than Tr: a call on the reference that takes the impl runs it (Program::ref_dispatch)
-    pub ref_impl_bad: Vec<String>,
     /// A forwarding method's `_` parameter given the path of its type as a value, (method, the path's last segment):
     /// a forward only when that is a unit struct, not a const or static of the same name (Program::note_ref_impl checks)
     pub ref_impl_unit_args: Vec<(String, String)>,
     /// A type alias's own lifetime parameters, how many (`type Alias<'a, T> = ..`: 1), when it has some: a use that
     /// writes another number is E0107
     pub alias_lts: Vec<(String, u8)>,
-    /// The std marker traits (ast_summary::MARKER_TRAITS, one bit each) the item writes right before a `<`, in a fn's
-    /// signature or any other item's text (`T: Copy<U>`, `?Sized<i32>`): read only where one is (E0107 in session)
-    pub marker_args: u8,
+}
+
+impl std::ops::Deref for Summary {
+    type Target = SummaryDetails;
+
+    fn deref(&self) -> &Self::Target {
+        static EMPTY: OnceLock<SummaryDetails> = OnceLock::new();
+        match self.details.as_deref() {
+            Some(details) => details,
+            None => EMPTY.get_or_init(|| SummaryDetails::default()),
+        }
+    }
+}
+
+impl std::ops::DerefMut for Summary {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.details.get_or_insert_with(|| Box::new(SummaryDetails::default()))
+    }
+}
+
+#[test]
+fn summary_details_are_lazy_and_keep_the_cache_layout() {
+    // The empty mask and the original mask for a unit struct.
+    let plain = Summary::decode(&[0]).unwrap();
+    assert!(plain.structs.is_empty() && !plain.unit);
+    assert!(plain.details.is_none());
+    let unit = Summary::decode(&[8, 1]).unwrap();
+    assert!(unit.unit);
+    let mut bytes = Vec::new();
+    unit.encode(&mut bytes);
+    assert_eq!(bytes, [8, 1]);
+
+    let mut edited = plain.clone();
+    edited.impl_self = Some("Point".into());
+    assert!(edited.details.is_none());
+    edited.trait_decl = Some("Location".into());
+    let mut copied = edited.clone();
+    copied.trait_decl = None;
+    assert!(plain.trait_decl.is_none() && copied.trait_decl.is_none());
+    bytes.clear();
+    edited.encode(&mut bytes);
+    let restored = Summary::decode(&bytes).unwrap();
+    assert_eq!(restored.impl_self.as_deref(), Some("Point"));
+    assert_eq!(restored.trait_decl.as_deref(), Some("Location"));
 }
 
 #[derive(Clone, Debug, Default)]
@@ -944,20 +995,42 @@ pub fn fn_quals_differ(a: &Summary, b: &Summary) -> bool {
 /// Two impls' self types as written are applications of one type whose arguments at some place are two different
 /// named types of neither impl's parameters nor aliases: `impl<K, V> Tr for HashMap<K, V, FixedState>` and `.. for
 /// HashMap<K, V, RandomState>` (foldhash), which the prelude's HashMap, of no hasher parameter, makes one type
-pub fn written_args_differ(a: &Summary, b: &Summary, sums: &[Summary]) -> bool {
+pub fn written_args_differ(a: &Summary, b: &Summary, is_alias: &dyn Fn(&str) -> bool) -> bool {
+    fn last(s: &str) -> &str {
+        s.rsplit("::").next().unwrap_or(s)
+    }
+    fn plain<'a>(t: &'a TySyn, sm: &Summary) -> Option<&'a str> {
+        match t {
+            TySyn::Named(x) | TySyn::App(x, _) if !sm.impl_generics.iter().any(|g| g.0 == *x) => Some(last(x)),
+            _ => None,
+        }
+    }
     let (Some(TySyn::App(n, xs)), Some(TySyn::App(m, ys))) = (&a.impl_self_ty, &b.impl_self_ty) else { return false };
-    let last = |s: &str| s.rsplit("::").next().unwrap_or(s).to_string();
-    if last(n) != last(m) || xs.len() != ys.len() {
+    if xs.len() != ys.len() || last(n) != last(m) {
         return false;
     }
-    let plain = |t: &TySyn, sm: &Summary| match t {
-        TySyn::Named(x) | TySyn::App(x, _) => {
-            let l = last(x);
-            (!sm.impl_generics.iter().any(|g| g.0 == *x) && !sums.iter().any(|s| s.aliases.iter().any(|al| al.0 == l))).then_some(l)
-        }
-        _ => None,
-    };
-    xs.iter().zip(ys).any(|(x, y)| matches!((plain(x, a), plain(y, b)), (Some(p), Some(q)) if p != q))
+    xs.iter().zip(ys).any(|(x, y)| {
+        matches!((plain(x, a), plain(y, b)), (Some(p), Some(q)) if p != q && !is_alias(p) && !is_alias(q))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn written_type_arguments_only_distinguish_concrete_non_aliases() {
+    fn header(arg: &str) -> Summary {
+        let mut s = Summary::default();
+        s.impl_self_ty = Some(TySyn::App("std::HashMap".into(), vec![TySyn::Named(arg.into())]));
+        s
+    }
+    let a = header("a::Fixed");
+    let b = header("b::Random");
+    assert!(written_args_differ(&a, &b, &|_| false));
+    assert!(!written_args_differ(&a, &b, &|n| n == "Fixed"));
+    assert!(!written_args_differ(&a, &b, &|n| n == "Random"));
+    assert!(!written_args_differ(&a, &header("b::Fixed"), &|_| panic!("equal names need no alias lookup")));
+    let mut generic = header("T");
+    generic.impl_generics.push(("T".into(), vec![]));
+    assert!(!written_args_differ(&generic, &b, &|_| false));
 }
 
 #[path = "types_penc.rs"]

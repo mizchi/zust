@@ -236,7 +236,7 @@ pub struct RgSt {
     /// The function's own lifetime parameters (in `RSigSyn::lts` order)
     pub lts: Vec<u32>,
     pub lt_names: Vec<String>,
-    variance: VarianceCache,
+    pub(super) variance: VarianceCache,
     /// Borrows of what the function owns (a local, not through a reference): (region, the place's text, where)
     pub loans: Vec<(u32, String, Sp)>,
     /// Instantiating a type written in a body (`let` annotation, cast): a trait object's default lifetime is inferred
@@ -262,6 +262,8 @@ pub struct RgSt {
     /// A closure's body: the regions its codes name (CLO_U: of the function it is in, related as there)
     pub clo_regs: Vec<(u8, u32)>,
     pub outer_univ: Vec<u32>,
+    /// A closure in another's body: the regions which that one leaves to its caller to relate (CloRg::open)
+    pub open: Vec<(u32, u32)>,
     /// CLO_S regions: only borrows of what the closure owns must not reach them
     pub soft: Vec<u32>,
     /// While a callee's fn pointer parameter is instantiated for a fn item passed to it: the region its type binds
@@ -2925,7 +2927,15 @@ impl RgSt {
                     self.imp_cache.insert(key, pairs);
                 }
             }
-            Ty::Dyn(_) => *k += 1,
+            Ty::Dyn(_) => {
+                // The object must live as long as each enclosing borrow.
+                // For `&'a Box<dyn Trait + 'b>` this implies `'b: 'a`.
+                let Some(&r) = tree.get(*k) else { return };
+                for &o in outer.iter() {
+                    self.imp_rel(r, o);
+                }
+                *k += 1;
+            }
             // (a fn pointer's types imply nothing)
             // (a fn pointer type: rustc's well-formedness walks into its parameters' and result's types, so the regions
             // it does not bind outlive the references around them (`&'a fn(&'d ())` implies 'd: 'a, nested in a
@@ -3031,7 +3041,7 @@ impl RgSt {
                             !self.externals.contains(&b) && !self.outer_univ.contains(&b) && b != STATIC
                                 && ix(b).is_some_and(|bj| self.named_external.iter().any(|&e| ix(e).is_some_and(|ei| k[ei][bj])))
                         };
-                        if !k[i][j] && !outside(u, y) && !outside(y, u) && !(self.outer_univ.contains(&u) && placeholder(y)) && !self.soft.contains(&u) && !self.soft.contains(&y) {
+                        if !k[i][j] && !outside(u, y) && !outside(y, u) && !self.open.contains(&(u, y)) && !(self.outer_univ.contains(&u) && placeholder(y)) && !self.soft.contains(&u) && !self.soft.contains(&y) {
                             let other = if j == 0 { "'static".to_string() } else { self.univ[j - 1].1.clone() };
                             // (a region the closure's signature binds flowing into one from outside)
                             let escapes = self.in_closure && !self.externals.contains(&u) && !self.outer_univ.contains(&u) && self.cap_regions.contains(&y);
@@ -3222,7 +3232,9 @@ impl Cx<'_> {
     pub(crate) fn rg_begin(&mut self, regions: Option<&RSigSyn>, params: &[(Loc, Ty)], self_elides: bool, force: bool) {
         let prog = self.prog;
         if !self.rg.imp_taken {
-            self.rg.imp_cache = std::mem::take(&mut self.insts.lock().unwrap().imp_cache);
+            let mut insts = self.insts.lock().unwrap();
+            self.rg.imp_cache = std::mem::take(&mut insts.imp_cache);
+            self.rg.variance = std::mem::take(&mut insts.variances);
             self.rg.imp_taken = true;
         }
         let rs = regions;
@@ -3364,7 +3376,20 @@ impl Cx<'_> {
                 && let Some(n) = count(prog, params[i].1, 0)
             {
                 rg.univ.truncate(universals);
-                tr = Some((0..n).map(|_| el(&mut rg)).collect());
+                // (a type parameter's region is its placeholder's, here as in the other types of the signature)
+                let own = rg.inst_args.iter().zip(&targs).filter_map(|(&arg, tree)| match (arg, tree.as_deref()) {
+                    (Ty::Struct(sid), Some(&[v])) if prog.is_placeholder(sid) => Some((sid, v)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let kept = rg.ph.len();
+                rg.ph.extend(own);
+                let tree = rg.fresh(prog, params[i].1).filter(|tree| tree.len() == n);
+                if let Some(tree) = &tree {
+                    let placeholders: Vec<u32> = rg.ph.iter().map(|x| x.1).collect();
+                    rg.univ.extend(tree.iter().filter(|v| !placeholders.contains(v)).map(|&v| (v, "'_".to_string())));
+                }
+                rg.ph.truncate(kept);
+                tr = tree.or_else(|| Some((0..n).map(|_| el(&mut rg)).collect()));
             }
             if let Some(tr) = &tr {
                 inputs.extend(tr.iter().copied().filter(|&v| v != STATIC && rg.univ.iter().any(|u| u.0 == v)));
@@ -4717,6 +4742,16 @@ impl Cx<'_> {
         self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
+    /// Whether arg is of a type parameter that has bounds, none of them of a callable (`P: Parser<I, O>` of a program's
+    /// `impl<F: FnMut(&mut I) -> O> Parser<I, O> for F`): the bound proves what is asked of it, and the caller of this fn
+    /// proved the bound of its function
+    #[cold]
+    fn rg_bound_proves_callable(&self, arg: &Expr) -> bool {
+        self.gen_ty(arg, 0).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Param(i)
+            if self.prog.sigs.get(self.root as usize).and_then(|sig| sig.generics.get(i as usize))
+                .is_some_and(|g| !g.1.is_empty() && g.1.iter().all(|b| crate::ast_summary::parse_fn_bound(b).is_none()))))
+    }
+
     /// A function pointer or a reference to one used for `F: Fn(&T)` must accept a borrow of any duration.
     pub(crate) fn rg_callable_accepts_any_borrow(&mut self, arg: &Expr, t: Ty, bound: &str, generics: &[(String, Vec<String>)]) -> bool {
         let Some(slots) = elided_callable_inputs(self.prog, t, bound, generics) else { return true };
@@ -4731,7 +4766,7 @@ impl Cx<'_> {
                 *v == STATIC || self.rg.univ.iter().any(|(u, _)| u == v) || self.rg.call_lts.contains(v)
             }
         })) {
-            return false;
+            return self.rg_bound_proves_callable(arg);
         }
         // A function item's own lifetime is early-bound when used in an outlives bound.
         let mut item = strip(arg);
@@ -7433,7 +7468,14 @@ impl Cx<'_> {
         } else {
             self.rg_autoref(recv, receiver)
         };
-        self.rg.calls.insert(e as *const Expr as usize, (result, vec![region]));
+        let mut tree = vec![region];
+        if let (Ty::Box(inner), Ty::Ref(_, item)) = (receiver, result)
+            && inner == item && count(self.prog, *inner, 0).is_some_and(|n| n > 0)
+            && let Some((t, tr)) = self.rt_expr(recv) && t == receiver
+        {
+            tree.extend(tr);
+        }
+        self.rg.calls.insert(e as *const Expr as usize, (result, tree));
     }
 
     /// The tree of the receiver of a call through a trait object to a method of `impl dyn Tr` (rg.recv): a
@@ -7494,7 +7536,7 @@ impl Cx<'_> {
             .flatten()
             .filter(|r| count(prog, ret, 0) == Some(r.len()) && !r.is_empty());
         // (its captures' regions that are universal here: the function's own, related as it knows)
-        let (caps, known, lts, self_tree, async_codes, ph) = self.rg_capture_codes(cid, async_ret.as_ref(), is_async_body);
+        let (caps, known, open, lts, self_tree, async_codes, ph) = self.rg_capture_codes(cid, async_ret.as_ref(), is_async_body);
         // (an `async fn`'s `impl Trait` output (Rg::async_opaque): the codes of the lifetimes it names; not followed
         // where one is not the fn's)
         let opaque = is_async_body.then(|| self.rg.async_opaque.clone()).flatten().and_then(|(names, outlives)| {
@@ -7601,7 +7643,7 @@ impl Cx<'_> {
         }
         let mut g = self.insts.lock().unwrap();
         let async_body = is_async_body;
-        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, lts, self_tree, async_body, ph, opaque }));
+        g.closure_rg.insert(cid, Box::new(crate::program::CloRg { codes, named_external_regions, caps, known, open, lts, self_tree, async_body, ph, opaque }));
         g.fx_log.push(cid);
     }
 
@@ -7815,12 +7857,12 @@ impl Cx<'_> {
     /// it knows of them; its named lifetimes
     #[allow(clippy::type_complexity)]
     #[allow(clippy::type_complexity)]
-    fn rg_capture_codes(&mut self, cid: u32, ret: Option<&RT>, async_body: bool) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(String, u8)>, Option<(Ty, Vec<u8>)>, Option<Vec<u8>>, Vec<(u32, u8)>) {
+    fn rg_capture_codes(&mut self, cid: u32, ret: Option<&RT>, async_body: bool) -> (Vec<Option<Vec<u8>>>, Vec<(u8, u8)>, Vec<(u8, u8)>, Vec<(String, u8)>, Option<(Ty, Vec<u8>)>, Option<Vec<u8>>, Vec<(u32, u8)>) {
         let prog = self.prog;
-        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![], None, None, vec![]) };
+        let Some(cd) = prog.closures.get(&cid) else { return (vec![], vec![], vec![], vec![], None, None, vec![]) };
         let marks = self.rg_callable_param_caps(&cd.captures);
         if !self.rg_on() {
-            return (marks, vec![], vec![], None, None, vec![]);
+            return (marks, vec![], vec![], vec![], None, None, vec![]);
         }
         let mut us: Vec<u32> = vec![];
         let code = |us: &mut Vec<u32>, v: u32| -> u8 {
@@ -7886,7 +7928,25 @@ impl Cx<'_> {
             .filter(|&&(a, _)| a != STATIC)
             .filter_map(|&(a, b)| Some((code_of(&us, a)?, code_of(&us, b)?)))
             .collect();
-        (caps, known, lts, self_tree, ret_codes, ph)
+        // (and what this function, a closure itself, leaves to its caller: a region from outside it, or of its result,
+        // that flows into one of the function it is in or must be 'static (Rg::check))
+        let mut open = vec![];
+        if self.rg.in_closure {
+            let rg = &self.rg;
+            for (i, &a) in us.iter().enumerate() {
+                let code = |i: usize| CLO_U + i as u8;
+                if rg.externals.contains(&a) && a != rg.env_r || rg.open.contains(&(a, STATIC)) {
+                    open.push((code(i), R_STATIC));
+                }
+                for (j, &b) in us.iter().enumerate().skip(i + 1) {
+                    let outside = |a: u32, b: u32| rg.externals.contains(&a) && rg.outer_univ.contains(&b) || rg.soft.contains(&a);
+                    if outside(a, b) || outside(b, a) || rg.open.contains(&(a, b)) {
+                        open.extend([(code(i), code(j)), (code(j), code(i))]);
+                    }
+                }
+            }
+        }
+        (caps, known, open, lts, self_tree, ret_codes, ph)
     }
 
     /// A closure's body begins: its parameters' trees and its result's from its region signature; what it
@@ -7926,7 +7986,7 @@ impl Cx<'_> {
     /// const C: &'a u32 = &22; }`): its value is of the regions the path writes on the self type for them, a fresh one
     /// where it writes none (returned as `&'static u32`: "lifetime may not live long enough")
     pub(crate) fn rg_const_regions(&mut self, e: &Expr, ci: u32, t: Ty) {
-        let Some((codes, self_slots, trait_lts)) = self.prog.const_regions.get(&ci) else { return };
+        let Some((codes, self_slots, trait_lts, types)) = self.prog.const_regions.get(&ci) else { return };
         if codes.contains(&R_STATIC) && codes.first() == Some(&R_FN) { self.rg_late_on(); }
         if !self.rg_on() {
             return;
@@ -7969,7 +8029,7 @@ impl Cx<'_> {
             }
             None => vec![],
         };
-        let n = codes.iter().chain(self_slots).filter(|&&c| c < R_STATIC).map(|&c| c as usize + 1).max().unwrap_or(0);
+        let n = codes.iter().chain(self_slots).chain(types.iter().flat_map(|(_, codes)| codes)).filter(|&&c| c < R_STATIC).map(|&c| c as usize + 1).max().unwrap_or(0);
         let mut lts = vec![];
         for k in 0..n {
             let at = self_slots.iter().position(|&c| c as usize == k).filter(|_| written.len() == self_slots.len());
@@ -7987,6 +8047,15 @@ impl Cx<'_> {
                 }
             };
             lts.push(v);
+        }
+        // (the impl's types are well formed, as it assumes: `impl<'a, 'b> Evil<'a, 'b> { const C: fn(&'b u32) -> &'a u32 }` of a
+        // `struct Evil<'a, 'b: 'a>`)
+        for (syntax, codes) in types {
+            if let Ok(ty) = prog.resolve_env(syntax, &crate::program::TyEnv::default())
+                && let Some(tree) = self.rg.instantiate(prog, ty, Some(codes), &lts, &[], &mut |me| me.var())
+            {
+                self.rg.wf(prog, ty, &tree, super::borrowck::pos(e));
+            }
         }
         let codes = codes.clone();
         if let Some(tree) = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var()) {
@@ -8084,6 +8153,10 @@ impl Cx<'_> {
         for &(a, b) in &clo.known {
             let (x, y) = (reg(&mut rg, a), reg(&mut rg, b));
             rg.known.push((x, y));
+        }
+        for &(a, b) in &clo.open {
+            let (x, y) = (reg(&mut rg, a), reg(&mut rg, b));
+            rg.open.push((x, y));
         }
         self.rg = rg;
     }
@@ -8350,6 +8423,13 @@ impl Cx<'_> {
             if tree.len() != n {
                 return;
             }
+            tree
+        } else if let (Ty::Box(inner), Ty::Ref(_, item)) = (lt, t)
+            && inner == item && rtr.len() - k + 1 == n
+        {
+            // Borrowing the box does not shorten lifetimes inside its contents.
+            let mut tree = vec![r];
+            tree.extend_from_slice(&rtr[k..]);
             tree
         } else if let Ty::Slice(elem) | Ty::Array(elem, _) = lt
             && rtr.len() > k

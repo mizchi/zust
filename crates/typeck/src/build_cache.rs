@@ -58,9 +58,17 @@ impl Rd<'_> {
         }
         Some(v)
     }
+    // Lengths, flags and small offsets in a blob usually fit in a
+    // single byte. Keep only that case inline at each field read.
+    #[inline]
     pub fn uv(&mut self) -> Option<u64> {
-        let mut v = 0u64;
-        let mut sh = 0;
+        let first = self.u8()?;
+        if first < 128 { Some(first as u64) } else { self.uv_tail(first) }
+    }
+    #[inline(never)]
+    fn uv_tail(&mut self, first: u8) -> Option<u64> {
+        let mut v = (first & 0x7f) as u64;
+        let mut sh = 7;
         loop {
             let b = self.u8()?;
             v |= ((b & 0x7F) as u64) << sh;
@@ -145,11 +153,33 @@ fn write_delta(out: &mut Vec<u8>, old: &[u8], new: &[u8]) {
     out[mark] = runs + 1;
 }
 
+// The scalar memcmp in musl walks long runs of identical instructions
+// byte by byte. Compare full blocks for equality first, keeping the same
+// lexicographic order within the first differing block and the tail.
+fn compare_payloads(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let length = a.len().cmp(&b.len());
+    if !length.is_eq() {
+        return length;
+    }
+    if cfg!(target_env = "musl") {
+        let (left, tail_a) = a.as_chunks::<16>();
+        let (right, tail_b) = b.as_chunks::<16>();
+        for (x, y) in left.iter().zip(right) {
+            if x != y {
+                return x.cmp(y);
+            }
+        }
+        tail_a.cmp(tail_b)
+    } else {
+        a.cmp(b)
+    }
+}
+
 fn pack(entries: &mut [(Key, &[u8])], size: usize) -> Vec<u8> {
     // A delta is relative to the preceding entry. Group equal-sized
     // blobs by common prefix too, so interleaved instantiations of the
     // same length do not pay for an unrelated body at every step.
-    entries.sort_unstable_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(b.1)));
+    entries.sort_unstable_by(|a, b| compare_payloads(a.1, b.1));
     let mut out = Vec::with_capacity(size / 4);
     out.extend_from_slice(PACKED);
     out.extend_from_slice(&(size as u64).to_le_bytes());
@@ -668,7 +698,7 @@ fn encode_blob_with(b: &Blob, prog: &Program, out: &mut Vec<u8>, put: impl Fn(&m
     for f in &b.clo_facts {
         put_bytes(out, prog.names[f.body as usize].as_bytes());
         out.push(f.kind_free as u8 | (f.rg.is_some() as u8) << 1 | (f.once as u8) << 2 | ((!f.param_bounds.is_empty()) as u8) << 3 | (f.want.is_some() as u8) << 4 | (f.path_callback as u8) << 5
-            | ((!f.path_captures.is_empty()) as u8) << 6);
+            | ((!f.path_captures.is_empty()) as u8) << 6 | (f.bound_calls.is_some() as u8) << 7);
         if !f.path_captures.is_empty() {
             put_uv(out, f.path_captures.len() as u64);
             for name in &f.path_captures {
@@ -697,6 +727,10 @@ fn encode_blob_with(b: &Blob, prog: &Program, out: &mut Vec<u8>, put: impl Fn(&m
             for &(l, s) in &rg.known {
                 out.extend_from_slice(&[l, s]);
             }
+            put_uv(out, rg.open.len() as u64);
+            for &(l, s) in &rg.open {
+                out.extend_from_slice(&[l, s]);
+            }
             put_uv(out, rg.lts.len() as u64);
             for (n, c) in &rg.lts {
                 put_bytes(out, n.as_bytes());
@@ -707,6 +741,20 @@ fn encode_blob_with(b: &Blob, prog: &Program, out: &mut Vec<u8>, put: impl Fn(&m
             put_uv(out, f.param_bounds.len() as u64);
             for &(input, parameter) in &f.param_bounds {
                 out.extend_from_slice(&[input, parameter]);
+            }
+        }
+        if let Some(calls) = &f.bound_calls {
+            out.extend_from_slice(&calls.0.to_le_bytes());
+            put_uv(out, calls.1.len() as u64);
+            for (at, e, call) in &calls.1 {
+                put_uv(out, at.line as u64);
+                put_uv(out, at.col as u64);
+                out.extend_from_slice(&e.to_le_bytes());
+                put_bytes(out, call.tr.as_bytes());
+                out.extend_from_slice(&[call.steps, call.pointer as u8 | (call.bound.is_some() as u8) << 1]);
+                if let Some(bound) = &call.bound {
+                    put_bytes(out, bound.as_bytes());
+                }
             }
         }
     }
@@ -742,6 +790,9 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
             rg.known.push((r.u8()?, r.u8()?));
         }
         for _ in 0..r.uv()? {
+            rg.open.push((r.u8()?, r.u8()?));
+        }
+        for _ in 0..r.uv()? {
             let n = get_name(r)?.to_string();
             rg.lts.push((n, r.u8()?));
         }
@@ -755,7 +806,22 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
             param_bounds.push((r.u8()?, r.u8()?));
         }
     }
-    Some(CloFact { body, path_captures, path_callback: fl & 32 != 0, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg, param_bounds, want, made: w & 2 != 0 })
+    let bound_calls = if fl & 128 != 0 {
+        let hash = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+        let mut calls = Vec::new();
+        for _ in 0..r.uv()? {
+            let at = crate::parse::Pos { line: r.uv()? as u32, col: r.uv()? as u32 };
+            let e = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+            let tr = get_name(r)?.to_string();
+            let (steps, flags) = (r.u8()?, r.u8()?);
+            let bound = if flags & 2 != 0 { Some(get_name(r)?.to_string()) } else { None };
+            calls.push((at, e, crate::program::BoundCall { tr, bound, steps, pointer: flags & 1 != 0 }));
+        }
+        Some(crate::program::ClosureCalls::new((hash, calls)))
+    } else {
+        None
+    };
+    Some(CloFact { bound_calls, body, path_captures, path_callback: fl & 32 != 0, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg, param_bounds, want, made: w & 2 != 0 })
 }
 
 /// The inverse of encode_blob. Callee instances are requested again from insts
@@ -868,7 +934,7 @@ fn decode_blob_with(d: &[u8], prog: &Program, insts: &Mutex<Insts>, get: impl Fn
 
 #[cfg(test)]
 mod save_tests {
-    use super::{BuildCache, FxMap, Key, PACKED, Rd, put_uv, unpack};
+    use super::{BuildCache, FxMap, Key, PACKED, Rd, compare_payloads, put_uv, unpack};
 
     #[test]
     fn runtime_names_and_literal_names_round_trip() {
@@ -943,6 +1009,24 @@ mod save_tests {
     }
 
     #[test]
+    fn payload_order_matches_length_then_bytes() {
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 128, 319] {
+            let a = vec![127; len];
+            let mut b = a.clone();
+            assert!(compare_payloads(&a, &b).is_eq());
+            for i in 0..len {
+                b[i] = if i % 2 == 0 { 0 } else { 255 };
+                assert_eq!(compare_payloads(&a, &b), a.cmp(&b));
+                b[i] = a[i];
+            }
+            b.push(0);
+            b[0] = 0;
+            assert!(compare_payloads(&a, &b).is_lt());
+            assert!(compare_payloads(&b, &a).is_gt());
+        }
+    }
+
+    #[test]
     fn compact_interleaved_code_families() {
         let values: Vec<_> = (0..64u8).map(|i| {
             let mut code = vec![i % 4; 512];
@@ -958,6 +1042,25 @@ mod save_tests {
         for (i, value) in values.iter().enumerate() {
             let (a, b) = index[&(i as u64)];
             assert_eq!(&data[a..b], value);
+        }
+    }
+
+    #[test]
+    fn adjacent_short_and_long_integers() {
+        let values = [0, 127, 128, 1, 16383, 16384, u64::MAX, 0];
+        let mut d = Vec::new();
+        for value in values {
+            put_uv(&mut d, value);
+        }
+        let mut rd = Rd { d: &d, pos: 0 };
+        for value in values {
+            assert_eq!(rd.uv(), Some(value));
+        }
+        assert_eq!(rd.pos, d.len());
+        assert_eq!(rd.uv(), None);
+        for len in 1..=11 {
+            let mut truncated = Rd { d: &[0x80; 11][..len], pos: 0 };
+            assert_eq!(truncated.uv(), None);
         }
     }
 

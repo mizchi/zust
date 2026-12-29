@@ -47,9 +47,8 @@ $ZUST_REALWORLD_WORK, so that paths, which go into the build, do not move the co
 
 Each scenario is timed (the median of --reps builds) and, with valgrind, its instructions are counted (cachegrind,
 -j 1, every process the build starts: zago with zustc's work in it, the toolchain's proc-macro server, the linker),
-split by process. The counts are taken in builds under valgrind only, after one that is not counted: zustc keys its
-caches by the compiler's identity, which under valgrind is valgrind's, so a build under valgrind after a native one
-compiles every crate again. Instruction counts move by well under 1% from run to run; times move by 10-30% on a shared
+split by process. One unmeasured build under valgrind warms the cache under the same conditions as the
+measured runs. Instruction counts move by well under 1% from run to run; times move by 10-30% on a shared
 machine. The phases (ZUSTC_PROF and `zago --time`) of an edit-app build show where its time goes.
 
 The same scenarios are then timed with other build tools, each in WORK/<app>-<tool>, for comparison (--tools, default
@@ -632,10 +631,8 @@ def measure(app, reps, vg):
 
 
 def counts(d, app, n):
-    """The instructions of each scenario, in builds under valgrind only. zustc keys its caches by the compiler's
-    identity, the stat of /proc/self/exe, which under valgrind is valgrind's: a build under valgrind after a native one
-    compiles every crate's functions again (and a native one after it too). So one build under valgrind comes first
-    and is not counted. edit-type is made on top of edit-app (a build to undo edit-app would cost as much as it)"""
+    """The instructions of each scenario under valgrind, after an unmeasured warm-up build.
+    edit-type is made on top of edit-app (a build to undo edit-app would cost as much as it)"""
     total, by = {}, {}
     instructions(build_cmd(1), d)
     # (the least of 3, as the KPIs take it)
