@@ -1083,7 +1083,11 @@ fn self_in_text(t: &str, self_ty: Option<&TySyn>) -> String {
     let mut i = 0;
     while i < t.len() {
         let word = |j: usize| j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_');
-        if t[i..].starts_with("Self") && (i == 0 || !word(i - 1)) && !word(i + 4) {
+        // (a string's text is no path: `"Self as ".len()`)
+        if let Some(n) = quoted_len(&t[i..], &out) {
+            out.push_str(&t[i..i + n]);
+            i += n;
+        } else if t[i..].starts_with("Self") && (i == 0 || !word(i - 1)) && !word(i + 4) {
             out.push_str(&n);
             i += 4;
         } else {
@@ -1093,6 +1097,25 @@ fn self_in_text(t: &str, self_ty: Option<&TySyn>) -> String {
         }
     }
     out
+}
+
+/// The length of the string literal that t begins with (its quotes with it), after the text `before` (`r#`)
+fn quoted_len(t: &str, before: &str) -> Option<usize> {
+    if t.starts_with("'\"'") {
+        return Some(3);
+    }
+    let body = t.strip_prefix('"')?;
+    let hashes = before.len() - before.trim_end_matches('#').len();
+    if before[..before.len() - hashes].ends_with('r') {
+        let end = format!("\"{}", "#".repeat(hashes));
+        return Some(body.find(&end)? + 1 + end.len());
+    }
+    let mut escaped = false;
+    body.bytes().position(|c| {
+        let end = c == b'"' && !escaped;
+        escaped = c == b'\\' && !escaped;
+        end
+    }).map(|k| k + 2)
 }
 
 fn self_name(a: &str, self_ty: Option<&TySyn>) -> String {

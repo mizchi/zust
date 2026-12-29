@@ -13153,7 +13153,7 @@ impl Program {
     /// Resolve a primitive type before layouts and the full type resolver are available.
     /// Follow just the alias body and the arguments it actually uses. An explicit argument
     /// keeps its caller's bindings. A default can see the earlier parameters of its alias.
-    fn early_prim_ty<'a>(&'a self, mut ty: &'a TySyn) -> Option<Ty> {
+    pub(crate) fn early_prim_ty<'a>(&'a self, mut ty: &'a TySyn) -> Option<Ty> {
         struct Binding<'a> {
             name: &'a str,
             value: &'a TySyn,
@@ -20915,7 +20915,7 @@ impl Program {
             Expr::MethodCall(recv, method, types, args, _) if matches!(method.as_str(), "is_some" | "is_none")
                 && types.is_empty() && args.is_empty() && let Some(some) = crate::ast_consteval::const_option_some(self, recv, depth) =>
             {
-                boolean(some == (method == "is_some"))
+                boolean(some? == (method == "is_some"))
             }
             Expr::MethodCall(recv, method, types, args, span) if types.is_empty() && args.is_empty()
                 && let Some(result) = self.const_unit_variant_method(recv, method, depth, span.start) =>

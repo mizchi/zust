@@ -28609,6 +28609,19 @@ fn a_path_of_a_trait_constant_names_one_that_the_type_has() {
     }
 }
 
+/// `Some(x).is_some()` in a constant evaluates x, and is of std's `Some`
+#[test]
+fn a_constants_option_is_stds_and_evaluates_what_it_holds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let fail = "const fn fail() -> u8 { panic!(\"x\") }\n";
+    for body in ["static V: bool = Some::<u8>(fail()).is_some();", "const V: bool = Some(fail()).is_none();"] {
+        let errors = check(&format!("{fail}{body}\nfn main() {{ let _ = V; }}\n"));
+        assert!(errors.len() == 1 && errors[0].line == 2 && errors[0].msg.contains("evaluation panicked: x (E0080)"), "{body} {errors:?}");
+    }
+    let errors = check("const fn two() -> u8 { 2 }\nconst V: bool = Some(two()).is_some();\nstatic A: [u8; Some(two()).is_some() as usize] = [1];\nfn main() { let _ = (V, A[0]); }\n");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// A check after one that was saved sees that an impl or a bound which gave a path its constant is gone
 #[test]
 fn a_saved_check_sees_the_changed_impls_of_a_trait_constant() {

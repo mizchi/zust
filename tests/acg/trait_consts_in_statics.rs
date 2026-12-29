@@ -77,6 +77,33 @@ const Y: f32 = 7.41;
 static XY: f32 = X * Y * 7.95;
 static XD: f64 = (X / Y - 0.1) as f64;
 
+// (a result's type by an alias, what an `Option` holds, `Self` in a string)
+type Single = f32;
+type Double = f64;
+const fn single() -> Single {
+    16777217.0
+}
+const fn double() -> Double {
+    1.5
+}
+static SD: f64 = single() as f64;
+static DD2: f64 = double() as f64;
+static DS: f32 = double() as f32;
+const fn two() -> u8 {
+    2
+}
+const OP: (Option<u8>, Option<&str>) = (Some(two()), None);
+static OS: bool = OP.0.is_some();
+static ON: bool = OP.1.is_none();
+static OV: bool = Some(two() - 2).is_some();
+struct L {
+    a: [u8; "Self as ".len()],
+    b: [u8; Self::N * b"Self::".len()],
+}
+impl L {
+    const N: usize = 2;
+}
+
 fn c<T: Tr<X>, X>() -> &'static P {
     &<T as Tr<X>>::C
 }
@@ -96,4 +123,7 @@ fn main() {
     println!("{:?} {:?} {:?}", c::<S, u8>(), c::<S, bool>(), c::<W<(u8, S)>, u8>());
     println!("{} {} {}", d::<S, u8>(), d::<S, bool>(), d::<W<(u8, S)>, u8>());
     println!("{:?} {:?} {:?}", s::<S>(), s::<E>(), s::<[E; 2]>());
+    println!("{:?} {:?} {:?} {:?}", SD, DD2, DS, [OS, ON, OV]);
+    let l = L { a: [0; 8], b: [0; 12] };
+    println!("{} {}", l.a.len(), l.b.len());
 }

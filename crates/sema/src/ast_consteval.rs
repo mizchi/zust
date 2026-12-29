@@ -358,7 +358,7 @@ pub(crate) fn any_trait_const_value(prog: &Program, q: Option<&crate::parse::Ty>
 fn single_literals(e: &Expr) -> Expr {
     let boxed = |x: &Expr| Box::new(single_literals(x));
     match e {
-        Expr::Lit(text, at) if text.ends_with(|c: char| c.is_ascii_digit() || c == '.') && !text.starts_with("0x") => {
+        Expr::Lit(text, at) if text.ends_with(|c: char| c.is_ascii_digit() || c == '.') && !text.starts_with("0x") && !text.ends_with("f32") => {
             Expr::Lit(format!("{text}{}f32", if text.ends_with('.') { "0" } else { "" }).into(), *at)
         }
         Expr::Paren(x) => Expr::Paren(boxed(x)),
@@ -4013,6 +4013,8 @@ fn eval_float(prog: &Program, e: &Expr, ty: Ty, depth: u32) -> R<f64> {
 /// The float type that e has whatever is expected of it, and `f64` for a literal without a suffix. None for another type
 fn const_float_type(prog: &Program, e: &Expr, depth: u32) -> Option<Ty> {
     let float = |ty: Ty| matches!(ty, Ty::F32 | Ty::F64).then_some(ty);
+    // (by an alias too: `type Float = f64;`)
+    let named = |name: &str| Ty::prim(name).or_else(|| prog.early_prim_ty(&crate::types::TySyn::Named(name.to_string()))).and_then(float);
     if depth > 64 {
         return None;
     }
@@ -4029,14 +4031,14 @@ fn const_float_type(prog: &Program, e: &Expr, depth: u32) -> Option<Ty> {
             Some(if a == Ty::F32 || b == Ty::F32 { Ty::F32 } else { Ty::F64 })
         }
         Expr::Cast(_, ty) => match &**ty {
-            crate::parse::Ty::Path(None, p) => Ty::prim(ident(p)?).and_then(float),
+            crate::parse::Ty::Path(None, p) => named(ident(p)?),
             _ => None,
         },
         Expr::Call(f, _) => {
             let Expr::Path(None, p) = strip_parens(f) else { return None };
             match p.segs.as_slice() {
-                [owner, name] if name.name == "from_bits" => Ty::prim(&owner.name).and_then(float),
-                _ => Ty::prim(&prog.const_fn_tys.get(ident(p)?)?.1).and_then(float),
+                [owner, name] if name.name == "from_bits" => named(&owner.name),
+                _ => named(&prog.const_fn_tys.get(ident(p)?)?.1),
             }
         }
         Expr::Path(q, p) => {
@@ -4083,17 +4085,40 @@ fn const_constructed(prog: &Program, e: &Expr, depth: u32) -> Option<Expr> {
     }
 }
 
-/// Whether a constant's value is `Some(..)`, of an `Option`'s constructors
+/// Whether a constant's value is `Some(..)`, of an `Option`'s constructors. None for one not read here; an error where
+/// what the `Some` holds has none (`Some(fail()).is_some()`)
 #[cold]
-pub(crate) fn const_option_some(prog: &Program, e: &Expr, depth: u32) -> Option<bool> {
+pub(crate) fn const_option_some(prog: &Program, e: &Expr, depth: u32) -> Option<Result<bool, String>> {
     let made = const_constructed(prog, e, depth)?;
     let callee = if let Expr::Call(f, _) = &made { strip_parens(f) } else { &made };
     let Expr::Path(None, p) = callee else { return None };
-    let owned = p.segs.len() == 1 || p.segs[p.segs.len() - 2].name == "Option";
-    match (&made, p.segs[p.segs.len() - 1].name.as_str()) {
-        (Expr::Call(_, args), "Some") if owned && args.len() == 1 => Some(true),
-        (Expr::Path(..), "None") if owned => Some(false),
+    let name = p.segs[p.segs.len() - 1].name.as_str();
+    // (`const fn Some(..)`, `struct Some(..)` of the program's own)
+    let owned = match p.segs.as_slice() {
+        [_] => !prog.index.contains_key(name) && !prog.struct_index.contains_key(name) && !prog.const_index.contains_key(name),
+        segs => segs[segs.len() - 2].name == "Option",
+    };
+    match (&made, name) {
+        (Expr::Call(_, args), "Some") if owned && let [held] = args.as_slice() => {
+            if held_evaluates(held) {
+                return Some(Ok(true));
+            }
+            Some(prog.eval_const(held, 0).map(|_| true))
+        }
+        (Expr::Path(..), "None") if owned => Some(Ok(false)),
         _ => None,
+    }
+}
+
+/// An expression whose evaluation cannot fail: literals, constants and what is made of them
+fn held_evaluates(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(..) | Expr::Path(..) => true,
+        Expr::Paren(x) | Expr::Ref(_, x) => held_evaluates(x),
+        Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().all(held_evaluates),
+        Expr::Struct(_, fields, None) => fields.iter().all(|(_, x)| held_evaluates(x)),
+        Expr::Call(f, args) => matches!(strip_parens(f), Expr::Path(None, p) if matches!(p.segs[p.segs.len() - 1].name.as_str(), "Some" | "Ok" | "Err")) && args.iter().all(held_evaluates),
+        _ => false,
     }
 }
 
