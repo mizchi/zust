@@ -20140,7 +20140,9 @@ impl Cx<'_> {
                 // `LineProgramHeader::parse(input, ..)?` of a `fn parse(input: &mut R, ..) ->
                 // Result<LineProgramHeader<R>>` with `input = &mut section.clone()`)
                 && (if parameter_contents && matches!(pt, Ty::Ref(m, _) if m == mutable)
-                    || matches!(pt, Ty::Ref(..)) && !store_args.contains(&(i + skip)) && self.ret_names_no_region(id)
+                    || matches!(pt, Ty::Ref(..)) && !store_args.contains(&(i + skip))
+                        // (one that can hold something: not a `Result<String, Error>` or an `i64`)
+                        && (self.prog.has_param(sig0.ret) || self.bk_ty(sig0.ret).1) && self.ret_names_no_region(id)
                 {
                     true
                 } else if mutable {
