@@ -18,11 +18,11 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-29 06:32 UTC on `c19a983`: 680 of 887 crates build (90.1% of their downloads); 7290 errors in 191 packages.
+Survey of 2026-12-30 03:01 UTC on `9347c13`: 682 of 887 crates build (90.1% of their downloads); 7285 errors in 188 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.8% | 13 |
+| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.7% | 12 |
 | 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.7% | 3 |
 | 3 | unsupported expression in constant | none yet | 0.6% | 4 |
 | 4 | false E0277 from recursive impls (typenum) | none yet (closed [#660](https://github.com/mizchi/zust/issues/660)) | 0.5% | 5 |
@@ -32,8 +32,8 @@ Survey of 2026-12-29 06:32 UTC on `c19a983`: 680 of 887 crates build (90.1% of t
 | 8 | `…` needs a turbofish: `…` | none yet | 0.3% | 0 |
 | 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.2% | 0 |
 | 10 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.2% | 1 |
-| 11 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.2% | 0 |
-| 12 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 1 |
+| 11 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 1 |
+| 12 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -41,9 +41,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 |---|---|---:|---:|---|
 | T2 | [#144](https://github.com/mizchi/zust/issues/144) | 0.0% | 1 | `impl<T: Tr> Tr for &T` |
 
-The next tier of the ratchet, the top 500: 17 crates to make build, 19 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): serde_yaml, tar, opentelemetry_sdk, clang-sys, prost-build, backtrace, image, camino, jni, twox-hash, elliptic-curve (+1), p256, proptest (+1), criterion (+1), addr2line (+1).
+The next tier of the ratchet, the top 500: 17 crates to make build, 19 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): image, serde_yaml, tar, opentelemetry_sdk, clang-sys, prost-build, backtrace, camino, jni, twox-hash, elliptic-curve (+1), p256, proptest (+1), criterion (+1), addr2line (+1).
 
-No issue yet, the next to file: mismatched types (to sort by cause) (1.8%, closed #259); methods zustc does not find (std methods the prelude lacks; … (0.7%, closed #256); unsupported expression in constant (0.6%); false E0277 from recursive impls (typenum) (0.5%, closed #660); type parameters left unsolved (const generics, `_` in turbof… (0.3%, closed #659).
+No issue yet, the next to file: mismatched types (to sort by cause) (1.7%, closed #259); methods zustc does not find (std methods the prelude lacks; … (0.7%, closed #256); unsupported expression in constant (0.6%); false E0277 from recursive impls (typenum) (0.5%, closed #660); type parameters left unsolved (const generics, `_` in turbof… (0.3%, closed #659).
 
 <!-- /crate-priorities -->
 
