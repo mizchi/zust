@@ -1973,7 +1973,10 @@ impl<'p> Solver<'p> {
                 for (a, &vv) in sargs.iter().zip(&vars) {
                     if let Ty::Param(i) = a {
                         if let Some(slot) = pv.get_mut(*i as usize) {
-                            *slot = Some(vv);
+                            // (`impl<A> Group for (A, A)`, the one impl it may be: both parts are of A's type)
+                            if let Some(first) = slot.replace(vv) && defs.clone().next().is_none() && !prog.blanket_traits.contains(&def.trait_name) {
+                                self.unify(first, vv);
+                            }
                         }
                     }
                 }
@@ -2285,7 +2288,7 @@ impl<'p> Solver<'p> {
                 // `Literal::exact(vec![])`): std's `From<T> for T`, so that Vec)
                 if let Some(x) = b.trim_start().strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')) {
                     let r = self.find(v);
-                    let want = crate::ast_summary::ty_of_text(x.trim(), None).map(|ts| self.prog.resolve_g(&ts, &names));
+                    let want = crate::ast_summary::ty_of_text(x.trim(), None).map(|ts| self.prog.resolve_param_bound(&ts, generics, &names));
                     // A number converts to Option<N> through From<N>; a
                     // Some(number) uses the identity conversion instead.
                     if let Some(Ok(target @ Ty::Struct(sid))) = want
@@ -2321,7 +2324,7 @@ impl<'p> Solver<'p> {
                     let rest = b.trim_start().strip_prefix(tr)?.trim_start().strip_prefix('<')?.strip_suffix('>')?.trim();
                     Some((tr, rest.strip_prefix('[')?.strip_suffix(']')?.trim()))
                 }) && !self.prog.user_traits.contains(tr)
-                    && let Some(Ok(item)) = crate::ast_summary::ty_of_text(x, None).map(|ts| self.prog.resolve_g(&ts, &names))
+                    && let Some(Ok(item)) = crate::ast_summary::ty_of_text(x, None).map(|ts| self.prog.resolve_param_bound(&ts, generics, &names))
                     && (item.is_int() || item.is_float())
                 {
                     let mut r = self.find(v);
@@ -2377,7 +2380,7 @@ impl<'p> Solver<'p> {
                     if !complete || subject.is_some() {
                         let Some((_, arguments)) = crate::ast_summary::bound_args(b) else { continue };
                         let Some(args) = arguments.iter().map(|argument| {
-                            let written = self.prog.resolve_g(argument, &names).ok()?;
+                            let written = self.prog.resolve_param_bound(argument, generics, &names).ok()?;
                             let variable = self.known_g(written, pv);
                             self.known_in_full(variable, 0).then(|| self.resolve(variable)).flatten()
                         }).collect::<Option<Vec<_>>>() else { continue };
@@ -2394,7 +2397,7 @@ impl<'p> Solver<'p> {
                             let wanted = if project_result {
                                 self.prog.resolve_callable_bound_type(&wanted, &names, generics, None)
                             } else {
-                                self.prog.resolve_g(&wanted, &names)
+                                self.prog.resolve_param_bound(&wanted, generics, &names)
                             };
                             let Ok(wanted) = wanted else { continue };
                             let actual = project_result.then(|| self.result_projection_component(v, tr, &member, 0)).flatten().or_else(|| {
@@ -2422,7 +2425,7 @@ impl<'p> Solver<'p> {
                         if an != "Output" {
                             continue;
                         }
-                        let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
+                        let Ok(want) = self.prog.resolve_param_bound(&ts, generics, &names) else { continue };
                         let w = self.known_g(want, pv);
                         self.unify(v, w);
                     }
@@ -2435,7 +2438,7 @@ impl<'p> Solver<'p> {
                     && let Some(target) = self.builtin_deref_var(v)
                 {
                     for (name, syn) in crate::ast_summary::assoc_bindings(b) {
-                        if name == "Target" && let Ok(want) = self.prog.resolve_g(&syn, &names) {
+                        if name == "Target" && let Ok(want) = self.prog.resolve_param_bound(&syn, generics, &names) {
                             let w = self.known_g(want, pv);
                             self.unify(w, target);
                         }
@@ -2469,7 +2472,7 @@ impl<'p> Solver<'p> {
                     }
                 };
                 for (an, ts) in crate::ast_summary::assoc_bindings(b) {
-                    let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
+                    let Ok(want) = self.prog.resolve_param_bound(&ts, generics, &names) else { continue };
                     let w = self.known_g(want, pv);
                     // (std's `IntoIterator for Vec<T>` / `[T; N]` by value: its Item is T, `I: IntoIterator<Item = R>`
                     // given `vec![]` (regex-syntax's `ClassUnicode::new(vec![])`); not a reference's, whose Item is &T)
@@ -3567,6 +3570,22 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// The element of the Vec, array or slice an Rc or an Arc shares, also through references: what `s.iter()` goes
+    /// over of an `s: Rc<Vec<T>>`
+    pub fn rc_elem(&mut self, v: u32) -> Option<u32> {
+        let v = self.deref_expr(v);
+        let r = self.find(v);
+        let inner = match self.shape[r as usize] {
+            Some(Shape::Known(t)) => {
+                let (_, inner) = self.prog.rc_receiver(t)?;
+                self.known(inner)
+            }
+            Some(Shape::Adt(base, start, 1)) if self.prog.is_prelude_rc(base) => self.adt_args[start as usize],
+            _ => return None,
+        };
+        self.rc_elem(inner).or_else(|| self.elem_of(inner))
+    }
+
     /// The element of std's `Cow<[T]>` (the prelude's `Cow<T>`), through references: what a range of it, `c[a..b]`,
     /// is a slice of, by its Deref
     pub fn cow_elem(&mut self, v: u32) -> Option<u32> {
@@ -4004,6 +4023,7 @@ impl<'p> Solver<'p> {
             ..original.clone()
         };
         let env = crate::program::TyEnv {
+            root: None,
             self_sid,
             self_ty,
             params: original.generics.iter().map(|g| g.0.clone()).zip(types).collect(),

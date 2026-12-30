@@ -1385,6 +1385,28 @@ fn dyn_names_lifetime(n: &str) -> bool {
     })
 }
 
+/// Whether the name of a placeholder's associated type (Program::assoc_placeholder), `<T as Foo<'a>>::Bar#`, has a
+/// lifetime in its trait's arguments: the value may borrow for it, whatever the type is
+#[cold]
+fn projection_names_lifetime(name: &str) -> bool {
+    name.starts_with('<') && name.rsplit_once(">::").is_some_and(|(of, _)| of.contains('\''))
+}
+
+/// Whether all that a value of type t may borrow for is the lifetimes of such associated types (projection_names_lifetime),
+/// `Result<<V as Seed<'de>>::Value, Error>`: what a call that gives one takes is in it only where the signature says so
+#[cold]
+#[inline(never)]
+pub(crate) fn borrows_by_projection(prog: &Program, t: Ty, depth: u32) -> bool {
+    match t {
+        Ty::Struct(s) if prog.is_placeholder(s) => projection_names_lifetime(&prog.structs[s as usize].name),
+        Ty::Struct(s) if depth < 8 && (prog.is_tuple(s) || prog.struct_item.get(prog.base_of(s) as usize).is_some_and(|&item| item >= prog.prelude_from)) && !is_view(prog, s) => {
+            let mut holding = prog.structs[s as usize].args.iter().filter(|&&a| has_refs(prog, a, 0)).peekable();
+            holding.peek().is_some() && holding.all(|&a| borrows_by_projection(prog, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a value of type t may hold a reference (and so a loan)
 pub fn has_refs(prog: &Program, t: Ty, _depth: u32) -> bool {
     has_refs_with(prog, t, false)
@@ -1452,6 +1474,7 @@ pub fn has_refs_with(prog: &Program, t: Ty, elided_dyn: bool) -> bool {
                 let in_fields = dyn_static || closed;
                 let r = clo
                     || sd.symbolic
+                    || sd.placeholder.is_some() && projection_names_lifetime(&sd.name)
                     || if user() {
                         sd.args.iter().any(|&a| go(prog, a, seen, memo, dyn_static))
                     } else {
@@ -6899,11 +6922,35 @@ impl Cx<'_> {
                 }
             }
         }
+        if self.env_rigid && sig.trait_of.is_some() && self.bk_projection_of_lifetime(sig, i) {
+            return true;
+        }
         // (a result `impl Trait`: what it captures, by the edition's rules (`fn f(x: &Vec<T>) -> impl Display` holds
         //  the borrow of x from 2024))
         let m = self.bk_opaque_mask(id, sig.ret_from).unwrap_or(sig.ret_from);
         // (not known: say no, so that a borrow is never kept alive by a guess)
         m != 0 && i < 63 && m >> i & 1 == 1
+    }
+
+    /// Whether the result of a trait's method, called by a bound, is an associated type of its Self
+    /// (`fn get(&'a self) -> Self::Bar` of `trait Foo<'a>`), while argument i has one of the trait's lifetimes: rustc's
+    /// result is a `<T as Foo<'a>>::Bar`. Not where the bound tells the type (`T: Foo<'a, Bar = u8>`)
+    #[cold]
+    #[inline(never)]
+    fn bk_projection_of_lifetime(&self, sig: &crate::program::FnSig, i: usize) -> bool {
+        fn projected<'a>(prog: &'a Program, t: Ty, depth: u32) -> Option<&'a str> {
+            match t {
+                Ty::Assoc(a) if a.base == Ty::Param(0) => Some(crate::ast_types::split_trait_assoc(&a.name).0),
+                Ty::Struct(s) if depth < 8 => prog.structs[s as usize].args.iter().find_map(|&a| projected(prog, a, depth + 1)),
+                _ => None,
+            }
+        }
+        let Some(rs) = sig.regions.as_deref().filter(|rs| rs.outer > 0) else { return false };
+        rs.slots.get(i).is_some_and(|codes| codes.iter().any(|&c| c < rs.outer as u8))
+            && projected(self.prog, sig.ret, 0).is_some_and(|member| self.env.params.iter().any(|&(_, t)| {
+                matches!(t, Ty::Struct(s) if self.prog.is_placeholder(s)
+                    && self.prog.assoc_placeholder(s, member).is_some_and(|p| projection_names_lifetime(&self.prog.structs[p as usize].name)))
+            }))
     }
 
     /// Whether parameter k is a reference to a trait object written with no lifetime (`&dyn SigningKey`): the object
@@ -8720,6 +8767,25 @@ impl Cx<'_> {
         self.bk_ev(Ev::Bind(id, true));
         self.bk_ev(Ev::Def(id, loans));
         self.bk.call_temps.push(id);
+    }
+
+    /// bk_call_temp_all, for what a `for` loop goes over: none when the sources are locals that hold nothing (an array
+    /// of literals, a parameter: not `mut`, and no event gave them a loan). Whether there is one
+    pub(crate) fn bk_for_hold(&mut self, srcs: &[Src]) -> bool {
+        let empty = |local: u32| {
+            let l = &self.bk.locals[local as usize];
+            (l.mutable == Some(false) || l.name == "for#tmp")
+                && !self.bk.evs.iter().any(|(_, e)| match e {
+                    Ev::Def(to, held) | Ev::Flow(to, held) | Ev::Keep(to, held) | Ev::HoldThrough(to, held) => *to == local && !held.is_empty(),
+                    Ev::Store(..) => true,
+                    _ => false,
+                })
+        };
+        let held = !srcs.iter().all(|src| matches!(src, Src::Local(local) if empty(*local)));
+        if held {
+            self.bk_call_temp_all(srcs);
+        }
+        held
     }
 
     /// A hidden local holds what an argument holds (its loans, shared ones too, and what the locals it reads hold) until

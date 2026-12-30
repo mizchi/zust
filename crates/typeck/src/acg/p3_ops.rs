@@ -4149,7 +4149,12 @@ impl Cx<'_> {
                     // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct)
                     if self.prog.has_param(ret) {
                         let d = self.keep_expr(self.deref_call(e, sid, m));
-                        if self.peek(d).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Slice(_))) {
+                        // (or an array or a Vec, `W<[u8; 4]>` of an `impl<T> Deref for W<T> { type Target = T; }`)
+                        if self.peek(d).is_some_and(|ty| match self.strip_refs(ty) {
+                            Ty::Slice(_) | Ty::Array(..) => true,
+                            Ty::Struct(target) => self.vec_fields(target).is_some(),
+                            _ => false,
+                        }) {
                             return self.try_indexable_as(d, None);
                         }
                     }
@@ -4172,7 +4177,11 @@ impl Cx<'_> {
                 Expr::Array(values) if values.is_empty() => Some(Ty::Array(intern(element), 0)),
                 _ => self.indexed_method_result(e, element),
             });
-            match self.expr(e, expected)? {
+            // (the parts of a new value are read, also one that is written to: `&mut [*g][..]`)
+            let pm = std::mem::take(&mut self.bk.place_mut);
+            let made = self.expr(e, expected);
+            self.bk.place_mut = pm;
+            match made? {
                 (None, Ty::Never) => return Ok(None),
                 (Some(a), t) if t.is_agg() => {
                     if block {
@@ -4301,8 +4310,9 @@ impl Cx<'_> {
         let base_ty = self.peek(base);
         let bt = base_ty.map(|t| self.strip_refs(t));
         if let Some(ty) = base_ty
-            && let Some(Ty::Box(inner @ Ty::Struct(_))) = bt
-            && self.unsized_deref_of(*inner, false).is_some()
+            && let Some(Ty::Box(inner @ Ty::Struct(sid))) = bt
+            && (self.unsized_deref_of(*inner, false).is_some()
+                || self.vec_fields(*sid).is_none() && self.deref_target(*sid).is_some_and(|target| matches!(target, Ty::Str | Ty::Slice(_) | Ty::Array(..))))
         {
             let boxed = self.keep_expr(Self::boxed_place(base, ty));
             self.lets.insert(boxed as *const Expr as usize, *inner);
@@ -4443,7 +4453,11 @@ impl Cx<'_> {
             None => {
                 // (a new value is a temporary of the statement, `&f()[..]` or `&[a(), b()][..]`: a range only borrows)
                 self.index_owns = true;
-                let Some(indexed) = self.try_indexable_as(base, None)? else { return Ok((None, Ty::Never)) };
+                // (`w[..2].sort()` through a Deref to an array: `deref_mut`)
+                let pm = std::mem::replace(&mut self.bk.place_mut, m);
+                let indexed = self.try_indexable_as(base, None);
+                self.bk.place_mut = pm;
+                let Some(indexed) = indexed? else { return Ok((None, Ty::Never)) };
                 indexed
             }
         };

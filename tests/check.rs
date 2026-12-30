@@ -28658,3 +28658,536 @@ fn a_bounds_method_by_path_is_not_a_blanket_impls_of_more_bounds() {
         assert!(errors.is_empty(), "{body} {errors:?}");
     }
 }
+
+/// What a generic fn's body asks of a fn it calls holds by the fn's own bounds and where clauses, or by an impl whose bounds do:
+/// E0277 where neither gives it
+#[test]
+fn a_callees_bounds_are_of_the_callers_parameters() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::fmt::Debug;\n\
+                 struct W<T>(T);\n\
+                 trait M {}\n\
+                 trait Un<A> { fn un(&self) {} }\n\
+                 impl<A: M, F: Copy> Un<A> for F {}\n\
+                 trait Pw {}\n\
+                 impl<T: M> Pw for W<T> {}\n\
+                 trait Has { type O; fn get(&self) -> Self::O; }\n\
+                 trait Po {}\n\
+                 impl<T: Has> Po for T where T::O: M {}\n\
+                 trait Pr {}\n\
+                 impl<T: M> Pr for &T {}\n\
+                 fn un<A, N: Un<A>>(n: N, a: &A) {}\n\
+                 fn pw<T: Pw>(t: T) {}\n\
+                 fn po<T>(t: &T) where T: Po {}\n\
+                 fn pr(t: impl Pr) {}\n\
+                 fn dbg<T: Debug>(t: &T) {}\n\
+                 fn cl<T: Clone>(t: &T) -> T { t.clone() }\n\
+                 fn th<T: Send + 'static>(t: T) {}\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h<A, F: Copy>(n: F, a: &A) { un(n, a) }", "`F: Un<A>` is not satisfied"),
+        ("fn h<A: M, F: Copy>(n: F, a: &A) { un(n, a) }", ""),
+        ("fn h<A: M, F>(n: F, a: &A) { un(n, a) }", "`F: Copy` is not satisfied"),
+        ("fn h<A, F: Un<A>>(n: F, a: &A) { un(n, a) }", ""),
+        ("fn h<T>(t: T) { pw(W(t)) }", "`W<T>: Pw` is not satisfied"),
+        ("fn h<T: M>(t: T) { pw(W(t)) }", ""),
+        ("fn h<T>(t: T) where W<T>: Pw { pw(W(t)) }", ""),
+        ("fn h<T: Has>(t: T) { po(&t) }", "`T: Po` is not satisfied"),
+        ("fn h<T: Has>(t: T) where T::O: M { po(&t) }", ""),
+        ("fn h<T: Copy>(t: T) { pr(&t) }", "`&T: Pr` is not satisfied"),
+        ("fn h<T: M>(t: T) { pr(&t) }", ""),
+        ("fn h<T: Clone>(t: T) { dbg(&vec![t]) }", "`T` doesn't implement `Debug` (E0277)"),
+        ("fn h<T: Debug>(t: T) { dbg(&vec![Some(t)]) }", ""),
+        ("fn h<T: Debug>(t: &(T, u8)) { let _ = cl(t); }", "`T: Clone` is not satisfied"),
+        ("fn h<T: Copy>(t: &(T, u8)) { let _ = cl(t); }", ""),
+        ("fn h<T>(t: &std::rc::Rc<T>) { let _ = cl(t); }", ""),
+        ("fn h<T: Send + 'static>(t: T) { th(vec![t]) }", ""),
+        ("fn h<T: Send + 'static>(t: std::rc::Rc<T>) { th(t) }", "`Rc<T>` cannot be sent between threads safely (E0277)"),
+        ("fn h<T>(t: T) { let f = |t: T| pw(W(t)); f(t) }", "`W<T>: Pw` is not satisfied"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 21 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A value made a `Box<dyn Error>` by `into`, `From` or `?` is an Error, and Send and Sync where the object is
+#[test]
+fn a_boxed_error_is_of_an_error_of_the_objects_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::error::Error;\n\
+                 use std::fmt;\n\
+                 use std::rc::Rc;\n\
+                 #[derive(Debug)] struct E;\n\
+                 impl fmt::Display for E { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(\"E\") } }\n\
+                 impl Error for E {}\n\
+                 #[derive(Debug)] struct N(Rc<u8>);\n\
+                 impl fmt::Display for N { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(\"N\") } }\n\
+                 impl Error for N {}\n\
+                 #[derive(Debug)] struct S;\n\
+                 fn make<T>(e: T) -> Result<u8, T> { Err(e) }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h<T: Error + 'static>(t: T) -> Box<dyn Error> { t.into() }", ""),
+        ("fn h<T: fmt::Debug + 'static>(t: T) -> Box<dyn Error> { t.into() }", "`T: Error` is not satisfied (E0277)"),
+        ("fn h<T: Error + 'static>(t: T) -> Box<dyn Error + Send + Sync> { t.into() }", "`T` cannot be sent between threads safely (E0277)"),
+        ("fn h<T: Error + 'static>(r: Result<u8, T>) -> Result<u8, Box<dyn Error + Send + Sync>> { Ok(r?) }", "`T` cannot be sent between threads safely (E0277)"),
+        ("fn h<T: Error + 'static>(r: Result<u8, T>) -> Result<u8, Box<dyn Error>> { Ok(r?) }", ""),
+        ("fn h() -> Result<u8, Box<dyn Error>> { Ok(make(E)?) }", ""),
+        ("fn h() -> Result<u8, Box<dyn Error>> { Ok(make(S)?) }", "the trait `Error` is not implemented for `S`"),
+        ("fn h() -> Result<u8, Box<dyn Error>> { Ok(make(N(Rc::new(1)))?) }", ""),
+        ("fn h() -> Result<u8, Box<dyn Error + Send + Sync>> { Ok(make(E)?) }", ""),
+        ("fn h() -> Result<u8, Box<dyn Error + Send + Sync>> { Ok(make(N(Rc::new(1)))?) }", "`Rc<u8>` cannot be sent between threads safely (E0277)"),
+        ("fn h(s: S) -> Box<dyn Error> { Box::from(s) }", "the trait `Error` is not implemented for `S`"),
+        ("fn h(s: N) -> Box<dyn Error + Send + Sync> { s.into() }", "`Rc<u8>` cannot be sent between threads safely (E0277)"),
+        ("fn h(s: &str) -> Box<dyn Error + Send + Sync> { s.into() }", ""),
+        ("fn h(s: String) -> Box<dyn Error> { From::from(s) }", ""),
+        ("fn h(r: Result<u8, E>) -> Result<u8, Box<dyn Error>> { r.map_err(|e| e.into()) }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 13 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A callee's parameter that a binding of another's bound gives (`T: Src<Item = U>, U: M`) is the caller's projection, with
+/// what the caller's bounds say of it
+#[test]
+fn a_parameter_by_a_binding_has_the_projections_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait Src { type Item; }\n\
+                 trait M {}\n\
+                 trait Bag { type Of; }\n\
+                 struct K; struct L; struct Z;\n\
+                 impl Src for K { type Item = Z; }\n\
+                 impl M for Z {}\n\
+                 impl Src for L { type Item = L; }\n\
+                 fn one<T: Src<Item = U>, U>(t: T) where U: M {}\n\
+                 fn two<T, U>(t: T) where T: Src<Item = U>, T::Item: M {}\n\
+                 fn opt<T: Src<Item = Option<U>>, U: M>(t: T) {}\n\
+                 fn it<I: Iterator<Item = U>, U>(i: I) where U: M {}\n\
+                 fn its<I: IntoIterator>(i: I) where I::Item: M {}\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h<T: Src>(t: T) { one(t) }", "`<T as Src>::Item: M` is not satisfied"),
+        ("fn h<T: Src>(t: T) where T::Item: M { one(t) }", ""),
+        ("fn h<T: Src<Item = U>, U: M>(t: T) { two(t) }", ""),
+        ("fn h<T: Src<Item = U>, U>(t: T) where T::Item: M { one(t) }", ""),
+        ("fn h() { one(K) }", ""),
+        ("fn h() { one(L) }", "(E0277)"),
+        ("fn h<T: Src<Item = Option<U>>, U>(t: T) { opt(t) }", "(E0277)"),
+        ("fn h<T: Src<Item = Option<U>>, U: M>(t: T) { opt(t) }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 14 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// What a `for` loop goes over is borrowed until the loop ends, also what a reference to it (`let s = &q; for x in s`), a call's
+/// result or an array of references borrows; a reference to a reference to a collection is no iterator
+#[test]
+fn a_loop_borrows_what_its_reference_does() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::collections::HashMap;\n\
+                 use std::rc::Rc;\n\
+                 fn id<'a>(v: &'a Vec<u8>) -> &'a Vec<u8> { v }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h(mut q: Vec<u8>) { let s = &q; for x in s.iter() { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { let s = &q; for x in s { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { let s = &q; for x in s { q.push(1); break; } }", ""),
+        ("fn h(mut q: Vec<u8>) { let s = &q; for x in s.iter().copied().collect::<Vec<_>>() { q.push(x); } }", ""),
+        ("fn h(mut q: Vec<u8>) { for x in (&q).iter() { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { for x in id(&q) { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { for x in id(&q).iter().rev() { q.push(1); } }", "(E0502)"),
+        ("fn h(mut q: Vec<u8>) { for x in id(&q).clone() { q.push(1); } }", ""),
+        ("fn h(mut q: String) { for x in q.as_bytes() { q.push('a'); } }", "(E0502)"),
+        ("fn h(mut a: u8, b: u8) { for x in [&a, &b] { a = 2; } }", "(E0506)"),
+        ("fn h(mut a: u8, b: u8) { for x in [a, b] { a = x; } }", ""),
+        ("fn h(mut a: u8, b: u8) { let v = [&a, &b]; for x in v { a = 2; } }", "(E0506)"),
+        ("fn h(mut p: Rc<Vec<u8>>) { for x in p.iter() { p = Rc::new(vec![*x]); } }", "(E0506)"),
+        ("fn h(mut p: Rc<Vec<u8>>) { let n = p.clone(); for x in n.iter() { p = Rc::new(vec![*x]); } }", ""),
+        ("fn h(p: Rc<Vec<u8>>) { for x in p.iter() { drop(p); break; } }", ""),
+        ("fn h(p: Rc<Vec<u8>>) { for x in p.iter_mut() { *x = 1; } }", "(E0596)"),
+        ("fn h(p: Rc<[u8; 2]>) { for x in p.iter_mut() { *x = 1; } }", "(E0596)"),
+        ("fn h(mut m: HashMap<u8, u8>) { let r = &m; for (k, v) in r { m.remove(k); } }", "(E0502)"),
+        ("fn h(mut m: HashMap<u8, u8>) { let r = &mut m; for (k, v) in r { *v = m.len() as u8; } }", "cannot use `m` because it was mutably borrowed"),
+        ("fn h(m: &mut HashMap<u8, Vec<u8>>) { for x in m.get_mut(&1).unwrap() { m.clear(); } }", "cannot use `m` because it was mutably borrowed"),
+        ("fn h(m: &mut HashMap<u8, Vec<u8>>) { for x in m.entry(1).or_default() { m.clear(); } }", "cannot use `m` because it was mutably borrowed"),
+        ("fn h(c: &std::cell::RefCell<Vec<u8>>) { let mut g = c.borrow_mut(); for x in g[1..][..1].iter_mut() { *x = g.len() as u8; } }", "cannot use `g` because it was mutably borrowed"),
+        ("fn h(mut o: Option<u8>) { let r = &o; for x in r.iter() { o = None; } }", "(E0506)"),
+        ("fn h(mut o: Option<u8>) { let r = &o; for x in r { o = None; } }", "(E0506)"),
+        ("fn h(mut o: Option<u8>) { for x in o { o = None; } }", ""),
+        ("fn h(v: &Vec<u8>) -> u8 { let r = &v; let mut n = 0; for x in r { n += x; } n }", "`&&Vec<u8>` is not an iterator (E0277)"),
+        ("fn h(m: &HashMap<u8, u8>) -> u8 { let r = &m; let mut n = 0; for (x, _) in r { n += x; } n }", "is not an iterator (E0277)"),
+        ("fn h(v: &[u8]) -> u8 { let r = &v; let mut n = 0; for x in r.iter() { n += x; } for x in *r { n += x; } n }", ""),
+        ("fn h(mut q: Vec<u8>, k: Vec<u8>) { let mut s = &k; loop { for x in s { q.push(1); } s = &q; } }", "(E0502)"),
+        ("fn h(mut q: Vec<String>) { let mut w: Vec<&String> = vec![]; let r = &q; for x in r { w.push(x); } q.clear(); w.len(); }", "(E0502)"),
+        ("fn h(mut q: Vec<String>) { let mut w: Vec<&String> = vec![]; let r = &q; for x in r { w.push(x); } w.len(); q.clear(); }", ""),
+        ("fn h(mut q: Vec<u8>) { for x in q[1..].iter_mut() { *x += q[0]; } }", "because it was mutably borrowed"),
+        ("fn h(mut q: [u8; 3]) { for x in q[1..].iter_mut().rev() { q[0] = 1; } }", "(E0506)"),
+        ("fn h(mut q: Vec<Vec<u8>>) { for x in q[1][1..].iter_mut() { *x += q[0].len() as u8; } }", "because it was mutably borrowed"),
+        ("fn h(mut q: [u8; 3]) { for x in q[1..].iter() { q[0] = *x; } }", "(E0506)"),
+        ("fn h(mut q: Vec<u8>) { let n = q[0]; for x in q[1..].iter_mut() { *x += n; } for x in q[1..].iter() { if *x == q[0] { return; } } q[0] = 1; }", ""),
+        ("fn h(q: Vec<u8>) { for x in q[1..].iter_mut() { *x = 1; } }", "as `q` is not declared as mutable"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 5 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A `for` loop's `copied()` is of elements that are Copy, its `cloned()` of those that are Clone (E0277)
+#[test]
+fn a_loop_copies_only_copies() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#[derive(Debug)] struct N;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h(s: String) { for x in vec![&s].into_iter().copied() { println!(\"{}\", x); } }", "`String: Copy` is not satisfied (E0277)"),
+        ("fn h(s: String) { for x in vec![&s].into_iter().cloned() { println!(\"{}\", x); } }", ""),
+        ("fn h(s: Vec<String>) { for x in s.iter().copied() { println!(\"{}\", x); } }", "`String: Copy` is not satisfied (E0277)"),
+        ("fn h(s: Vec<String>) { for (i, x) in s.iter().copied().enumerate() { println!(\"{} {}\", i, x); } }", "`String: Copy` is not satisfied (E0277)"),
+        ("fn h(s: Vec<u8>) { for (i, x) in s.iter().copied().enumerate() { println!(\"{} {}\", i, x); } }", ""),
+        ("fn h(s: N) { for x in vec![&s].into_iter().cloned() { println!(\"{:?}\", x); } }", "`N: Clone` is not satisfied (E0277)"),
+        ("fn h(s: N) { for x in [&s].into_iter().copied() { println!(\"{:?}\", x); } }", "`N: Copy` is not satisfied (E0277)"),
+        ("fn h(s: &[&N]) { for x in s.iter().copied() { println!(\"{:?}\", x); } }", ""),
+        ("fn h<T: std::fmt::Debug + Copy>(s: T) { for x in vec![&s].into_iter().copied() { println!(\"{:?}\", x); } }", ""),
+        // (each of several, of what it gets)
+        ("fn h(s: String) { for x in [&s].iter().copied().cloned() { let _y: String = x; } }", ""),
+        ("fn h(s: String) { for x in [&s].iter().cloned().copied() { let _y: String = x; } }", "`String: Copy` is not satisfied (E0277)"),
+        ("fn h(s: N) { for x in [&s].iter().copied().cloned() { println!(\"{:?}\", x); } }", "`N: Clone` is not satisfied (E0277)"),
+        ("fn h(s: String) { let r = &s; for x in [&r].iter().copied().copied().cloned() { let _y: String = x; } }", ""),
+        ("fn h(s: Vec<u8>) { for x in s.iter().copied().copied() { println!(\"{}\", x); } }", "yields `u8` (E0271)"),
+        ("fn h(s: Vec<u8>) { for (i, x) in s.iter().enumerate().copied() { println!(\"{} {}\", i, x); } }", "(E0271)"),
+        ("fn h(s: &str) { for x in [s].iter().copied().cloned() { println!(\"{}\", x); } }", "`str: Clone` is not satisfied (E0277)"),
+        ("fn h<T>(s: Vec<T>) { for x in s.iter().cloned() { drop(x); } }", "`T: Clone` is not satisfied (E0277)"),
+        ("fn h<T: Clone>(s: Vec<T>) { for x in s.iter().copied() { drop(x); } }", "`T: Copy` is not satisfied (E0277)"),
+        ("fn h<T>(s: &[&T]) { for x in s.iter().copied().cloned() { drop(x); } }", "`T: Clone` is not satisfied (E0277)"),
+        ("fn h<T>(s: Vec<Vec<T>>) where Vec<T>: Clone { for x in s.iter().cloned() { drop(x); } }", ""),
+        ("fn h<T>(s: Vec<Option<T>>) where Option<T>: Copy { for x in s.iter().copied() { drop(x); } }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 3 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// In the editions before 2024 the temporaries of a block's value go away after the block's variables (E0597), those of
+/// a `println!(..)`, a `format!(..)` or an `assert!(..)` with the macro
+#[test]
+fn a_macros_temporaries_end_with_it() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::cell::RefCell;\n\
+                 use std::fmt::Write;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h() { let v = RefCell::new((1, 2)); println!(\"{}\", v.borrow().0) }", false),
+        ("fn h() { let v = RefCell::new((1, 2)); eprint!(\"{}\", v.borrow().0) }", false),
+        ("fn h() -> String { let v = RefCell::new((1, 2)); format!(\"{}\", v.borrow().0) }", false),
+        ("fn h() { let v = RefCell::new((1, 2)); assert!(v.borrow().0 == 1) }", false),
+        ("fn h() { let v = RefCell::new((1, 2)); debug_assert!(v.borrow().0 == 1, \"{}\", v.borrow().1) }", false),
+        ("fn h() { let f = || { let v = RefCell::new((1, 2)); println!(\"{}\", v.borrow().0) }; f() }", false),
+        ("fn h() -> i32 { let v = RefCell::new((1, 2)); v.borrow().0 }", true),
+        ("fn h() -> i32 { let v = RefCell::new((1, 2)); let n = v.borrow().0; n }", false),
+        ("fn h(o: &mut String) -> std::fmt::Result { let v = RefCell::new((1, 2)); write!(o, \"{}\", v.borrow().0) }", true),
+        ("fn h() -> bool { let v = RefCell::new((1, 2)); matches!(v.borrow().0, 1 | 2) }", true),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong { errors.len() == 1 && errors[0].line == 4 && errors[0].msg.contains("(E0597)") } else { errors.is_empty() };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// What a type parameter's bound gives is the bound's trait's, not that of the trait's impl for any type: neither the
+/// bounds of that impl are asked nor is its associated type known. With the trait's lifetimes, and with its type
+/// parameters left to their defaults, as without either
+#[test]
+fn a_bounds_fn_is_not_the_blanket_impls() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "struct W<T>(T);\n\
+                 trait Base: Sized { fn base() -> Self; }\n\
+                 trait Num { fn num(&self) -> u8; }\n\
+                 impl<T: Base> Num for W<T> { fn num(&self) -> u8 { let _: T = T::base(); 7 } }\n\
+                 fn go<N: Num>(n: N) -> u8 { n.num() }\n\
+                 fn need<N: Base>(_: N) {}\n\
+                 fn main() {}\n";
+    for (parameters, bound, lifetime) in [("", "Tr", ""), ("<'a>", "Tr<'a>", "'a, "), ("<R = u8>", "Tr", "")] {
+        let of = if lifetime.is_empty() { "" } else { parameters };
+        let table = format!("{table}trait Tr{parameters} {{ type D: Num; fn mk(&self) -> Self::D; fn st(k: u8) -> Self::D; fn by(&self, k: u8) -> u8; }} \
+            impl<{lifetime}T: Base> Tr{of} for T {{ type D = W<T>; fn mk(&self) -> W<T> {{ W(T::base()) }} fn st(_: u8) -> W<T> {{ W(T::base()) }} \
+            fn by(&self, k: u8) -> u8 {{ k }} }}\n");
+        for (ret, body, wrong) in [
+            ("u8", "T::by(&t, 3)", ""),
+            ("u8", "<T>::by(&t, 3)", ""),
+            ("u8", "Tr::by(&t, 3)", ""),
+            ("u8", "<T as Tr>::by(&t, 3)", ""),
+            ("T::D", "t.mk()", ""),
+            ("T::D", "T::mk(&t)", ""),
+            ("T::D", "<T>::mk(&t)", ""),
+            ("T::D", "T::st(4)", ""),
+            ("T::D", "<T as Tr>::st(4)", ""),
+            ("u8", "let d: T::D = T::st(4); d.num()", ""),
+            ("u8", "go(T::st(4))", ""),
+            ("u8", "go(t.mk())", ""),
+            ("u8", "t.mk().num()", ""),
+            ("u8", "Num::num(&T::st(1))", ""),
+            ("W<T>", "t.mk()", "(E0308)"),
+            ("T", "t.mk().0", "no field `0`"),
+            ("()", "need(t)", "the trait bound `T: Base` is not satisfied"),
+            ("()", "need(t.mk())", "Base` is not satisfied"),
+        ] {
+            let source = format!("{table}fn f<{lifetime}T: {bound}>(t: T) -> {ret} {{ {body} }}\n");
+            let errors = check(&source);
+            let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains(wrong) };
+            assert!(right, "{source} {errors:?}");
+        }
+    }
+    // (a seed of serde's: the associated type of the blanket impl of a trait with a lifetime is one only for its bounds)
+    let errors = check(
+        "use std::marker::PhantomData;\n\
+         trait De<'de>: Sized { fn de(x: &'de u8) -> Self; }\n\
+         trait Seed<'de>: Sized { type Value; fn run(self, x: &'de u8) -> Self::Value; }\n\
+         impl<'de, T: De<'de>> Seed<'de> for PhantomData<T> { type Value = T; fn run(self, x: &'de u8) -> T { T::de(x) } }\n\
+         trait DynDe<'de> { type D: Seed<'de>; }\n\
+         impl<'de, T: De<'de>> DynDe<'de> for T { type D = PhantomData<T>; }\n\
+         trait Acc<'de> { fn next<S: Seed<'de>>(&mut self, s: S) -> S::Value; }\n\
+         struct Tup<S>(S);\n\
+         impl<'de, A: DynDe<'de>, B: DynDe<'de>> Tup<(A::D, B::D, PhantomData<(A, B)>)> {\n\
+             fn visit<V: Acc<'de>>(self, mut v: V) { v.next((self.0).0); v.next((self.0).1); }\n\
+         }\n\
+         fn main() {}\n",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// The same beside an impl for any type whose bounds do hold, and through references: the call and the associated type
+/// are both the bound's, so they agree. An associated type of a trait with a lifetime keeps the loans it was made with
+#[test]
+fn a_bounds_fn_beside_a_blanket_impl_that_holds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (parameters, bound, lifetime) in [("", "Tr", ""), ("<'a>", "Tr<'a>", "'a, "), ("<R = u8>", "Tr", "")] {
+        let of = if lifetime.is_empty() { "" } else { parameters };
+        for blanket in ["", "T", "T: Clone"] {
+            let blanket = match blanket {
+                "" => String::new(),
+                b => format!("impl<{lifetime}{b}> Tr{of} for T {{ type D = W<u8>; fn mk(&self) -> W<u8> {{ W(1) }} }}"),
+            };
+            for (parameter, ret, body) in [
+                ("x: T", "T::D", "x.mk()"),
+                ("x: &T", "T::D", "x.mk()"),
+                ("x: &T", "T::D", "T::mk(x)"),
+                ("x: &T", "T::D", "<T as Tr>::mk(x)"),
+                ("x: &mut T", "T::D", "x.mk()"),
+                ("x: Vec<T>", "T::D", "x[0].mk()"),
+                ("x: &T", "T::D", "let d: T::D = x.mk(); d"),
+                ("x: Option<&T>", "Option<T::D>", "x.map(|j| j.mk())"),
+                ("x: &[T]", "Vec<T::D>", "x.iter().map(|j| j.mk()).collect()"),
+            ] {
+                // (an impl for any `T` holds of `&mut T` itself, which the method call finds first)
+                if blanket.contains("T> Tr") && parameter == "x: &mut T" {
+                    continue;
+                }
+                let copies = if blanket.contains("Clone") { " + Clone" } else { "" };
+                let source = format!(
+                    "struct W<T>(T);\ntrait Tr{parameters} {{ type D; fn mk(&self) -> Self::D; }}\n{blanket}\n\
+                     fn f<{lifetime}T: {bound}{copies}>({parameter}) -> {ret} {{ {body} }}\nfn main() {{}}\n"
+                );
+                let errors = check(&source);
+                assert!(errors.is_empty(), "{source} {errors:?}");
+            }
+        }
+    }
+    let table = "trait Foo<'a> { type Bar; fn get(&'a self) -> Self::Bar; }\n\
+                 impl<'a, T: 'a> Foo<'a> for T { type Bar = &'a T; fn get(&'a self) -> &'a T { self } }\n\
+                 fn den<'a, T: Foo<'a>>(x: &'a T) -> <T as Foo<'a>>::Bar { x.get() }\n\
+                 fn main() {}\n";
+    for call in ["den(&x)", "x.get()", "T::get(&x)", "Foo::get(&x)", "<T as Foo>::get(&x)"] {
+        for (after, moved) in [("drop(x); drop(b);", true), ("drop(b); drop(x);", false)] {
+            let source = format!("{table}fn f<T: for<'a> Foo<'a>>(x: T) {{ let b = {call}; {after} }}\n");
+            let errors = check(&source);
+            let right = if moved { errors.len() == 1 && errors[0].line == 5 && errors[0].msg.contains("x") } else { errors.is_empty() };
+            assert!(right, "{source} {errors:?}");
+        }
+    }
+    // (jni's: a trait's fn whose result has an `impl Trait` in it)
+    let errors = check(
+        "use std::ops::Deref;\n\
+         struct Env<'e>(&'e u8);\n\
+         trait Reference<'l> { fn look<'c>(env: &'c Env<'l>) -> Result<impl Deref<Target = u8> + 'c, u8>; }\n\
+         impl<'l> Reference<'l> for u16 { fn look<'c>(env: &'c Env<'l>) -> Result<impl Deref<Target = u8> + 'c, u8> { Ok(env.0) } }\n\
+         fn f<'l, T: Reference<'l>>(env: &Env<'l>) -> u8 { match T::look(env) { Ok(c) => *c, Err(e) => e } }\n\
+         fn main() {}\n",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A value of an associated type of a parameter by a trait with a lifetime, `S::Value` of `S: Seed<'de>`, borrows for
+/// `'de` alone: not what a call that gives it was passed besides (serde_json's)
+#[test]
+fn a_bounds_projection_borrows_for_its_lifetime_alone() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "pub struct Error;\n\
+                 pub trait Der<'de>: Sized { type Error; }\n\
+                 pub trait Seed<'de>: Sized { type Value; fn de<D: Der<'de>>(self, d: D) -> Result<Self::Value, D::Error>; fn text(self, s: &'de [u8]) -> Self::Value; fn any(self, s: &[u8]) -> Self::Value; }\n\
+                 pub struct Dz<'r> { r: &'r [u8], n: u8 }\n\
+                 impl<'r> Dz<'r> { fn step(&mut self) { self.n += 1; } }\n\
+                 impl<'de> Der<'de> for &mut Dz<'de> { type Error = Error; }\n\
+                 pub struct Key<'a, 'r> { de: &'a mut Dz<'r> }\n\
+                 impl<'de, 'a> Der<'de> for Key<'a, 'de> { type Error = Error; }\n\
+                 pub trait By<'de>: Sized { fn by<V: Seed<'de>>(self, v: V) -> Result<V::Value, Error>; }\n\
+                 impl<'de, 'a> By<'de> for &'a mut Dz<'de> { fn by<V: Seed<'de>>(self, v: V) -> Result<V::Value, Error> { v.de(self) } }\n\
+                 fn main() {}\n";
+    for (call, then, wrong) in [
+        ("seed.de(&mut *x.de)", "x.de.step();", ""),
+        ("seed.de(Key { de: &mut *x.de })", "x.de.step();", ""),
+        ("S::de(seed, Key { de: &mut *x.de })", "x.de.step();", ""),
+        ("x.de.by(seed)", "x.de.step();", ""),
+        ("Ok::<_, Error>(seed.text(x.de.r))", "x.de.step();", ""),
+        ("Ok::<_, Error>(seed.any(&own))", "own[0] = 2;", ""),
+        ("Ok::<_, Error>(seed.text(&own))", "x.de.step();", "`own` does not live long enough"),
+    ] {
+        for bind in ["let v = match @ { Ok(v) => v, Err(_) => return };", "let Ok(v) = @ else { return };", "let v = (@, 1u8);"] {
+            let bind = bind.replace('@', call);
+            let source = format!("{table}fn f<'de, S: Seed<'de>>(seed: S, x: Key<'_, 'de>) {{ let mut own = [1u8, 2]; {bind} {then} drop(v); }}\n");
+            let errors = check(&source);
+            let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 12 && errors[0].msg.contains(wrong) };
+            assert!(right, "{source} {errors:?}");
+        }
+    }
+}
+
+/// A closure's result that is an associated type of a parameter by a trait with a lifetime, `D::Error` of `D: De<'de>`,
+/// is no borrow of what the closure uses: `.map_err(|e| Er::custom(format!("{name}")))?` (dioxus-html's)
+#[test]
+fn a_closures_projection_is_no_borrow_of_its_captures() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait Er: Sized { fn custom<T: std::fmt::Display>(t: T) -> Self; }\n\
+                 trait De<'de>: Sized { type Error: Er; type Val: Default; fn mk(s: &str) -> Self::Val; }\n\
+                 fn raw(a: &str) -> Result<u32, String> { if a.len() > 1 { Ok(1) } else { Err(a.to_string()) } }\n\
+                 fn run<R>(f: impl FnOnce() -> R) -> R { f() }\n\
+                 fn main() {}\n";
+    for body in [
+        "raw(&name).map_err(|e| Er::custom(format!(\"{} {}\", name, e)))?; Ok(D::Val::default())",
+        "raw(&name).map_err(|_| <D::Error as Er>::custom(&name))?; Ok(D::Val::default())",
+        "let e = run(|| <D::Error as Er>::custom(&name)); if name.len() > 5 { return Err(e); } Ok(D::Val::default())",
+        "let f = |_: &str| -> D::Error { <D::Error as Er>::custom(&name) }; raw(&name).map_err(|e| f(&e))?; Ok(run(|| D::mk(&name)))",
+        "Ok(Some(1).map(|_| D::mk(&name)).unwrap_or_default())",
+        "let mut v: Vec<D::Val> = (0..2).map(|_| D::mk(&name)).collect(); Ok(v.pop().unwrap())",
+    ] {
+        let source = format!("{table}fn go<'de, D: De<'de>>() -> Result<D::Val, D::Error> {{ let name = String::from(\"ab\"); {body} }}\n");
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{source} {errors:?}");
+    }
+}
+
+/// `sort(v.as_mut())` of a Vec with `fn sort<T: Key>(s: &mut [T])`, in a body that is checked with its parameters as they
+/// are: der's `SetOfVec::decode_value`, after a `T::decode` beside the blanket impl of its trait
+#[test]
+fn a_vecs_reference_as_a_generic_argument() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait Key { fn key(&self) -> u8; }\n\
+                 trait Dec<'a>: Sized { type Error: From<u8>; fn dec(s: &'a [u8]) -> Result<Self, Self::Error>; }\n\
+                 trait Val<'a>: Sized { type Error: From<u8>; fn val(s: &'a [u8]) -> Result<Self, Self::Error>; }\n\
+                 impl<'a, T: Val<'a> + Key> Dec<'a> for T { type Error = <T as Val<'a>>::Error; fn dec(s: &'a [u8]) -> Result<T, <T as Val<'a>>::Error> { T::val(s) } }\n\
+                 fn sort<T: Key>(s: &mut [T]) -> Result<(), u8> { s.sort_by_key(|x| x.key()); Ok(()) }\n\
+                 fn first<T>(s: &mut [T]) -> &mut T { &mut s[0] }\n\
+                 struct Set<T> { inner: Vec<T> }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("let mut inner = Vec::new(); inner.push(T::dec(s)?); sort(inner.as_mut())?; Ok(Set { inner })", ""),
+        ("let mut inner: Vec<T> = vec![T::dec(s)?]; let _k = first(inner.as_mut()).key(); Ok(Set { inner })", ""),
+        ("let inner: Vec<T> = vec![T::dec(s)?]; sort(inner.as_mut())?; Ok(Set { inner })", "as mutable, as `inner` is not declared as mutable"),
+    ] {
+        let source = format!("{table}impl<'a, T: Dec<'a> + Key> Val<'a> for Set<T> {{ type Error = T::Error; fn val(s: &'a [u8]) -> Result<Self, Self::Error> {{ {body} }} }}\n");
+        let errors = check(&source);
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains(wrong) };
+        assert!(right, "{source} {errors:?}");
+    }
+    let errors = check(&format!("{table}impl<T: Key> Set<T> {{ fn m(t: T) -> u8 {{ let mut inner = vec![t]; let k = first(inner.as_mut()); drop(inner); k.key() }} }}\n"));
+    assert!(errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains("cannot use `inner` because it was mutably borrowed"), "{errors:?}");
+}
+
+/// The trait's arguments of a bound of the caller's beside those a path writes: an item two of its traits have is each
+/// one's own, a left-out argument is read as a written one is, and a parameter's name is of any letters
+#[test]
+fn a_bounds_arguments_by_their_text() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (source, line) in [
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A + B + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 3),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A + B + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as A>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait Src { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<\u{53c2}\u{6570}: Src + Take<<\u{53c2}\u{6570} as Src>::Item>>() -> u8 {\n\
+          <\u{53c2}\u{6570} as Take<<\u{53c2}\u{6570} as Src>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait Src { type Item; } trait Get<A = <Self as Src>::Item>: Src { fn get() -> u8 { 2 } }\n\
+          fn h<T: Src + Get>() -> u8 {\n<T as Get<<T as Src>::Item>>::get() }\nfn main() {}\n", 0),
+        ("trait Tr { fn t(&self) -> u8; } fn need<U: Tr>(u: U) -> u8 { u.t() } struct W<T>(T);\n\
+          impl<T: Copy> W<T> where (T,): Tr { fn q(&self) -> u8 {\nneed((self.0,)) } }\nfn main() {}\n", 0),
+        ("trait Tr { fn t(&self) -> u8; } fn need<U: Tr>(u: U) -> u8 { u.t() } struct W<T>(T);\n\
+          impl<T: Copy> W<T> where (T,): Tr { fn q(&self) -> u8 {\nneed(self.0) } }\nfn main() {}\n", 3),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = u8> + B<Item = u8> + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = u8> + B<Item = u16> + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 3),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A + B<Item = <T as A>::Item> + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = u8> + Take<u8>>() -> u8 {\n<T as Take<<T as A>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<U, T: A<Item = U> + Take<U>>() -> u8 {\n<T as Take<T::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = Result<u8, u16>> + Take<Result<u8, u16>>>() -> u8 {\n<T as Take<<T as A>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = Result<u8, u16>> + B<Item = Result<u8, u32>> + Take<<T as A>::Item>>() -> u8 {\n\
+          <T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 3),
+    ] {
+        let errors = check(source);
+        let right = if line == 0 { errors.is_empty() } else { errors.len() == 1 && errors[0].line == line && errors[0].msg.contains("E0277") };
+        assert!(right, "{source} {errors:?}");
+    }
+}
+
+/// What a bound says an associated type is may name another bound's of the same name, `T: A + B<Item = <T as A>::Item>`:
+/// each path's is of its own trait
+#[test]
+fn a_bound_binds_an_item_to_another_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait A { type Item; fn a(&self) -> Self::Item; }\n\
+                 trait B { type Item; fn b(&self) -> Self::Item; }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h<T: A + B<Item = <T as A>::Item>>(t: T) -> <T as B>::Item { t.a() }", ""),
+        ("fn h<T: A + B<Item = <T as A>::Item>>(t: T) -> <T as A>::Item { t.a() }", ""),
+        ("fn h<T: A + B<Item = Vec<<T as A>::Item>>>(t: T) -> Vec<<T as A>::Item> { t.b() }", ""),
+        ("fn h<T: A + B<Item = Vec<<T as A>::Item>>>(t: T) -> <T as B>::Item { vec![t.a()] }", ""),
+        ("struct S<T: A + B<Item = <T as A>::Item>>(T); impl<T: A + B<Item = <T as A>::Item>> S<T> { fn f(&self) -> <T as A>::Item { self.0.b() } }", ""),
+        ("trait C { type Item; } fn h<T: Iterator + C<Item = <T as Iterator>::Item>>(mut t: T) -> <T as C>::Item { t.next().unwrap() }", ""),
+        ("trait C { type Item; } fn h<T: Iterator + C<Item = <T as Iterator>::Item>>(t: T) -> Vec<<T as C>::Item> { let mut v = vec![]; for x in t { v.push(x); } v }", ""),
+        ("fn h<T: B<Item = <T as A>::Item> + A>(t: T) -> <T as B>::Item { t.a() }", ""),
+        ("fn h<T: B<Item = <T as A>::Item> + A>(t: T) -> <T as A>::Item { t.b() }", ""),
+        ("trait Sub: A {} fn h<T: Sub + B<Item = <T as A>::Item>>(t: T) -> <T as A>::Item { t.b() }", ""),
+        ("fn h<T: IntoIterator + B<Item = <T as IntoIterator>::Item>>(t: T) -> Vec<<T as B>::Item> { let mut v = vec![t.b()]; for x in t { v.push(x) } v }", ""),
+        ("trait P { type Q: A + B<Item = <Self::Q as A>::Item>; fn q(&self) -> Self::Q; } fn h<T: P>(t: T) -> <T::Q as A>::Item { t.q().b() }", ""),
+        ("fn h<T: A + B>(t: T) -> <T as A>::Item where T: B<Item = <T as A>::Item> { t.b() }", ""),
+        ("fn h<T: B<Item = u16> + A>(t: T) -> <T as A>::Item { t.a() }", ""),
+        ("fn h<T: B<Item = u16> + A<Item = u8>>(t: T) -> (<T as A>::Item, <T as B>::Item) { (t.a(), t.b()) }", ""),
+        ("fn h<T: DoubleEndedIterator<Item = u8> + B<Item = u16>>(mut t: T) -> Option<<T as Iterator>::Item> { t.next_back() }", ""),
+        ("fn k<T: A<Item = u8>>(t: &T) -> u8 { t.a() } fn h<T: B<Item = u8> + A<Item = u16>>(t: T) -> u8 { k(&t) }", "(E0271)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 4 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A file that ends inside an anonymous constant's `use` is an error, not a panic
+#[test]
+fn a_file_ends_in_an_anonymous_constant() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for source in ["const _: () = { use", "const _: () = { { use", "fn main() {}\nconst _: () = { use", "fn main() {}\nconst _: () = { use crate"] {
+        assert!(!check(source).is_empty(), "{source}");
+    }
+}

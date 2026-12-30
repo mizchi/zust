@@ -857,6 +857,20 @@ impl HoistScan {
     }
 }
 
+/// The `copied` and `cloned` of the adapters a loop's iterator is written with, in their order, and where each name is
+fn copying_adapters<'e>(e: &'e Expr, out: &mut Vec<(&'e str, crate::parse::Pos)>) {
+    match e {
+        Expr::Paren(e) => copying_adapters(e, out),
+        Expr::MethodCall(recv, name, _, args, sp) if args.is_empty() => {
+            copying_adapters(recv, out);
+            if matches!(name.as_str(), "copied" | "cloned") {
+                out.push((name, sp.at));
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Cx<'_> {
     // --- for loops ------------------------------------------------------
 
@@ -909,6 +923,48 @@ impl Cx<'_> {
         }
     }
 
+    /// The Option or the Result of std's that e, a reference to one, points to (also through more references), and how many
+    /// derefs reach it
+    fn option_behind(&self, e: &Expr) -> Option<(Ty, usize)> {
+        let (mut t, mut derefs) = (self.peek(e)?, 0);
+        while let Ty::Ref(_, inner) = t {
+            (t, derefs) = (*inner, derefs + 1);
+        }
+        let Ty::Struct(sid) = t else { return None };
+        (derefs > 0 && matches!(self.std_struct_name(sid), "Option" | "Result")).then_some((t, derefs))
+    }
+
+    /// What a `for` loop goes over: for `r.into_iter()` with r a reference to a collection, an Option or a Result of
+    /// std's (`m.into_iter()` of an `m: &HashMap<K, V>`, std's `IntoIterator for &HashMap<K, V>`) the reference itself,
+    /// as `for x in m` goes over it
+    fn iterated<'a>(&self, e: &'a Expr) -> &'a Expr {
+        if let Expr::MethodCall(receiver, name, turbofish, args, _) = strip_paren(e)
+            && name == "into_iter" && turbofish.is_empty() && args.is_empty()
+            && let Some(Ty::Ref(_, Ty::Struct(sid))) = self.peek(receiver)
+            && self.prog.struct_item.get(self.prog.base_of(*sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && self.prog.std_method(*sid, "next").is_none()
+            && (self.prog.method(*sid, "iter").is_some() || matches!(self.std_struct_name(*sid), "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet"
+                | "VecDeque" | "LinkedList" | "BinaryHeap" | "Option" | "Result"))
+        {
+            return receiver;
+        }
+        e
+    }
+
+    /// Whether t is an Rc or an Arc of a Vec, an array or a slice (`Rc<Vec<T>>`, `Arc<Rc<[T]>>`, `Rc<Box<[T]>>`), whose
+    /// `iter` a loop goes through by index
+    fn rc_of_seq(&self, t: Ty) -> bool {
+        let Some((_, mut inner)) = self.prog.rc_receiver(t) else { return false };
+        while let Ty::Ref(_, target) | Ty::Box(target) = inner {
+            inner = *target;
+        }
+        match inner {
+            Ty::Array(..) | Ty::Slice(_) => true,
+            Ty::Struct(sid) => self.vec_fields(sid).is_some() || self.rc_of_seq(inner),
+            _ => false,
+        }
+    }
+
     pub(crate) fn for_(&mut self, f: &Expr) -> R<V> {
         if let Expr::For(label, fpat, fexpr, fbody) = f {
             if let Some((base, rebuilt)) = self.for_temp_base(fexpr) {
@@ -945,6 +1001,7 @@ impl Cx<'_> {
         let mut items = None;
         let mut subslice_loan = None;
         if let Expr::For(_, _, fexpr, _) = f {
+            let fexpr = self.iterated(fexpr);
             // (`for x in v.iter()` / `v.iter_mut()`, through `copied` / `cloned` / `enumerate` / `rev`: a loan of v for
             // the loop, as `&v` / `&mut v`)
             let mut base = strip_paren(fexpr);
@@ -961,7 +1018,11 @@ impl Cx<'_> {
                         base = strip_paren(r);
                     }
                     "iter" | "iter_mut" => {
-                        by_iter = Some((strip_paren(r), name == "iter_mut"));
+                        // (`(&v).iter()`: of v, as `v.iter()`)
+                        by_iter = Some(match strip_paren(r) {
+                            Expr::Ref(m, x) if is_place_expr(x) => (strip_paren(x), *m || name == "iter_mut"),
+                            x => (x, name == "iter_mut"),
+                        });
                         break;
                     }
                     _ => break,
@@ -980,8 +1041,8 @@ impl Cx<'_> {
             // (not a struct of the program's that derefs to the slice, `a.data.iter_mut()` with `impl DerefMut for
             // BigDigits` (num-bigint): its deref_mut call borrows the place itself, after this loan would)
             let user_deref = |cx: &Self, inner: &Expr| {
-                matches!(cx.peek(inner), Some(Ty::Struct(sid)) if cx.vec_fields(sid).is_none()
-                    && cx.prog.method(sid, "iter").is_none() && cx.prog.std_method(sid, "deref").is_some())
+                matches!(cx.peek(inner), Some(t @ Ty::Struct(sid)) if cx.vec_fields(sid).is_none()
+                    && cx.prog.method(sid, "iter").is_none() && cx.prog.std_method(sid, "deref").is_some() && !cx.rc_of_seq(t))
             };
             if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0) && !user_deref(self, x.0))) {
                 let t0 = self.bk.call_temps.len();
@@ -989,8 +1050,8 @@ impl Cx<'_> {
                 let lo = self.bk_for_loan(inner, m);
                 self.bk.recv_deref = false;
                 if let Some(ln) = lo {
-                    self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
                     let mut it = self.bk_for_items(inner, ln);
+                    self.bk_call_temp_all(&it);
                     if copies {
                         it.retain(|s| !matches!(s, borrowck::Src::Loan(_)));
                     }
@@ -1014,12 +1075,13 @@ impl Cx<'_> {
                 // A subslice's bounds and address are evaluated before the loop holds its loan.
                 let t0 = self.bk.call_temps.len();
                 if let Some(ln) = self.bk_for_loan(inner, *m) {
+                    let it = self.bk_for_items(inner, ln);
                     if matches!(strip_paren(inner), Expr::Index(_, bounds, _) if matches!(&**bounds, Expr::Range(..))) {
                         subslice_loan = Some(ln);
                     } else {
-                        self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
+                        self.bk_call_temp_all(&it);
                     }
-                    items = Some(self.bk_for_items(inner, ln));
+                    items = Some(it);
                 }
                 if subslice_loan.is_some() || self.bk.call_temps.len() > t0 {
                     temp = Some(t0);
@@ -1028,22 +1090,27 @@ impl Cx<'_> {
         }
         // Moving a Vec into a loop transfers borrows stored in its
         // elements. The iterator does not borrow the Vec itself.
-        if self.bk_on() && items.is_none() && let Expr::For(_, _, expr, _) = f
-            && let Expr::Path(None, _) = strip_paren(expr)
-            && let Some(Ty::Struct(sid)) = self.peek(expr)
-            && let Some((_, _, elem)) = self.vec_fields(sid)
-            && self.bk_ty(elem).1
-        {
+        // A reference to a sequence a loop goes over (`for x in s` of `let s = &v;`) keeps what it borrows as well.
+        let held = |cx: &mut Self, expr: &Expr| match cx.peek(expr) {
+            Some(Ty::Struct(sid)) if matches!(strip_paren(expr), Expr::Path(None, _)) => cx.vec_fields(sid).is_some_and(|(_, _, elem)| cx.bk_ty(elem).1),
+            Some(t @ Ty::Ref(..)) if is_place_expr(expr) => match cx.strip_refs(t) {
+                Ty::Array(..) | Ty::Slice(_) => true,
+                Ty::Struct(sid) => cx.vec_fields(sid).is_some(),
+                _ => false,
+            },
+            _ => false,
+        };
+        if self.bk_on() && items.is_none() && let Expr::For(_, _, expr, _) = f && held(self, expr) {
             let mut srcs = vec![];
             self.bk_direct_pub(expr, &mut srcs);
             // Advancing the iterator reads its remaining elements even
             // when this iteration's binding goes unused. The read at the
             // loop head lets an unconditional break end the borrow early.
-            if !srcs.is_empty() {
-                temp = Some(self.bk.call_temps.len());
-                self.bk_call_temp_all(&srcs);
+            let before = self.bk.call_temps.len();
+            if self.bk_for_hold(&srcs) {
+                temp = Some(before);
+                items = Some(srcs);
             }
-            items = Some(srcs);
         }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
@@ -1078,8 +1145,7 @@ impl Cx<'_> {
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
         self.bk.for_items.pop();
-        self.bk.for_temps.pop();
-        if let Some(t0) = temp {
+        if let Some(Some(t0)) = self.bk.for_temps.pop() {
             self.bk_for_temps_end(t0);
         }
         r
@@ -1099,17 +1165,18 @@ impl Cx<'_> {
 
     fn for_inner(&mut self, f: &Expr, subslice_loan: Option<u32>) -> R<V> {
         let Expr::For(label, fpat, fexpr, fbody) = f else { unreachable!() };
+        let fexpr = self.iterated(fexpr);
         // `for p in opt.iter() { .. }` (Option, with no iterator in the prelude): a loop of at most one turn,
         // `for _ in 0..1 { if let Some(__x) = &opt { let p = __x; .. } }` (`into_iter`: the Option itself)
         // (`for x in Some(1)` / `for x in ok_value`: the Option / Result itself, as `into_iter`)
         let opt_res = |cx: &Self, sid: u32| matches!(cx.prog.structs[cx.prog.base_of(sid) as usize].name.as_str(), "Option" | "Result");
         let direct: Option<(&Expr, &str)> = match self.peek(fexpr) {
-            Some(Ty::Struct(sid)) if opt_res(self, sid) => Some((&**fexpr, "into_iter")),
+            Some(Ty::Struct(sid)) if opt_res(self, sid) => Some((fexpr, "into_iter")),
             // (`for x in &opt` / `for x in &mut opt`, and `for x in o` of an `o: &Option<T>`: as its iter / iter_mut,
             // std's `IntoIterator for &Option<T>` and `&mut Option<T>`)
             Some(Ty::Ref(m, Ty::Struct(sid))) if opt_res(self, *sid) => match strip_paren(fexpr) {
                 Expr::Ref(_, inner) => Some((&**inner, if m { "iter_mut" } else { "iter" })),
-                _ => Some((&**fexpr, "__exr_by_ref")),
+                _ => Some((fexpr, "__exr_by_ref")),
             },
             _ => None,
         };
@@ -1130,10 +1197,15 @@ impl Cx<'_> {
                 _ => None,
             }
         };
-        let call = call.or_else(|| ctor_of(self, fexpr).map(|_| (&**fexpr, "into_iter")));
+        let call = call.or_else(|| ctor_of(self, fexpr).map(|_| (fexpr, "into_iter")));
         if let Some((recv, m)) = call {
             {
-                let peeked = match self.peek(recv) {
+                // (`o.iter()` / `o.iter_mut()` of an `o: &Option<T>`: of what the reference points to)
+                let through = match m {
+                    "iter" | "iter_mut" => self.option_behind(recv),
+                    _ => None,
+                };
+                let peeked = match through.map(|(t, _)| t).or_else(|| self.peek(recv)) {
                     Some(Ty::Struct(sid)) => Some((self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), self.prog.self_method(sid, m).is_none())),
                     Some(Ty::Ref(mt, Ty::Struct(sid))) if m == "__exr_by_ref" => {
                         Some((self.prog.structs[self.prog.base_of(*sid) as usize].name.as_str(), self.prog.self_method(*sid, if mt { "iter_mut" } else { "iter" }).is_none()))
@@ -1143,10 +1215,22 @@ impl Cx<'_> {
                 if let Some((tyname, true)) = peeked {
                     if matches!(tyname, "Option" | "Result") {
                         let ctor = if tyname == "Option" { "Some" } else { "Ok" };
+                        // (the inference's types are kept by address: the copies' as the originals')
+                        let (mut original, mut copied) = (vec![], vec![]);
+                        let base = Box::new(recv.clone());
+                        expr_type_keys(recv, &mut original);
+                        expr_type_keys(&base, &mut copied);
+                        let body = fbody.clone();
+                        block_type_keys(fbody, &mut original);
+                        block_type_keys(&body, &mut copied);
+                        copy_types(&mut self.lets, original, copied);
+                        let place = (0..through.map_or(0, |(_, derefs)| derefs)).fold(Expr::Paren(base), |place, _| {
+                            Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(place), crate::parse::Span::default())))
+                        });
                         let scrut = match m {
-                            "iter" => Expr::Ref(false, Box::new(Expr::Paren(Box::new(recv.clone())))),
-                            "iter_mut" => Expr::Ref(true, Box::new(Expr::Paren(Box::new(recv.clone())))),
-                            _ => Expr::Paren(Box::new(recv.clone())),
+                            "iter" => Expr::Ref(false, Box::new(place)),
+                            "iter_mut" => Expr::Ref(true, Box::new(place)),
+                            _ => place,
                         };
                         let some = Pat::TupleStruct(path_of(ctor), vec![Pat::Ident(false, false, "__exr_ox".into(), None)]);
                         // (the loop's pattern binds the item where the iterable is written, as rustc reports a move out
@@ -1156,8 +1240,7 @@ impl Cx<'_> {
                         if let Expr::Path(_, p) = &mut item {
                             p.pos = at;
                         }
-                        let mut stmts = vec![Stmt::Let((**fpat).clone(), None, Some(item), None, at)];
-                        stmts.extend(fbody.stmts.iter().cloned());
+                        let stmts = vec![Stmt::Let((**fpat).clone(), None, Some(item), None, at), Stmt::Expr(Expr::Block(None, false, body), false)];
                         let iflet = Expr::If(Box::new(Expr::Let(Box::new(some), Box::new(scrut))), crate::parse::Block { stmts, spos: Default::default() }, None);
                         // (with no `break` / `continue` in the body, no loop: a value moved in is not moved in a loop)
                         let dbg = format!("{fbody:?}");
@@ -1193,15 +1276,23 @@ impl Cx<'_> {
         }
         adapters.reverse();
         // (`for x in v[1..].iter()`: a range index becomes a reference (the autoref of a method call))
-        if let Expr::Index(_, ix, _) = e {
-            if matches!(&**ix, Expr::Range(..)) && !adapters.is_empty() {
-                e = self.keep_expr(Expr::Ref(false, Box::new(e.clone())));
+        if let (Expr::Index(_, ix, _), Some(first)) = (e, adapters.first()) {
+            if matches!(&**ix, Expr::Range(..)) {
+                e = self.keep_expr(Expr::Ref(first == "iter_mut", Box::new(e.clone())));
             }
         }
-        let rev = adapters.iter().any(|a| a == "rev");
-        let enumerate = adapters.iter().any(|a| a == "enumerate");
-        if let Expr::Range(..) = e {
-            return self.for_range(f, e, rev, enumerate);
+        // (each rev turns the order round: two of them leave it)
+        let rev = adapters.iter().filter(|&a| a == "rev").count() % 2 != 0;
+        // enumerate() numbers the iterator as it exists at that step, before any later rev(): of each, whether that one
+        // goes backward
+        let mut backward = false;
+        let numbers: Vec<bool> = adapters.iter().filter_map(|a| {
+            backward ^= a == "rev";
+            (a == "enumerate").then_some(backward)
+        }).collect();
+        // (a range's numbers count its turns: one numbered before a rev() goes through its iterator)
+        if let Expr::Range(..) = e && (numbers.is_empty() || numbers == [rev]) {
+            return self.for_range(f, e, rev, !numbers.is_empty());
         }
         // Not an array, slice or Vec: an Iterator, `while let Some(pat) = it.next() { .. }`
         let base_ty = self.peek(match e {
@@ -1235,6 +1326,14 @@ impl Cx<'_> {
                     if a == "iter_mut" && !gm {
                         let g = self.prog.tn(Ty::Struct(sid));
                         return err(expr_start(e), format!("cannot borrow data in dereference of `{g}` as mutable (E0596)"));
+                    }
+                    true
+                }
+                // (and `s.iter()` of an Rc or an Arc of one, `s: Rc<Vec<T>>`, `Arc<[T]>`)
+                None if self.rc_of_seq(t) => {
+                    if a == "iter_mut" {
+                        let g = self.prog.tn(t);
+                        return err(expr_start(e), format!("cannot borrow data in an `{g}` as mutable (E0596)"));
                     }
                     true
                 }
@@ -1280,6 +1379,15 @@ impl Cx<'_> {
             let borrowed_iter = input.filter(|t| adapters.is_empty() && matches!(t, Ty::Ref(_, Ty::Struct(_))))
                 .and_then(|t| self.prog.trait_fn_for("IntoIterator", "into_iter", t));
             let user_into = borrowed_iter.is_some() || matches!(input, Some(Ty::Struct(s)) if self.prog.std_method(s, "into_iter").is_some());
+            // (`for x in s` of `s: &&HashMap<K, V>`: a reference to a reference to a collection is none)
+            if adapters.is_empty() && !has_next && !user_into
+                && let Some(t @ Ty::Ref(_, Ty::Ref(_, Ty::Struct(s)))) = self.peek(fexpr)
+                && self.prog.struct_item.get(self.prog.base_of(*s) as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+                && self.prog.trait_fn_for("IntoIterator", "into_iter", t).is_none()
+            {
+                let n = self.prog.tn(t).replace('#', "");
+                return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
+            }
             // (a struct of the program's with a `next` of its own, but no Iterator impl nor `into_iter`: `for x in bogus`
             // is rustc's E0277 at the expression)
             if let Some(Ty::Struct(s)) = bt {
@@ -1319,9 +1427,9 @@ impl Cx<'_> {
                 None
             } else if let Some(id) = borrowed_iter {
                 let callee = path_expr(&self.prog.names[id as usize]);
-                Some(Expr::Call(Box::new(callee), vec![(**fexpr).clone()]))
+                Some(Expr::Call(Box::new(callee), vec![fexpr.clone()]))
             } else {
-                let fe: &Expr = fexpr;
+                let fe = fexpr;
                 // (a field's receiver unparenthesized: its read is at the field, where the loop's loan of it is
                 // (for_), `for (k, v) in &mut self.inner` of a map (multimap's retain))
                 let recv = |inner: &Expr| if matches!(inner, Expr::Field(..)) { inner.clone() } else { paren(inner) };
@@ -1415,6 +1523,11 @@ impl Cx<'_> {
             let n = self.prog.tn(t).replace('#', "");
             return Err(self.at(expr_start(e), format!("`{n}` is not an iterator (E0277)")));
         }
+        // (nor is a reference to a reference to a sequence, `for x in s` of `s: &&Vec<T>`)
+        if adapters.is_empty() && let Some(t @ Ty::Ref(_, Ty::Ref(..))) = self.peek(fexpr) {
+            let n = self.prog.tn(t).replace('#', "");
+            return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
+        }
         // (a range written with no reference, `for x in v[1..]`: the unsized slice, no iterator (E0277), as rustc)
         if by_ref.is_none() && sub {
             if let Expr::Index(b, _, _) = e {
@@ -1431,11 +1544,6 @@ impl Cx<'_> {
             }
         }
         let take_vec = owned_vec.filter(|_| adapters.first().is_none_or(|a| a == "into_iter"));
-        let rev = if take_vec.is_some() {
-            adapters.iter().filter(|&a| a == "rev").count() % 2 != 0
-        } else {
-            rev
-        };
         // A consumed Vec's capacity can exceed its length, and neither is
         // available from the loop's start/end indices after iteration.
         let custom = self.global_hook("__exr_global_box_free").is_some();
@@ -1467,10 +1575,33 @@ impl Cx<'_> {
             self.store_scalar(Ty::Usize, zero, base, len_off);
             (ptr, len, elem)
         } else {
-            self.indexable(if sub { e } else { base_e })?
+            // (what a base that is no place borrows, `s.as_bytes()`, `(&v)`, `[&a, &b]`, is borrowed until the loop ends,
+            // and its items hold it)
+            let borrows = self.bk_on() && self.bk.for_items.last().is_some_and(|items| items.is_empty());
+            let before = self.bk.call_temps.len();
+            if borrows {
+                self.bk_frame();
+            }
+            let base = self.indexable(if sub { e } else { base_e });
+            if borrows {
+                let mut sources = self.bk_frame_end_quiet();
+                if base.is_ok() && self.bk_for_hold(&sources) {
+                    if let Some(held @ None) = self.bk.for_temps.last_mut() {
+                        *held = Some(before);
+                    }
+                    if adapters.iter().any(|a| matches!(a.as_str(), "copied" | "cloned")) {
+                        sources.retain(|source| !matches!(source, borrowck::Src::Loan(_)));
+                    }
+                    if let Some(items) = self.bk.for_items.last_mut() {
+                        *items = sources;
+                    }
+                }
+            }
+            base?
         };
         if let Some(loan) = subslice_loan {
-            self.bk_call_temp(&[borrowck::Src::Loan(loan)], true);
+            let held = self.bk.for_items.last().filter(|items| !items.is_empty()).cloned();
+            self.bk_call_temp_all(&held.unwrap_or_else(|| vec![borrowck::Src::Loan(loan)]));
         }
         let mut mode = by_ref;
         let base_is_ref = by_ref.is_none() && matches!(self.peek(base_e), Some(Ty::Ref(..)));
@@ -1482,12 +1613,52 @@ impl Cx<'_> {
                 self.bk_acc(base_e, crate::acg::borrowck::Acc::Move);
             }
         }
+        // (`copied` / `cloned` of the elements themselves, references an array or a Vec by value holds: `for x in
+        // refs.into_iter().cloned()` of a `Vec<&String>`, and each past the first of a loop over references, `for x in
+        // refs.iter().copied().cloned()`; whether each clones)
+        let mut through: Vec<bool> = vec![];
         for a in &adapters {
             match a.as_str() {
                 "iter" => mode = Some(false),
                 "iter_mut" => mode = Some(true),
-                "copied" | "cloned" => mode = None,
+                "copied" | "cloned" => {
+                    if mode.is_none() {
+                        through.push(a == "cloned");
+                    }
+                    mode = None;
+                }
                 _ => {}
+            }
+        }
+        // (`copied` is of a Copy, `cloned` of a Clone: the loop would read a String's bytes twice. Each asks it of what
+        // the reference it gets points to)
+        if mode.is_none() && adapters.iter().any(|a| matches!(a.as_str(), "copied" | "cloned")) {
+            let mut copying = vec![];
+            copying_adapters(fexpr, &mut copying);
+            let first = copying.len().saturating_sub(through.len());
+            // (after an `enumerate` the items are pairs, no references)
+            let paired = adapters.iter().position(|a| a == "enumerate").map(|k| adapters[..k].iter().filter(|a| matches!(a.as_str(), "copied" | "cloned")).count());
+            let mut of = elem;
+            for (k, &(name, at)) in copying.iter().enumerate() {
+                if paired.is_some_and(|paired| k >= paired) {
+                    return err(at, "type mismatch: expected an iterator of `&_`, but it yields pairs of `enumerate` (E0271)");
+                }
+                if k >= first {
+                    let Ty::Ref(false, inner) = of else {
+                        return err(at, format!("type mismatch: expected an iterator of `&_`, but it yields `{}` (E0271)", self.prog.tn(of)));
+                    };
+                    of = *inner;
+                }
+                let tr = if name == "copied" { "Copy" } else { "Clone" };
+                if self.prog.names_placeholder(of, 0) {
+                    if let Some(message) = self.prog.tdb.caller_lacks(self.prog, of, tr, "", None, &[], &[]) {
+                        return err(at, message);
+                    }
+                } else if matches!(of, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))
+                    || if name == "copied" { super::p1_expr::marker_surely_lacks(self.prog, of, tr) } else { self.prog.surely_not_clone(of, 1) }
+                {
+                    return err(at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(of)));
+                }
             }
         }
         // (`for x in &[S { .. }]`: the array is a temporary the loop borrows; it is dropped at the end of the
@@ -1500,7 +1671,7 @@ impl Cx<'_> {
         // By value (`for x in arr`): the elements move into x, so the array is not dropped.
         // A Vec gets length 0 here, so its drop only frees the buffer
         // (`v.iter().copied()` / `.cloned()`: the elements are copied out of a borrow, v stays as it is)
-        let borrowed = adapters.iter().any(|a| a == "iter" || a == "iter_mut");
+        let borrowed = adapters.iter().any(|a| matches!(a.as_str(), "iter" | "iter_mut") || through.is_empty() && matches!(a.as_str(), "copied" | "cloned"));
         if mode.is_none() && !borrowed {
             let vec = match self.peek(base_e) {
                 Some(Ty::Struct(sid)) => self.vec_fields(sid),
@@ -1566,9 +1737,28 @@ impl Cx<'_> {
         // (`v.iter().cloned()`: each element is cloned (`Clone::clone` of a reference to it, a user's `Clone` too), not
         // copied bit for bit; a primitive's clone is its copy)
         let prim = matches!(elem, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128 | Ty::Isize | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::Usize | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Unit | Ty::Ref(false, _));
-        let clone_elems = mode.is_none() && borrowed && adapters.iter().any(|a| a == "cloned") && !prim;
+        let clone_elems = mode.is_none() && borrowed && through.is_empty() && adapters.iter().any(|a| a == "cloned") && !prim
+            // (of a type with the caller's parameters in it, what gives it Clone is judged above, a where clause too)
+            && !self.prog.names_placeholder(elem, 0);
         let (val, vt) = match mode {
             Some(m) => (Some(addr), Ty::Ref(m, intern(elem))),
+            None if !through.is_empty() => {
+                let (mut val, mut vt) = self.read(Place::Mem(addr, 0, elem));
+                for &clone in &through {
+                    let Ty::Ref(false, inner) = vt else { break };
+                    (val, vt) = if clone && !self.prog.names_placeholder(*inner, 0) {
+                        self.bind("__exr_cl".into(), vt, val);
+                        let ce = self.keep_expr(mcall(path_expr("__exr_cl"), "clone", vec![]));
+                        self.keep_to_std(ce, *inner);
+                        self.expr(ce, Some(*inner))?
+                    } else if let Some(reference) = val {
+                        self.read(Place::Mem(reference, 0, *inner))
+                    } else {
+                        (None, *inner)
+                    };
+                }
+                (val, vt)
+            }
             None if clone_elems => {
                 self.bind("__exr_cl".into(), Ty::Ref(false, intern(elem)), Some(addr));
                 let ce = self.keep_expr(mcall(path_expr("__exr_cl"), "clone", vec![]));
@@ -1579,23 +1769,21 @@ impl Cx<'_> {
         };
         // (`for (i, x) in v.iter().enumerate()`: binds i and x separately, without building a pair)
         let tuple_pat = matches!(&**fpat, Pat::Tuple(t) if t.len() == 2);
-        // enumerate() numbers the iterator as it exists at that step, before any later rev().
-        let number = if enumerate && take_vec.is_some()
-            && adapters.iter().take_while(|&a| a != "enumerate").filter(|&a| a == "rev").count() % 2 != 0
-        {
-            let last = self.b.ins().iadd_imm_s(len, -1);
-            self.b.ins().isub(last, idx)
-        } else {
-            idx
-        };
-        let (val, vt) = if enumerate && tuple_pat {
-            self.pending_pair = Some((number, val, vt));
-            (None, Ty::Unit)
-        } else if enumerate {
-            self.make_pair(number, val, vt)?
-        } else {
-            (val, vt)
-        };
+        let (mut val, mut vt) = (val, vt);
+        for (k, &backward) in numbers.iter().enumerate() {
+            let number = if backward {
+                let last = self.b.ins().iadd_imm_s(len, -1);
+                self.b.ins().isub(last, idx)
+            } else {
+                idx
+            };
+            if tuple_pat && k + 1 == numbers.len() {
+                self.pending_pair = Some((number, val, vt));
+                (val, vt) = (None, Ty::Unit);
+            } else {
+                (val, vt) = self.make_pair(number, val, vt)?;
+            }
+        }
         self.for_body(f, val, vt, step, exit)?;
         self.b.switch_to_block(step);
         if !rev {
@@ -2673,7 +2861,9 @@ impl Cx<'_> {
                                 let fmt = self.keep_expr(Expr::Lit("\"{}\"".into(), p.pos));
                                 self.fmt_macro_args(vec![fmt, &args[0]], "format")?
                             } else {
-                                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
+                                let message = g.clone();
+                                self.takes_message_args(&message, g, 0);
+                                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), message, crate::parse::Span { start: self.mstart, at: self.mbase }));
                                 self.expr(e, None)?
                             };
                             if let Some(s) = s {
@@ -2728,6 +2918,7 @@ impl Cx<'_> {
                     let (message, at) = crate::ast_closure::macro_tail_after(g, 1, self.mbase)
                         .unwrap_or_else(|| (format!("({})", texts[1..].join(",")).into(), self.mbase));
                     let sp = crate::parse::Span { start: self.mstart, at };
+                    self.takes_message_args(&message, g, 1);
                     let pm = Expr::Macro(path_of("panic"), message, sp);
                     let not = Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(c.clone()))), crate::parse::Span::default());
                     let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(pm, true)], spos: Default::default() };
@@ -2815,6 +3006,7 @@ impl Cx<'_> {
                         let (message, at) = crate::ast_closure::macro_tail_after(g, 2, self.mbase)
                             .unwrap_or_else(|| (format!("({})", macro_arg_texts(g)[2..].join(",")).into(), self.mbase));
                         let sp = crate::parse::Span { start: self.mstart, at };
+                        self.takes_message_args(&message, g, 2);
                         fail.stmts[0] = let_stmt("__exr_m", Expr::Macro(path_of("format"), message, sp));
                     }
                     // (a number literal only on the left: the right goes first and gives the left its type (`assert_eq!(2, n)`))
@@ -3781,7 +3973,7 @@ impl Cx<'_> {
             Some((name.clone(), self.resolve_body_ty(arg).ok()?))
         }).collect::<Option<Vec<_>>>();
         let Some(params) = params else { return false };
-        let env = crate::program::TyEnv { self_sid: None, self_ty: Some(Ty::Struct(receiver)), params };
+        let env = crate::program::TyEnv { root: None, self_sid: None, self_ty: Some(Ty::Struct(receiver)), params };
         bounds.iter().any(|bound| matches_source(bound, &env))
     }
 
@@ -3998,7 +4190,7 @@ impl Cx<'_> {
                 });
                 // (into a `Box<dyn Error>`: std's `From<E: Error>` / `From<&str>` of it)
                 let dyn_err = match (conv.is_none(), ev) {
-                    (true, Some(v)) => self.into_dyn_error(v, ety, rety, SP)?,
+                    (true, Some(v)) => self.into_dyn_error(v, ety, rety, false, SP)?,
                     _ => None,
                 };
                 match conv {
@@ -5644,6 +5836,7 @@ impl Cx<'_> {
             return None;
         }
         let symbolic = TyEnv {
+            root: None,
             self_ty: signature.self_ty,
             self_sid: None,
             params: signature.generics.iter().enumerate().map(|(index, (name, _))| (name.clone(), Ty::Param(index as u8))).collect(),
@@ -7209,6 +7402,7 @@ impl Cx<'_> {
         // Consult the projection's bounds only when the original signature leaves it abstract.
         let sig = self.prog.sigs.get(self.root as usize)?;
         let environment = TyEnv {
+            root: None,
             self_ty: sig.self_ty,
             self_sid: None,
             params: sig.generics.iter().enumerate().map(|(index, (name, _))| (name.clone(), Ty::Param(index as u8))).collect(),

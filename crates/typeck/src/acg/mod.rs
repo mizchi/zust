@@ -1313,6 +1313,7 @@ impl<'p> Cx<'p> {
             pending_label: None,
             keep: vec![],
             margs: std::sync::Arc::new(margs),
+            message_args: vec![],
             texts: Default::default(),
             mbase: Default::default(),
             mstart: Default::default(),
@@ -3244,6 +3245,9 @@ pub struct Cx<'p> {
     /// (shared, never cloned: the type records point at these expressions by address, and an inlined callee's are
     /// the cache's own (Inline::inferred), so a copy would leave the records pointing at freed memory)
     pub margs: std::sync::Arc<crate::ast_infer::MacroArgs>,
+    /// The macros made of a part of another's arguments (takes_message_args): the text's address, the other's key in margs,
+    /// and the first argument
+    message_args: Vec<(usize, usize, usize)>,
     /// 式の形 → 型 (複製した式の型を引く)
     pub texts: crate::ast_infer::TextTypes,
     /// 今コード生成しているマクロの引数 (開き括弧) のソース上の位置 (引数を読み直すときの位置の基準)
@@ -3425,6 +3429,14 @@ pub fn strip_paren(e: &Expr) -> &Expr {
         Expr::Paren(p) => strip_paren(p),
         e => e,
     }
+}
+
+/// Whether e is a macro of std's whose temporaries end with it, wherever it stands: `println!(..)` is a block with one
+/// statement, `format!(..)` one that names its result, and `assert!(..)` an `if`
+fn drops_its_temps(e: &Expr) -> bool {
+    matches!(strip_paren(e), Expr::Macro(path, ..) if path.segs.last().is_some_and(|name| {
+        matches!(name.name.as_str(), "print" | "println" | "eprint" | "eprintln" | "format" | "assert" | "debug_assert")
+    }))
 }
 
 pub fn is_place_expr(e: &Expr) -> bool {
@@ -4367,15 +4379,6 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
-        if let Some(sig) = self.prog.sigs.get(self.root as usize)
-            && let Some(q) = self.prog.qualify_body_projections(t, &sig.generics)
-        {
-            return self.resolve_body_ty_qualified(&q);
-        }
-        self.resolve_body_ty_qualified(t)
-    }
-
-    fn resolve_body_ty_qualified(&self, t: &crate::types::TySyn) -> R<Ty> {
         if let Some(trait_name) = self.prog.sigs.get(self.root as usize).and_then(|sig| sig.trait_of.as_deref()) {
             return self.prog.resolve_trait_body_type(t, trait_name, &self.env, self.edition());
         }
@@ -4498,11 +4501,23 @@ impl Cx<'_> {
 
     /// マクロの引数。型推論が読んだものがあればその構文木 (型の記録がある)、なければ読み直す
     pub fn macro_args_of(&self, g: &str) -> Option<Vec<&'static Expr>> {
-        if let Some(v) = self.margs.get(&(g.as_ptr() as usize)) {
-            // SAFETY: margs の中身は Cx が生きている間動かない
-            return Some(v.iter().map(|e| unsafe { &*(e as *const Expr) }).collect());
+        let (key, from) = self.macro_args_key(g);
+        // SAFETY: margs の中身は Cx が生きている間動かない
+        self.margs.get(&key).map(|v| v.iter().skip(from).map(|e| unsafe { &*(e as *const Expr) }).collect())
+    }
+
+    fn macro_args_key(&self, g: &str) -> (usize, usize) {
+        let at = g.as_ptr() as usize;
+        self.message_args.iter().rev().find(|m| m.0 == at).map_or((at, 0), |m| (m.1, m.2))
+    }
+
+    /// The arguments text of a macro that a rewrite makes of those of another, g, from the from-th on (`panic!(..)` of an
+    /// `assert!(c, ..)`, `format!(..)` of a `panic!(..)`): what inference told of these is told of the new macro's
+    pub(crate) fn takes_message_args(&mut self, text: &str, g: &str, from: usize) {
+        let (key, base) = self.macro_args_key(g);
+        if self.margs.contains_key(&key) {
+            self.message_args.push((text.as_ptr() as usize, key, base + from));
         }
-        None
     }
 
     /// 書き換えで作った式をコード生成の間持っておき、その参照を返す
@@ -6672,7 +6687,9 @@ impl Cx<'_> {
         let mut hint = self.bk.block_hint.take();
         let hint_lbl = self.bk.block_hint_lbl.take();
         self.scopes.push(vec![]);
-        let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024;
+        // (`println!(..)` at the end without a `;` too: what its arguments make goes away in the macro's own block)
+        let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024
+            || matches!(blk.stmts.last(), Some(Stmt::Expr(tail, false)) if drops_its_temps(tail));
         let lint_tail = !narrow_tail && self.prog.deny_tail_expr_drop_order && self.user_code && self.bk_on();
         // In older editions the tail's temporaries outlive the block's locals.
         let mut tail_t0: Option<usize> = None;
@@ -8757,9 +8774,25 @@ impl Cx<'_> {
                         // `Aligned64: Deref<Target = [u8; 64]>`, `self.tokens[start..].is_empty()` of globset's
                         // `Tokens: Deref<Target = Vec<Token>>`; or to a String, the str's)
                         .or_else(|| self.sized_seq_deref_of(sid).map(|slice| Ty::Ref(m, intern(slice))))
-                        .or_else(|| match self.deref_target(sid)? {
-                            target @ Ty::Struct(_) if self.builtin_string(target) => Some(Ty::Ref(m, intern(Ty::Str))),
-                            _ => None,
+                        // (one that names the impl's type parameters too, `type Target = F::Slice` (tendril's Tendril),
+                        // `[T; N]`, `Vec<T>`)
+                        .or_else(|| {
+                            let mut at = sid;
+                            let range = (0..8).find_map(|_| match self.deref_target(at) {
+                                Some(target @ (Ty::Str | Ty::Slice(_))) => Some(Some(target)),
+                                Some(Ty::Array(element, _)) => Some(Some(Ty::Slice(element))),
+                                Some(target @ Ty::Struct(_)) if self.builtin_string(target) => Some(Some(Ty::Str)),
+                                Some(Ty::Struct(target)) => match self.vec_fields(target) {
+                                    Some((_, _, element)) => Some(Some(Ty::Slice(intern(element)))),
+                                    // (or a type that derefs to one, `W<W<[u8; 4]>>`)
+                                    None => {
+                                        at = target;
+                                        None
+                                    }
+                                },
+                                _ => Some(None),
+                            })??;
+                            Some(Ty::Ref(m, intern(range)))
                         }),
                     },
                     _ => None,
@@ -8807,7 +8840,7 @@ impl Cx<'_> {
                 Some(Stmt::Expr(e, false)) => self.peek(e),
                 _ => None,
             },
-            Expr::Block(_, _, b) => match b.stmts.last() {
+            Expr::Block(_, _, b) | Expr::Const(b) => match b.stmts.last() {
                 Some(Stmt::Expr(e, false)) => self.peek(e),
                 _ => None,
             },
@@ -8953,16 +8986,17 @@ impl Cx<'_> {
             // trait's of the same name)
             if p.segs.len() >= 2 {
                 let tr = &p.segs[p.segs.len() - 2].name;
-                if p.segs.len() == 2 && p.segs[0].args.is_empty()
-                    && (self.placeholder_holds_trait(t, tr) || self.prog.any_placeholder() && self.where_clause_holds_trait(t, tr))
+                let by_bound = || p.segs[0].args.is_empty()
+                    && (self.placeholder_holds_trait(t, tr) || self.where_clause_holds_trait(t, tr));
+                // (not one whose result hides a type that is not known here, `fn load<'c>() -> Result<impl Deref + 'c, E>`,
+                // whose declaration has `()` for it)
+                let by_bound_args = |id: u32| self.prog.is_placeholder_ty(t) && self.placeholder_holds_trait_with_arguments(t, tr)
+                    && !(self.prog.sigs[id as usize].ret == Ty::Unit && self.prog.sigs[id as usize].ret_from >> 63 == 0);
+                if p.segs.len() == 2 && self.prog.any_placeholder()
                     && let Some(id) = self.prog.traits.get(tr).and_then(|items| items.iter().copied().find(|&id| {
                         self.prog.names[id as usize].rsplit("::").next() == Some(m.as_str())
                     }))
-                {
-                    return Some((id, &self.prog.sigs[id as usize]));
-                }
-                if p.segs.len() == 2 && self.prog.is_placeholder_ty(t) && self.placeholder_holds_trait_with_arguments(t, tr)
-                    && let Some(id) = self.prog.trait_declaration(tr, &m)
+                    && (by_bound() || by_bound_args(id))
                 {
                     return Some((id, &self.prog.sigs[id as usize]));
                 }

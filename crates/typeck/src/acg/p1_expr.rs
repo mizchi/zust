@@ -6331,6 +6331,7 @@ impl Cx<'_> {
             // (with the enclosing fn's type parameters, which the body may name: `|| E::value_variants().iter()..` in
             // `impl<E: ValueEnum> EnumValueParser<E>` (clap), a result nothing else types)
             let env = TyEnv {
+                root: self.env.root,
                 self_sid: self.env.self_sid,
                 params: self.env.params.iter().filter(|(n, _)| !sig0.generics.iter().any(|g| g.0 == *n)).cloned()
                     .chain(sig0.generics.iter().zip(&sol).filter_map(|(g, s)| Some((g.0.clone(), (*s)?)))).collect(),
@@ -6544,6 +6545,9 @@ impl Cx<'_> {
                         self.bk_confine_capture(addr, None, local, sid);
                     }
                 } else if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b))
+                    // (nor is a capture in a result that is an associated type of the caller's parameter, `D::Error` of
+                    // `.map_err(|e| Error::custom(format!("{name}: {e}")))?` with `D: Deserializer<'de>`)
+                    || self.prog.any_placeholder() && borrowck::borrows_by_projection(self.prog, rt, 0)
                     || matches!((pslots.as_slice(), inputs.as_slice()), ([(0, slot)], [(Pat::Ident(false, false, name, None), _)])
                         if self.bk_tuple_views_from_input(args[*slot], name, body, rt))
                 {
@@ -7645,7 +7649,8 @@ impl Cx<'_> {
     /// `From<E: Error>` and `From<&str>` / `From<String>` / `From<Cow<str>>` of it: a `&str`, `String` or `Cow<str>`
     /// becomes std's text error (Display is the text, Debug the string's), another `Box<dyn Error ..>` is itself (an upcast that drops auto traits), a box is
     /// made the trait object, and anything else is boxed first. None where `want` is not a `Box<dyn Error ..>`
-    pub(crate) fn into_dyn_error(&mut self, v: Value, t: Ty, want: Ty, span: Sp) -> R<Option<Value>> {
+    /// (`into`: by `Into`, whose bound on a type parameter gives it, not only `From`)
+    pub(crate) fn into_dyn_error(&mut self, v: Value, t: Ty, want: Ty, into: bool, span: Sp) -> R<Option<Value>> {
         let Ty::Box(Ty::Dyn(tr)) = want else { return Ok(None) };
         if crate::types::dyn_autos(tr).0 != "Error" {
             return Ok(None);
@@ -7680,6 +7685,10 @@ impl Cx<'_> {
                 let (Some(b), Ty::Box(inner)) = (b, bt) else { return Ok(None) };
                 self.to_dyn(b, *inner, tr.as_str(), span).map(Some)
             }
+            // (a type parameter's by its bound, `E: Into<Box<dyn Error>>`: not by std's `From<E: Error>`)
+            _ if self.prog.names_placeholder(t, 0) && !self.prog.implements(t, "Error") && self.prog.tdb.converts_by_clause(self.prog, t, want, into) => {
+                Ok(self.zero_of(want).0)
+            }
             _ => {
                 let (b, _) = self.call_named("__exr_box", vec![t], &[(v, t)], span)?;
                 let Some(b) = b else { return Ok(None) };
@@ -7699,7 +7708,7 @@ impl Cx<'_> {
         }
         let (v, t) = self.expr(arg, None)?;
         let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
-        Ok(self.into_dyn_error(v, t, want, SP)?.map(|d| (Some(d), want)))
+        Ok(self.into_dyn_error(v, t, want, false, SP)?.map(|d| (Some(d), want)))
     }
 
     pub(crate) fn to_dyn(&mut self, v: Value, t: Ty, tr: &str, span: Sp) -> R<Value> {
@@ -7740,6 +7749,13 @@ impl Cx<'_> {
         }
         if self.user_code && sync && super::p2_call::not_sync(self.prog, t) {
             return err(span, format!("`{}` cannot be shared between threads safely (E0277)", self.prog.tn(super::p2_call::auto_culprit(self.prog, t, true))));
+        }
+        // (a type made of the generic fn's type parameters, `T: Error` into a `Box<dyn Error + Send>`: by its bounds)
+        if self.user_code && (send || sync) && self.prog.names_placeholder(t, 0)
+            && let Some(message) = [(crate::ast_summary::parse_fn_bound(tr).is_none(), tr), (send, "Send"), (sync, "Sync")].into_iter().filter(|x| x.0)
+                .find_map(|(_, bound)| self.prog.tdb.caller_lacks(self.prog, t, bound, "", None, &[], &[]))
+        {
+            return err(span, message);
         }
         let mut fns = vec![];
         let callable = crate::ast_summary::parse_fn_bound(tr);
@@ -7885,6 +7901,12 @@ impl Cx<'_> {
             } else {
                 !self.prog.implements(t, tr)
             };
+            // (of a type made of the generic fn's type parameters, `Vec<F>` to `dyn Debug`: by its where clauses)
+            if !auto && self.prog.names_placeholder(t, 0)
+                && let Some(message) = self.prog.tdb.caller_lacks(self.prog, t, tr0.split('+').next().unwrap_or(tr0), "", None, &[], &[])
+            {
+                return err(span, message);
+            }
             if !auto && no {
                 // (proved of the placeholders' bounds: reported of the generic fn, as the trait solver's proofs are)
                 if rigid_no {
@@ -9332,8 +9354,8 @@ impl Cx<'_> {
         let (_, bounds) = sig.generics.get(g as usize)?;
         let (text, (_, ps, r)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b).map(|x| (b.as_str(), x)))?;
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-        let ps = ps.iter().map(|t| self.prog.resolve_bound_g(t, &names, sig.self_ty).ok()).collect::<Option<Vec<Ty>>>()?;
-        Some((ps, self.prog.resolve_bound_g(&r, &names, sig.self_ty).ok()?, text))
+        let ps = ps.iter().map(|t| self.prog.resolve_bound_of(t, sig, &names).ok()).collect::<Option<Vec<Ty>>>()?;
+        Some((ps, self.prog.resolve_bound_of(&r, sig, &names).ok()?, text))
     }
 
     /// The `AsyncFn` / `AsyncFnMut` / `AsyncFnOnce` trait of a bound on pt, a type parameter of sig
@@ -9388,8 +9410,8 @@ impl Cx<'_> {
         let (_, bounds) = sig.generics.get(g as usize)?;
         let (_, ps, ret) = bounds.iter().filter(|b| b.starts_with("AsyncFn")).find_map(|b| crate::ast_summary::parse_async_fn_bound(b))?;
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-        let ps = ps.iter().map(|t| self.prog.resolve_bound_g(t, &names, sig.self_ty).ok()).collect::<Option<Vec<_>>>()?;
-        Some((ps, self.prog.resolve_bound_g(&ret, &names, sig.self_ty).ok()?))
+        let ps = ps.iter().map(|t| self.prog.resolve_bound_of(t, sig, &names).ok()).collect::<Option<Vec<_>>>()?;
+        Some((ps, self.prog.resolve_bound_of(&ret, sig, &names).ok()?))
     }
 
     /// The fn pointer type that expressions es all coerce to when they are two or more distinct closures with no
@@ -9615,7 +9637,7 @@ impl Cx<'_> {
                 }
                 for b in bounds {
                     for (name, want) in assoc_constraints(b) {
-                        let Ok(want) = self.prog.resolve_g(&want, &names) else { continue };
+                        let Ok(want) = self.prog.resolve_param_bound(&want, &sig.generics, &names) else { continue };
                         let tr = b.split('<').next().unwrap_or(b).trim().rsplit("::").next().unwrap_or(b);
                         // Callable blanket impls can supply parameters from the call signature.
                         if self.prog.tdb.user.contains(tr) && !self.prog.holds_placeholder(gt, 0) && !matches!(gt, Ty::Dyn(_))
@@ -9627,7 +9649,7 @@ impl Cx<'_> {
                             }
                             let Some((_, args)) = crate::ast_summary::bound_args(b) else { continue };
                             let Some(args) = args.iter().map(|syn| {
-                                let arg = self.prog.resolve_bound_g(syn, &names, sig.self_ty).ok()?;
+                                let arg = self.prog.resolve_bound_of(syn, sig, &names).ok()?;
                                 let arg = self.prog.partial_subst(arg, sol);
                                 if self.prog.has_param(arg) {
                                     waiting_for_args = true;
@@ -10790,6 +10812,7 @@ impl Cx<'_> {
                 let path = Path { call_origin: None, global: false, segs: vec![alias.clone()], pos: p.pos };
                 let ty = PTy::Path(None, path);
                 let environment = TyEnv {
+                    root: None,
                     self_sid: self.self_sid,
                     self_ty: sig.self_ty,
                     params: sig.generics.iter().enumerate().map(|(i, (name, _))| (name.clone(), Ty::Param(i as u8))).collect(),
@@ -11880,8 +11903,8 @@ impl Cx<'_> {
             }
         }
         // (`T::m(..)` of `T: Tr<A>`: `<T as Tr<A>>::m(..)`, as the inference reads it)
-        if let Expr::Path(None, path) = &**func && path.segs.len() == 2 && !self.env.params.is_empty()
-            && let Some(qualified) = self.prog.qualified_bound_path(path, self.root)
+        if let Expr::Path(q, path) = &**func && path.segs.len() == 1 + q.is_none() as usize && !self.env.params.is_empty()
+            && let Some(qualified) = self.prog.qualified_bound_path(q.as_deref(), path, self.root, self.prog.any_placeholder() && self.env.params.iter().any(|&(_, t)| self.prog.is_placeholder_ty(t)))
         {
             let call = self.keep_expr(Expr::Call(Box::new(qualified), cargs.clone()));
             self.copy_lets(c, call);
@@ -12530,7 +12553,7 @@ impl Cx<'_> {
                                 let sig = &self.prog.sigs[id as usize];
                                 self.prog.is_user_fn(id) && !sig.is_generic()
                                     && sig.self_ty == Some(t) && sig.params == [source]
-                            })
+                            }).or_else(|| self.user_from_for_box(t, source).filter(|&id| self.prog.is_user_fn(id)))
                         {
                             return self.call_fn(id, None, &[x], None, Some(t), p.pos);
                         }
@@ -13428,7 +13451,8 @@ impl Cx<'_> {
                 }).collect();
                 // (`<S as Tr>::m(..)` of `trait Tr<X = u8>`: the defaults of those that are not written)
                 if qs.is_some() && let Some(subject) = self.seg_self
-                    && let tr = &p.segs[0].name && self.prog.has_trait_type_defaults(tr) && self.prog.user_traits.contains(tr)
+                    && let tr = &p.segs[0].name && self.prog.has_trait_type_defaults(tr)
+                    && (self.prog.user_traits.contains(tr) || self.prog.targ_traits.contains(tr))
                     && written.len() < self.prog.trait_parameters(tr).len()
                     && let Some(mut args) = written.iter().map(|t| t.filter(|&t| !has_hole(self.prog, t))).collect::<Option<Vec<_>>>()
                     && self.prog.fill_trait_type_defaults(tr, subject, &mut args).is_ok()
@@ -13471,7 +13495,9 @@ impl Cx<'_> {
                             }
                         }
                         // The caller's bound supplies the trait method while its type parameters are still rigid.
-                        if !self.env.params.is_empty() && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa))
+                        if !self.env.params.is_empty()
+                            && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa)
+                                || self.prog.is_placeholder_ty(st) && self.prog.own_bound_gives(st, tr, &wa, &self.env))
                             && self.prog.tdb.user.contains(tr)
                             && let Some(declaration) = self.prog.traits.get(tr).and_then(|methods| methods.iter().copied().find(|&d| {
                                 self.prog.names[d as usize].path_tail() == Some(p.segs[1].name.as_str())
@@ -13870,7 +13896,7 @@ impl Cx<'_> {
                 if name.rsplit("::").next() != Some(tr) || args.is_empty() {
                     continue;
                 }
-                let args: Option<Vec<Ty>> = args.iter().map(|a| prog.resolve_g(a, &names).ok().map(|t| prog.subst(t, &types))).collect();
+                let args: Option<Vec<Ty>> = args.iter().map(|a| prog.resolve_param_bound(a, &sig.generics, &names).ok().map(|t| prog.subst(t, &types))).collect();
                 wanted.extend(args);
             }
         }

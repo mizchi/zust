@@ -2456,6 +2456,22 @@ fn dep__two<T>() -> u32 { fn imp<U>() -> u32 { fn imp() -> u32 { 5 } imp() } imp
         }
     }
 
+    /// An impl of an anonymous constant's block, as a macro writes one (`{{ .. }}`), goes out with the types of the block
+    /// and an import of the program's own trait by its name; an import that may bring any trait into scope keeps it there
+    #[test]
+    fn an_anonymous_constants_block_goes_out_with_its_imports() {
+        let table = |import: &str| hoist_nested_items(&format!(
+            "mod p {{ pub trait Size<S> {{ type C; }} }}\nstruct W<T>(T);\n\
+             const _: () = {{ {{ {import} enum C1 {{}} impl<T> Size<T> for W<T> {{ type C = C1; }} }}; }};\n"));
+        let out = table("use crate::p::Size;").unwrap();
+        assert_eq!(hoisted_names_of(&out, "C1").len(), 1, "{out}");
+        let inside = |out: &str| out.split_once("const _: () =").and_then(|(_, rest)| rest.split_once('\n')).is_some_and(|(body, _)| body.contains("impl<T>"));
+        assert!(!inside(&out), "{out}");
+        for import in ["use crate::p::*;", "use crate::p::Size as _;"] {
+            assert!(table(import).is_none_or(|out| inside(&out)), "{import}");
+        }
+    }
+
     #[test]
     fn nested_crate_items_keep_their_names_without_outer_docs() {
         let documented = "struct dep__S; #[doc = \"API\"] impl dep__S { #[doc = \"entry\"] fn run<T>(arg: T) { fn helper() {} helper(); } }";
@@ -5125,26 +5141,34 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize, crate
     let ident = |k: usize| toks[k].0 == 0;
     // (an item's first word: after the body's `{`, a `;`, a `}`, an attribute's `]` or `pub`; not a const generic
     // parameter, `fn invoke<R, const UNWIND_SAFE: bool>`, whose `<` is no bracket here)
-    let item_start = |j: usize| j == k + 1 || is_sym(j - 1, b';') || is_sym(j - 1, b'}') || is_sym(j - 1, b']') || is_sym(j - 1, b')') || (ident(j - 1) && tok(j - 1) == b"pub");
+    let item_start = |j: usize| j == k + 1 || is_sym(j - 1, b'{') || is_sym(j - 1, b';') || is_sym(j - 1, b'}') || is_sym(j - 1, b']') || is_sym(j - 1, b')') || (ident(j - 1) && tok(j - 1) == b"pub");
     let mut names: Vec<&[u8]> = vec![];
     // (and the consts and statics, which stay too)
     let mut values: Vec<&[u8]> = vec![];
     let mut scoped_traits = false;
     let mut has_linker_data = false;
     let mut d = 0i32;
+    // (the blocks that are statements, what a macro's `{{ .. }}` with a `;` makes: read as if the body had their items)
+    let mut blocks = 0i32;
     let mut j = k + 1;
     while j < toks.len() {
         if d == 0 && is_sym(j, b'[') && is_sym(j - 1, b'#') && j + 4 < toks.len() {
             has_linker_data |= tok(j + 1) == b"link_section"
                 || tok(j + 1) == b"unsafe" && is_sym(j + 2, b'(') && tok(j + 3) == b"link_section";
         }
-        if is_sym(j, b'{') || is_sym(j, b'(') || is_sym(j, b'[') {
+        if d == 0 && is_sym(j, b'{') && (is_sym(j - 1, b'{') || is_sym(j - 1, b';') || is_sym(j - 1, b'}')) {
+            blocks += 1;
+        } else if is_sym(j, b'{') || is_sym(j, b'(') || is_sym(j, b'[') {
             d += 1;
         } else if is_sym(j, b'}') || is_sym(j, b')') || is_sym(j, b']') {
-            if d == 0 {
+            if d == 0 && blocks == 0 {
                 break;
             }
-            d -= 1;
+            if d == 0 {
+                blocks -= 1;
+            } else {
+                d -= 1;
+            }
         } else if d == 0 && ident(j) && tok(j) == b"extern" && j + 1 < toks.len() && tok(j + 1) == b"crate" {
             // A block-local crate binding must stay visible to paths in its impls.
             return Some(AnonBody::Keep);
@@ -5159,7 +5183,16 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize, crate
                 && ident(root) && crates.iter().any(|name| name.as_bytes() == tok(root))
                 && tok(root + 1) == b"as" && ident(root + 2) && tok(root + 2) != b"_"
                 && is_sym(root + 3, b';');
-            scoped_traits |= !crate_alias;
+            // (a trait of the program's own by its name, zerocopy's `use crate::pointer::cast::CastExact;`, goes out
+            // under a name of the block's, as a fn body's import does; not `*` nor `as _`)
+            let own_names = root < toks.len() && matches!(tok(root), b"crate" | b"self" | b"super") && {
+                let mut e = root;
+                while e < toks.len() && !is_sym(e, b';') && !is_sym(e, b'*') && !(ident(e) && tok(e) == b"_") {
+                    e += 1;
+                }
+                e < toks.len() && is_sym(e, b';')
+            };
+            scoped_traits |= !crate_alias && !own_names;
         } else if d == 0 && ident(j) && tok(j) == b"trait" {
             // (a trait with no items, pin-project-lite's `trait MustNotImplDrop {}`, brings no method into scope)
             let mut b = j + 1;
@@ -5194,7 +5227,7 @@ fn anon_body_types<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], k: usize, crate
     let mut depends_on_local = false;
     let mut i = k + 1;
     while i < j {
-        if is_sym(i, b'#') || is_sym(i, b';') {
+        if is_sym(i, b'#') || is_sym(i, b';') || is_sym(i, b'{') || is_sym(i, b'}') {
             i += 1;
             continue;
         }
