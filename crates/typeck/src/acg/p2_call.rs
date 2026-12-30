@@ -13667,7 +13667,7 @@ impl Cx<'_> {
                 let head = need.split('<').next()?.trim();
                 if !known.iter().any(|b| b.split('<').next().is_some_and(|t| t.trim() == head)) { continue; }
                 for (name, _) in crate::ast_summary::assoc_bindings(need) {
-                    if !known.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b)).any(|(n, _)| n == name) && prog.placeholder_binding(arg, &name).is_none() {
+                    if !known.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b)).any(|(n, _)| n == name) && prog.placeholder_binding(arg, &name, None).is_none() {
                         return Some(format!("unable to determine layout for `<impl {tr} as {tr}>::{member}` because the associated type cannot be normalized (E0512)"));
                     }
                 }
@@ -14255,7 +14255,7 @@ impl Cx<'_> {
             let head = bound.split('<').next().unwrap_or(bound).trim();
             trait_name.is_empty() || head.path_tail().unwrap_or(head) == trait_name.path_tail().unwrap_or(trait_name)
         };
-        if let Some(value) = self.prog.placeholder_binding(sid, name) {
+        if let Some(value) = self.prog.placeholder_binding(sid, name, None) {
             return trait_name.is_empty().then_some(value);
         }
         let projection = self.prog.assoc_placeholder(sid, name)?;

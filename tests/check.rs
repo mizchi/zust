@@ -28838,6 +28838,29 @@ fn a_loop_borrows_what_its_reference_does() {
     }
 }
 
+/// A `for` loop's `copied()` is of elements that are Copy, its `cloned()` of those that are Clone (E0277)
+#[test]
+fn a_loop_copies_only_copies() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#[derive(Debug)] struct N;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h(s: String) { for x in vec![&s].into_iter().copied() { println!(\"{}\", x); } }", "`String: Copy` is not satisfied (E0277)"),
+        ("fn h(s: String) { for x in vec![&s].into_iter().cloned() { println!(\"{}\", x); } }", ""),
+        ("fn h(s: Vec<String>) { for x in s.iter().copied() { println!(\"{}\", x); } }", "`String: Copy` is not satisfied (E0277)"),
+        ("fn h(s: Vec<String>) { for (i, x) in s.iter().copied().enumerate() { println!(\"{} {}\", i, x); } }", "`String: Copy` is not satisfied (E0277)"),
+        ("fn h(s: Vec<u8>) { for (i, x) in s.iter().copied().enumerate() { println!(\"{} {}\", i, x); } }", ""),
+        ("fn h(s: N) { for x in vec![&s].into_iter().cloned() { println!(\"{:?}\", x); } }", "`N: Clone` is not satisfied (E0277)"),
+        ("fn h(s: N) { for x in [&s].into_iter().copied() { println!(\"{:?}\", x); } }", "`N: Copy` is not satisfied (E0277)"),
+        ("fn h(s: &[&N]) { for x in s.iter().copied() { println!(\"{:?}\", x); } }", ""),
+        ("fn h<T: std::fmt::Debug + Copy>(s: T) { for x in vec![&s].into_iter().copied() { println!(\"{:?}\", x); } }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 3 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
 /// In the editions before 2024 the temporaries of a block's value go away after the block's variables (E0597), those of
 /// a `println!(..)`, a `format!(..)` or an `assert!(..)` with the macro
 #[test]
@@ -29092,10 +29115,53 @@ fn a_bounds_arguments_by_their_text() {
           impl<T: Copy> W<T> where (T,): Tr { fn q(&self) -> u8 {\nneed((self.0,)) } }\nfn main() {}\n", 0),
         ("trait Tr { fn t(&self) -> u8; } fn need<U: Tr>(u: U) -> u8 { u.t() } struct W<T>(T);\n\
           impl<T: Copy> W<T> where (T,): Tr { fn q(&self) -> u8 {\nneed(self.0) } }\nfn main() {}\n", 3),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = u8> + B<Item = u8> + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = u8> + B<Item = u16> + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 3),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A + B<Item = <T as A>::Item> + Take<<T as A>::Item>>() -> u8 {\n<T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = u8> + Take<u8>>() -> u8 {\n<T as Take<<T as A>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<U, T: A<Item = U> + Take<U>>() -> u8 {\n<T as Take<T::Item>>::take() }\nfn main() {}\n", 0),
     ] {
         let errors = check(source);
         let right = if line == 0 { errors.is_empty() } else { errors.len() == 1 && errors[0].line == line && errors[0].msg.contains("E0277") };
         assert!(right, "{source} {errors:?}");
+    }
+}
+
+/// What a bound says an associated type is may name another bound's of the same name, `T: A + B<Item = <T as A>::Item>`:
+/// each path's is of its own trait
+#[test]
+fn a_bound_binds_an_item_to_another_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait A { type Item; fn a(&self) -> Self::Item; }\n\
+                 trait B { type Item; fn b(&self) -> Self::Item; }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn h<T: A + B<Item = <T as A>::Item>>(t: T) -> <T as B>::Item { t.a() }", ""),
+        ("fn h<T: A + B<Item = <T as A>::Item>>(t: T) -> <T as A>::Item { t.a() }", ""),
+        ("fn h<T: A + B<Item = Vec<<T as A>::Item>>>(t: T) -> Vec<<T as A>::Item> { t.b() }", ""),
+        ("fn h<T: A + B<Item = Vec<<T as A>::Item>>>(t: T) -> <T as B>::Item { vec![t.a()] }", ""),
+        ("struct S<T: A + B<Item = <T as A>::Item>>(T); impl<T: A + B<Item = <T as A>::Item>> S<T> { fn f(&self) -> <T as A>::Item { self.0.b() } }", ""),
+        ("trait C { type Item; } fn h<T: Iterator + C<Item = <T as Iterator>::Item>>(mut t: T) -> <T as C>::Item { t.next().unwrap() }", ""),
+        ("trait C { type Item; } fn h<T: Iterator + C<Item = <T as Iterator>::Item>>(t: T) -> Vec<<T as C>::Item> { let mut v = vec![]; for x in t { v.push(x); } v }", ""),
+        ("fn h<T: B<Item = <T as A>::Item> + A>(t: T) -> <T as B>::Item { t.a() }", ""),
+        ("fn h<T: B<Item = <T as A>::Item> + A>(t: T) -> <T as A>::Item { t.b() }", ""),
+        ("trait Sub: A {} fn h<T: Sub + B<Item = <T as A>::Item>>(t: T) -> <T as A>::Item { t.b() }", ""),
+        ("fn h<T: IntoIterator + B<Item = <T as IntoIterator>::Item>>(t: T) -> Vec<<T as B>::Item> { let mut v = vec![t.b()]; for x in t { v.push(x) } v }", ""),
+        ("trait P { type Q: A + B<Item = <Self::Q as A>::Item>; fn q(&self) -> Self::Q; } fn h<T: P>(t: T) -> <T::Q as A>::Item { t.q().b() }", ""),
+        ("fn h<T: A + B>(t: T) -> <T as A>::Item where T: B<Item = <T as A>::Item> { t.b() }", ""),
+        ("fn h<T: B<Item = u16> + A>(t: T) -> <T as A>::Item { t.a() }", ""),
+        ("fn h<T: B<Item = u16> + A<Item = u8>>(t: T) -> (<T as A>::Item, <T as B>::Item) { (t.a(), t.b()) }", ""),
+        ("fn h<T: DoubleEndedIterator<Item = u8> + B<Item = u16>>(mut t: T) -> Option<<T as Iterator>::Item> { t.next_back() }", ""),
+        ("fn k<T: A<Item = u8>>(t: &T) -> u8 { t.a() } fn h<T: B<Item = u8> + A<Item = u16>>(t: T) -> u8 { k(&t) }", "(E0271)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 4 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
     }
 }
 

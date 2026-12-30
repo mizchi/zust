@@ -857,6 +857,17 @@ impl HoistScan {
     }
 }
 
+/// The first `copied` or `cloned` of the adapters a loop's iterator is written with, and where its name is
+fn copying_adapter(e: &Expr) -> Option<(&str, crate::parse::Pos)> {
+    match e {
+        Expr::Paren(e) => copying_adapter(e),
+        Expr::MethodCall(recv, name, _, args, sp) if args.is_empty() => {
+            copying_adapter(recv).or_else(|| matches!(name.as_str(), "copied" | "cloned").then_some((name.as_str(), sp.at)))
+        }
+        _ => None,
+    }
+}
+
 impl Cx<'_> {
     // --- for loops ------------------------------------------------------
 
@@ -1615,6 +1626,15 @@ impl Cx<'_> {
                     mode = None;
                 }
                 _ => {}
+            }
+        }
+        // (`copied` is of a Copy, `cloned` of a Clone: the loop would read a String's bytes twice)
+        if mode.is_none() && let Some((name, at)) = copying_adapter(fexpr) {
+            let of = if through && let Ty::Ref(_, inner) = elem { *inner } else { elem };
+            let lacks = if name == "copied" { super::p1_expr::marker_surely_lacks(self.prog, of, "Copy") } else { self.prog.surely_not_clone(of, 1) };
+            if lacks {
+                let tr = if name == "copied" { "Copy" } else { "Clone" };
+                return err(at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(of)));
             }
         }
         // (`for x in &[S { .. }]`: the array is a temporary the loop borrows; it is dropped at the end of the

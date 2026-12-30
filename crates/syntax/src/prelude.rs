@@ -9084,23 +9084,30 @@ fn map_on_array(src: &str) -> bool {
 /// Whether some `name = ..` of the text is of an array literal, also in a pointer (`let a = Box::new([1, 2]);`), or of a
 /// reference to a name that is (`let r = &a;`). Each name is looked for once: those of seen are bound to none
 fn bound_to_array<'a>(src: &'a str, name: &'a str, seen: &mut Vec<&'a str>) -> bool {
-    if seen.contains(&name) {
-        return false;
+    let word = |s: &str| s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')).unwrap_or(s.len());
+    let mut names = vec![name];
+    while let Some(name) = names.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let bound = format!("{name} = ");
+        for (at, _) in crate::lexer::match_indices_mm(src, &bound) {
+            let value = &src[at + bound.len()..];
+            if value.starts_with('[') {
+                return true;
+            }
+            if let Some(target) = value.strip_prefix('&') {
+                let target = target.strip_prefix("mut ").unwrap_or(target);
+                if word(target) > 0 {
+                    names.push(&target[..word(target)]);
+                }
+            } else if value[..word(value)].ends_with("::new") && value[word(value)..].starts_with("([") {
+                return true;
+            }
+        }
     }
-    seen.push(name);
-    let bound = format!("{name} = ");
-    crate::lexer::match_indices_mm(src, &bound).any(|(at, _)| {
-        let value = &src[at + bound.len()..];
-        if value.starts_with('[') {
-            return true;
-        }
-        let word = |s: &str| s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':')).unwrap_or(s.len());
-        if let Some(target) = value.strip_prefix('&') {
-            let target = target.strip_prefix("mut ").unwrap_or(target);
-            return word(target) > 0 && bound_to_array(src, &target[..word(target)], seen);
-        }
-        value[..word(value)].ends_with("::new") && value[word(value)..].starts_with("([")
-    })
+    false
 }
 
 #[cfg(test)]
@@ -9118,6 +9125,10 @@ fn arrays_bound_to_names() {
     let start = std::time::Instant::now();
     assert!(!map_on_array(&shadowed));
     assert!(start.elapsed().as_secs() < 5);
+    // (nor does a long chain of names need a stack)
+    let chain: String = (1..3_000).map(|i| format!("let a{i} = &a{};\n", i - 1)).collect();
+    assert!(map_on_array(&format!("let a0 = [1];\n{chain}a2999.map(f)")));
+    assert!(!map_on_array(&format!("let a0 = Some(1);\n{chain}a2999.map(f)")));
 }
 
 #[cfg(test)]

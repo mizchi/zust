@@ -22744,15 +22744,27 @@ impl Program {
     /// The type a bound of placeholder sid binds name to (`I: Iterator<Item = u8>`: u8), read where the bound is written:
     /// a type parameter's of its fn's generics, each the fn's placeholder; an associated type's of its trait, `Self` the
     /// placeholder it is of (`type EdgesIter: Iterator<Item = Self::Edge>` gives `<Self# as G>::Edge#`). None where no
-    /// bound binds it, or two do
-    pub fn placeholder_binding(&self, sid: u32, name: &str) -> Option<Ty> {
+    /// bound binds it, or two do. With the trait tr of a path (`<T as A>::Item`) not what another trait's bound binds,
+    /// `T: A + B<Item = <T as A>::Item>`
+    pub fn placeholder_binding(&self, sid: u32, name: &str, tr: Option<&str>) -> Option<Ty> {
+        thread_local! {
+            /// The bindings being read, each once: `T: A<Item = <T as A>::Item>` says nothing
+            static READING: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(vec![]) };
+        }
         let bs = self.structs[sid as usize].placeholder.as_ref()?;
         if !bs.iter().any(|b| b.contains('=')) {
             return None;
         }
-        let mut found = bs.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b)).filter(|(n, _)| n == name);
-        let (_, syn) = found.next()?;
+        let of_trait = |b: &&String| tr.is_none_or(|tr| self.bound_implies(b, &[tr.path_tail().unwrap_or(tr)], true, 0));
+        let mut found = bs.iter().filter(|b| b.contains('=')).filter(of_trait)
+            .flat_map(|b| crate::ast_summary::assoc_bindings(b).into_iter().map(move |x| (b, x)))
+            .filter(|(_, (n, _))| n == name);
+        let (bound, (_, syn)) = found.next()?;
         if found.next().is_some() {
+            return None;
+        }
+        let read = (sid, format!("{name} {bound}"));
+        if READING.with(|x| x.borrow().contains(&read)) {
             return None;
         }
         let env = match self.assoc_placeholder_of(sid) {
@@ -22764,7 +22776,26 @@ impl Program {
                 TyEnv { root: None, self_sid: None, params, self_ty: None }
             }
         };
-        self.resolve_env(&syn, &env).ok().filter(|&t| !self.has_param(t))
+        READING.with(|x| x.borrow_mut().push(read));
+        let value = self.resolve_env(&syn, &env);
+        READING.with(|x| x.borrow_mut().pop());
+        value.ok().filter(|&t| !self.has_param(t))
+    }
+
+    /// The associated type of placeholder sid as the trait tr of a path has it, `<T as A>::Item` of `T: B<Item = u8> +
+    /// A`: that of its own bound where another trait's binds the name, else that of the first bound that declares it
+    fn assoc_placeholder_of_trait(&self, sid: u32, name: &str, tr: Option<&str>) -> Option<u32> {
+        let bs = self.structs[sid as usize].placeholder.as_ref()?;
+        let own = tr.filter(|_| bs.len() > 1 && bs.iter().any(|b| b.contains('='))).and_then(|tr| {
+            let tr = tr.path_tail().unwrap_or(tr);
+            let head = |b: &str| {
+                let h = b.split('<').next().unwrap_or(b).trim();
+                h.path_tail().unwrap_or(h).to_string()
+            };
+            let other = |b: &String| b.contains('=') && head(b) != tr && crate::ast_summary::assoc_bindings(b).iter().any(|(n, _)| n == name);
+            bs.iter().find(|b| head(b) == tr && self.assoc_bounds.contains_key(&(tr.to_string(), name.to_string()))).filter(|_| bs.iter().any(other))
+        });
+        self.assoc_placeholder_in(sid, name, own.map(|b| b.as_str()))
     }
 
     /// Whether a written bound or qualifier names the standard fallible conversion trait.
@@ -22869,7 +22900,7 @@ impl Program {
     /// the bounds the fn's where clauses put on it (`I: IntoIterator, I::Item: Tag`)
     pub fn into_iter_item(&self, sid: u32) -> Option<Ty> {
         let bound = self.structs[sid as usize].placeholder.as_ref()?.iter().find(|b| self.is_std_into_iterator(b))?;
-        self.placeholder_binding(sid, "Item").or_else(|| self.assoc_placeholder_in(sid, "Item", Some(bound)).map(Ty::Struct))
+        self.placeholder_binding(sid, "Item", Some("IntoIterator")).or_else(|| self.assoc_placeholder_in(sid, "Item", Some(bound)).map(Ty::Struct))
     }
 
     /// assoc_placeholder of the given bound of the placeholder (`<A as Allocator<HistogramPair>>::AllocatedMemory` of
@@ -28310,11 +28341,11 @@ impl Program {
         }
         // A bound in the parameter environment identifies the trait that declares the projection.
         let declared = if let Ty::Struct(sid) = t && self.is_placeholder(sid) {
-            if let Some(value) = self.placeholder_binding(sid, name) {
+            if let Some(value) = self.placeholder_binding(sid, name, tr) {
                 return Some(value);
             }
             if self.assoc_placeholder_of(sid).is_none()
-                && let Some(projection) = self.assoc_placeholder(sid, name)
+                && let Some(projection) = self.assoc_placeholder_of_trait(sid, name, tr)
                 && let Some((_, bound, _)) = self.assoc_placeholder_of(projection)
             {
                 // A bound without type arguments keeps the projection abstract (`T: DynDeserialize<'de>` too: the
@@ -28959,7 +28990,7 @@ impl Program {
             if !bs.iter().any(|b| b.split('<').next().unwrap_or(b).trim().path_tail() == Some("Future")) {
                 return None;
             }
-            return self.placeholder_binding(sid, "Output").or_else(|| self.assoc_placeholder(sid, "Output").map(Ty::Struct));
+            return self.placeholder_binding(sid, "Output", Some("Future")).or_else(|| self.assoc_placeholder(sid, "Output").map(Ty::Struct));
         }
         if matches!(t, Ty::Struct(sid) if self.is_std_ready(sid)) || !self.implements_concrete(t, "Future") {
             return None;

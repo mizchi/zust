@@ -37463,6 +37463,51 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             }
             bare(&t)
         };
+        // (what the bounds say associated types are, `C: Src<Item = u8>`: `C::Item` and `u8` are one argument. Asked only
+        // where the texts differ)
+        let items = std::cell::OnceCell::new();
+        let settled = |t: &str| -> String {
+            let items: &Vec<(String, String)> = items.get_or_init(|| {
+                let mut items = vec![];
+                for (param, bounds) in generics {
+                    for b in bounds.iter().filter(|b| b.contains('=')) {
+                        let Some((head, inner)) = b.trim().split_once('<') else { continue };
+                        let Some(parts) = inner.trim_end().strip_suffix('>').and_then(|inner| crate::macro_text::split_top(inner, ",")) else { continue };
+                        for (name, value) in parts.iter().filter_map(|part| part.split_once('=')) {
+                            let name = name.trim();
+                            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') { continue }
+                            let owned = format!("<{param} as {}>::{name}", head.trim());
+                            items.push((plain(&owned), plain(value)));
+                            if *param != s.name {
+                                items.push((format!("{param}::{name}"), plain(value)));
+                            }
+                        }
+                    }
+                }
+                items
+            });
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let mut t = t.to_string();
+            // (a binding may name another projection, `T: A<Item = u8> + B<Item = <T as A>::Item>`)
+            for _ in 0..4 {
+                let mut changed = false;
+                for (item, value) in items {
+                    let mut from = 0;
+                    while let Some(at) = t[from..].find(item.as_str()).map(|k| k + from) {
+                        let end = at + item.len();
+                        if t[..at].ends_with(word) || t[end..].starts_with(word) || value.contains(item.as_str()) {
+                            from = end;
+                            continue;
+                        }
+                        t.replace_range(at..end, value);
+                        from = at + value.len();
+                        changed = true;
+                    }
+                }
+                if !changed || t.len() > 4096 { break }
+            }
+            t
+        };
         let want: Vec<String> = tr.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(plain(&crate::parse::ty_text(t))) } else { None }).collect();
         // (the arguments a bound gives against the path's)
         let same = |got: Vec<String>| -> bool {
@@ -37510,7 +37555,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             let alias = |a: &str| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| prog.aliases.contains_key(w));
             // (and what the path leaves to inference, `<T as Get<_>>`)
             let inferred = |a: &str| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "_");
-            want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g) || inferred(w))
+            want.iter().zip(&got).all(|(w, g)| w == g || alias(w) || alias(g) || inferred(w) || settled(w) == settled(g))
         };
         let inner_of = |b: &str| -> String { b.split_once('<').map_or("", |x| x.1.trim_end().strip_suffix('>').unwrap_or("")).to_string() };
         let gives = |b: &String| {
