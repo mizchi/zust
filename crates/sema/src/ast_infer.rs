@@ -593,6 +593,8 @@ struct Inf<'p> {
     /// writes them (a parameter `b: B`, `let r: &mut B`, a closure's capture of the fn's parameter): the code
     /// generator's gen_ty
     gen_vars: Vec<(u32, Ty)>,
+    /// The parameters' variables, in the signature's order
+    param_vars: Vec<u32>,
     /// the bindings of iterators whose items the generic body writes (`let mut it = i.peekable();` of `i: I` with `I:
     /// Iterator`: `I::Item`), with whether an `enumerate` pairs them with their index: gen_iter_item
     gen_iter_vars: Vec<(u32, (Ty, bool))>,
@@ -959,6 +961,7 @@ fn infer_block(
         ptr_casts: vec![],
         gen_root,
         gen_vars: vec![],
+        param_vars: vec![],
         gen_iter_vars: vec![],
         closure_param_bounds: Default::default(),
         clo_depth: 0,
@@ -1113,6 +1116,7 @@ fn infer_block(
             }
         }
     }
+    s.param_vars = pvars;
     let callable_hint = opaque.and_then(crate::ast_summary::opaque_callable_hint)
         .and_then(|ty| s.parse_ty(&ty));
     let expected = callable_hint.map(|ty| s.known(ty))
@@ -1359,7 +1363,7 @@ fn infer_block(
     });
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
-    let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
+    let ps = std::mem::take(&mut s.param_vars).into_iter().map(|v| s.resolve(v)).collect();
     for v in std::mem::take(&mut s.try_outputs) {
         let root = s.find(v) as usize;
         if s.shape[root].is_none() && !s.int_lit[root] && !s.float_lit[root] {
@@ -6218,10 +6222,11 @@ impl Inf<'_> {
         self.prog.resolve_env_bound_type(item, &[], &self.env).ok()
     }
 
-    /// `Extend::extend(&mut v, more)`, `Vec::extend(&mut v, more)` (Program::std_extend_path), with the type the path writes
+    /// `Extend::extend(&mut v, more)`, `Vec::extend(&mut v, more)` (Program::std_extend_path), with the types the path writes, the
+    /// collection's and the items'
     #[cold]
     #[inline(never)]
-    fn extend_path_call(&mut self, owner: Option<&PTy>, target: &Expr, more: &Expr) -> Option<u32> {
+    fn extend_path_call(&mut self, owner: Option<&PTy>, item: Option<&PTy>, target: &Expr, more: &Expr) -> Option<u32> {
         // (a type of the program's with an `extend` of its own beside the trait's: the path's fn, as for any trait)
         if let Some(Ty::Struct(sid)) = owner.and_then(|owner| self.parse_ty(owner))
             && let Some(own) = self.prog.method(sid, "extend")
@@ -6254,8 +6259,13 @@ impl Inf<'_> {
             return Some(self.method_call(receiver, "extend", &vec![], std::slice::from_ref(more), Default::default()));
         };
         let given = self.expr(more);
+        if let Some(item) = item.and_then(|item| self.parse_ty(item)) {
+            self.given_items_are(given, item);
+        }
         let elements = self.adt_view(collection, base);
-        self.extend_collection(base, &elements, given);
+        if self.extend_collection(base, &elements, given) && self.gives_uncopied(more) {
+            self.extends_uncopied();
+        }
         Some(self.known(Ty::Unit))
     }
 
@@ -8284,16 +8294,73 @@ impl Inf<'_> {
         }
     }
 
+    /// Whether the items of `v.extend(e)` are references to a type that the generic fn's signature writes with a type
+    /// parameter without a `Copy` bound, `xs` or `xs.iter().rev()` of an `xs: &[Option<T>]`: std's impl that copies them
+    /// is none for rustc, whatever the instance's T is
+    #[cold]
+    #[inline(never)]
+    fn gives_uncopied(&mut self, e: &Expr) -> bool {
+        let Some(root) = self.s.root.filter(|_| self.own_body.is_some() && !self.env.params.is_empty()) else { return false };
+        let mut e = crate::program::strip_parens(e);
+        loop {
+            e = crate::program::strip_parens(match e {
+                Expr::Ref(false, inner) => inner,
+                Expr::MethodCall(receiver, method, types, ..) if types.is_empty() && matches!(method.as_str(), "iter" | "into_iter"
+                    | "rev" | "skip" | "take" | "step_by" | "filter" | "skip_while" | "take_while" | "inspect" | "as_slice" | "fuse") => receiver,
+                _ => break,
+            });
+        }
+        let prog = self.prog;
+        let sig = &prog.sigs[root as usize];
+        if sig.params.len() != self.param_vars.len() {
+            return false;
+        }
+        let declared: Vec<(u32, Ty)> = self.param_vars.iter().copied().zip(sig.params.iter().copied()).collect();
+        let followed = std::mem::replace(&mut self.gen_vars, declared);
+        let written = self.gen_ty(e, 0);
+        self.gen_vars = followed;
+        let element = match written.map(Self::strip_refs_ty) {
+            Some(Ty::Slice(element) | Ty::Array(element, _)) => *element,
+            Some(Ty::Struct(sid)) if prog.is_prelude_struct(sid) && matches!(crate::prelude::unrenamed(&prog.structs[prog.base_of(sid) as usize].name),
+                "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "BTreeSet" | "HashSet" | "Option") =>
+            {
+                match prog.structs[sid as usize].args.first() {
+                    Some(&element) => element,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        fn uncopied(prog: &Program, root: u32, t: Ty, depth: u32) -> bool {
+            depth < 8 && match t {
+                Ty::Param(k) => prog.sigs[root as usize].generics.get(k as usize).is_some_and(|(name, _)| prog.lacks_copy_bound(root, name)),
+                Ty::Array(element, _) => uncopied(prog, root, *element, depth + 1),
+                Ty::Struct(sid) if prog.is_tuple(prog.base_of(sid)) || prog.is_prelude_struct(sid) => {
+                    prog.structs[sid as usize].args.iter().any(|&arg| uncopied(prog, root, arg, depth + 1))
+                }
+                _ => false,
+            }
+        }
+        uncopied(prog, root, element, 0)
+    }
+
     /// Whether e is a value of a type parameter of the generic fn (`i`, `i.clone()` or `{ i.clone() }` of an `i: I`), as
     /// the code generator's gen_ty tells: `into_iter()` is then the bound's
     fn is_parameters_value(&self, e: &Expr) -> bool {
         if self.gen_root.is_none() {
             return false;
         }
+        // (a type parameter whose bounds give Clone: `clone` may be another trait's method)
+        let cloned = |k: u8| self.gen_root.and_then(|root| self.prog.sigs[root as usize].generics.get(k as usize))
+            .is_some_and(|(_, bounds)| bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Clone", "Copy"], false, 0)));
         match crate::program::strip_parens(e) {
             Expr::Block(None, false, block) => matches!(block.stmts.as_slice(), [Stmt::Expr(tail, false)] if self.is_parameters_value(tail)),
             Expr::MethodCall(value, method, types, args, _) if method == "clone" && types.is_empty() && args.is_empty() => {
-                self.is_parameters_value(value) || matches!(self.gen_ty(value, 0), Some(Ty::Ref(_, Ty::Param(_))))
+                match self.gen_ty(value, 0) {
+                    Some(Ty::Param(k) | Ty::Ref(_, &Ty::Param(k))) => cloned(k),
+                    Some(_) => false,
+                    None => self.is_parameters_value(value),
+                }
             }
             e => matches!(self.gen_ty(e, 0), Some(Ty::Param(_))),
         }
@@ -9349,8 +9416,8 @@ impl Inf<'_> {
                     && Ty::prim(&p.segs[0].name).is_some_and(|t| t.is_int() || t.is_float())
                     && self.prelude_only_from(&p.segs[0].name));
         if let ([target, more], Expr::Path(q, p)) = (args, f)
-            && let Some(owner) = self.prog.std_extend_path(q.as_deref(), p, &self.env.params)
-            && let Some(result) = self.extend_path_call(owner.as_ref(), target, more)
+            && let Some((owner, item)) = self.prog.std_extend_path(q.as_deref(), p, &self.env.params)
+            && let Some(result) = self.extend_path_call(owner.as_ref(), item, target, more)
         {
             return result;
         }
@@ -13255,6 +13322,12 @@ impl Inf<'_> {
             return result;
         }
         let mut root = self.find(rv);
+        // (the element of a collection that an `extend` alone tells, `for x in &out { x.is_some(); }`)
+        if self.shape[root as usize].is_none() && !self.s.extends.is_empty() {
+            self.extends_needed(root);
+            rv = self.deref_expr(r);
+            root = self.find(rv);
+        }
         if r != rv && self.shape[root as usize].is_none() && self.int_lit[root as usize] {
             self.constrain_boxed_number(r, n);
             root = self.find(rv);
@@ -14485,8 +14558,10 @@ impl Inf<'_> {
         if n == "extend" && avs.len() == 1 && let Some(b) = sid {
             let base = self.prog.base_of(b);
             if self.is_std_collection(base) {
-                let args = self.adt_view(rv, base);
-                self.extend_collection(base, &args, avs[0]);
+                let elements = self.adt_view(rv, base);
+                if self.extend_collection(base, &elements, avs[0]) && self.gives_uncopied(&args[0]) {
+                    self.extends_uncopied();
+                }
                 return self.known(Ty::Unit);
             }
             // (a type parameter's, by its one bound, `c.extend([1, 2])` with `C: Extend<u8>`: the items are the bound's)

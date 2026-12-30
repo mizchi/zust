@@ -79,6 +79,12 @@ fn sent<T>(m: Mixed<T>) -> usize {
     .join()
     .unwrap()
 }
+// two of its numbers: what is beside them stays here
+fn both_sent<T>(m: Mixed<T>) -> (usize, usize) {
+    let rc = m.rc.clone();
+    let n = std::thread::spawn(move || m.n + m.a[0] as usize).join().unwrap();
+    (n, std::rc::Rc::strong_count(&rc))
+}
 
 fn main() {
     // a method of the box's value, and one of the box
@@ -86,6 +92,7 @@ fn main() {
     println!("sum {} {}", twice(sum_of(&m)), m.rc);
     println!("count {}", count_of(m));
     println!("sent {}", sent(Mixed { a: [1, 2], n: 3, rc: std::rc::Rc::new(4), t: s(0) }));
+    println!("sent {:?}", both_sent(Mixed { a: [1, 2], n: 3, rc: std::rc::Rc::new(4), t: s(0) }));
     let b = Box::new(s(1));
     println!("eat {}", once(|| b.eat()));
     let b = Box::new(s(2));

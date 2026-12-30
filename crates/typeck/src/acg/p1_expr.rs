@@ -624,7 +624,7 @@ impl Cx<'_> {
                             }
                             return Ok(vec![suffixed(x, &self.prog.tn(s))]);
                         }
-                        if let Some(a) = self.peek(x).filter(|&a| a != s && !self.prog.has_param(a)) {
+                        if let Some(a) = self.peek(x).filter(|&a| a != s && !self.prog.has_param(a) && !self.elements_coerce(x, s)) {
                             return err(expr_start(x), format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(s), self.prog.tn(a)));
                         }
                     }
@@ -632,6 +632,22 @@ impl Cx<'_> {
             }
         }
         Ok(cargs.to_vec())
+    }
+
+    /// Whether the array or the tuple x, written as one, is of the type want by coercions of its elements: `[&mut a, &mut b]`
+    /// for a `[&u8; 2]`
+    fn elements_coerce(&self, x: &Expr, want: Ty) -> bool {
+        let one = |x: &Expr, want: Ty| self.elements_coerce(x, want) || self.peek(x).is_some_and(|t| {
+            t == want || matches!((t, want), (Ty::Ref(_, from), Ty::Ref(false, to)) if from == to) || self.deref_coerces_to(t, want)
+        });
+        match (strip_paren(x), want) {
+            (Expr::Array(elements), Ty::Array(want, n)) => elements.len() as u64 == n as u64 && elements.iter().all(|x| one(x, *want)),
+            (Expr::Tuple(elements), Ty::Struct(sid)) if self.prog.is_tuple(sid) => {
+                let wanted = &self.prog.structs[sid as usize].args;
+                elements.len() == wanted.len() && elements.iter().zip(wanted).all(|(x, &want)| one(x, want))
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn turbofish_split<'a>(&self, p: &'a crate::parse::Path) -> (PPath, Option<&'a [GArg]>) {
@@ -6175,7 +6191,8 @@ impl Cx<'_> {
             // (a guard's checks of the arm's bindings (bk_ev) of a closure's captures: only a mutable borrow)
             let gc = std::mem::replace(&mut self.bk.guard_cap, true);
             let static_cap = self.bk_static_capture(c, n, loc, t, by_move, consumes_param);
-            copy_caps.push(self.bk_capture(c, n, loc, t, by_move, consumes_param, static_cap, field));
+            let copied = self.bk_capture(c, n, loc, t, by_move, consumes_param, static_cap, field);
+            copy_caps.push(copied || by_move && field.is_none() && !self.bk_on() && self.holds_copied_parts(c, n, t));
             self.bk.guard_cap = gc;
         }
         // (a capture held by value (a `move` closure's) of a local not declared `mut`, which the body assigns or borrows
@@ -12268,8 +12285,12 @@ impl Cx<'_> {
                 (Ty::Array(..), Ty::Struct(sid)) | (Ty::Struct(sid), Ty::Array(..)) => self.prog.is_tuple(sid),
                 _ => false,
             };
+            let mut source = source;
             if by_parts {
                 self.from_source_args(p, cargs)?;
+                if let [GArg::Ty(written)] = tr.args.as_slice() && let Ok(written) = self.parse_ty(written) && !has_hole(self.prog, written) && !self.prog.has_param(written) {
+                    source = written;
+                }
             }
             if let Some(result) = self.path_from_as_std(p, x, source, Some(target), expected) {
                 return result;

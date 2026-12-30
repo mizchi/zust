@@ -9,7 +9,9 @@ use crate::types::Ty;
 pub enum Extending {
     /// At the call: what is not told yet waits
     Call,
-    /// At the body's end: the last time
+    /// At the call, whose items are references to a type that the generic fn writes with a type parameter without `Copy`
+    Uncopied,
+    /// Where the element's type is needed, or at the body's end: the last time
     End,
 }
 
@@ -35,9 +37,31 @@ enum Told {
 
 impl Solver<'_> {
     /// `v.extend(arg)` with v one of std's collections, base with these arguments: the elements of a Vec, a set, a deque, a
-    /// list or a heap, the pairs of a map
-    pub fn extend_collection(&mut self, base: u32, args: &[u32], arg: u32) {
-        self.extend_by(base, args, Items::Of(arg));
+    /// list or a heap, the pairs of a map. Whether the call waits for a later use
+    pub fn extend_collection(&mut self, base: u32, args: &[u32], arg: u32) -> bool {
+        self.extend_by(base, args, Items::Of(arg))
+    }
+
+    /// The call that waits last, of items that are references to what is not Copy
+    pub fn extends_uncopied(&mut self) {
+        if let Some((elements, items)) = self.extends.pop()
+            && self.extend_told(&elements, items, Extending::Uncopied) != Told::Impl
+        {
+            self.extends.push((elements, items));
+        }
+    }
+
+    /// The calls whose element is v, which a method is called on: rustc needs its type here
+    #[cold]
+    #[inline(never)]
+    pub fn extends_needed(&mut self, v: u32) {
+        let waiting = std::mem::take(&mut self.extends);
+        for (elements, items) in waiting {
+            let needed = elements.iter().any(|&element| self.find(element) == v);
+            if !needed || self.extend_told(&elements, items, Extending::End) != Told::Impl {
+                self.extends.push((elements, items));
+            }
+        }
     }
 
     /// `C: Extend<item>` of a call whose C is one of std's collections
@@ -45,15 +69,17 @@ impl Solver<'_> {
         self.extend_by(base, args, Items::Are(item));
     }
 
-    fn extend_by(&mut self, base: u32, args: &[u32], items: Items) {
+    fn extend_by(&mut self, base: u32, args: &[u32], items: Items) -> bool {
         let count = match crate::prelude::unrenamed(&self.prog.structs[base as usize].name) {
             "HashMap" | "BTreeMap" => 2,
             _ => 1,
         };
-        let Some(elements) = args.get(..count).map(<[u32]>::to_vec) else { return };
-        if self.extend_told(&elements, items, Extending::Call) != Told::Impl {
+        let Some(elements) = args.get(..count).map(<[u32]>::to_vec) else { return false };
+        let waits = self.extend_told(&elements, items, Extending::Call) != Told::Impl;
+        if waits {
             self.extends.push((elements, items));
         }
+        waits
     }
 
     /// The items of arg are of the type item, as a bound says
@@ -68,15 +94,25 @@ impl Solver<'_> {
     #[cold]
     #[inline(never)]
     pub fn retry_extends(&mut self, when: Extending) {
-        let waiting = std::mem::take(&mut self.extends);
-        for (elements, items) in waiting {
-            let told = self.extend_told(&elements, items, when);
-            if told == Told::Impl {
-                continue;
+        let mut waiting = std::mem::take(&mut self.extends);
+        // (one that is told may tell another: `refs.extend(&values)` before `map.extend(values.iter().cloned())`)
+        loop {
+            let before = waiting.len();
+            waiting.retain(|(elements, items)| self.extend_told(elements, *items, Extending::Call) != Told::Impl);
+            if waiting.len() == before {
+                if when != Extending::End {
+                    break;
+                }
+                let Some(told) = waiting.iter().position(|(elements, items)| self.extend_told(elements, *items, when) == Told::Impl) else { break };
+                waiting.remove(told);
             }
-            if when == Extending::Call {
-                self.extends.push((elements, items));
-            } else if told == Told::Never {
+        }
+        if when != Extending::End {
+            self.extends = waiting;
+            return;
+        }
+        for (elements, items) in waiting {
+            if self.extend_told(&elements, items, when) == Told::Never {
                 for element in elements {
                     if self.is_untold(element) {
                         let unit = self.known(Ty::Unit);
@@ -104,7 +140,7 @@ impl Solver<'_> {
                 match self.shape[root as usize] {
                     // (`m.extend(xs.map(|x| x.into()))`: the pair of the map)
                     None if self.number(root).is_some() => return Told::Never,
-                    None if when == Extending::Call => return Told::Waits,
+                    None if when != Extending::End => return Told::Waits,
                     None | Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_))) => {}
                     Some(_) => return Told::Never,
                 }
@@ -125,7 +161,7 @@ impl Solver<'_> {
         let referents: Option<Vec<u32>> = items.iter().map(|&item| self.shared_referent(item)).collect();
         let Some(referents) = referents else {
             // (an item with no type yet may still be a `&T`)
-            if when == Extending::Call && items.iter().any(|&item| self.is_untold(item)) {
+            if when != Extending::End && items.iter().any(|&item| self.is_untold(item)) {
                 return Told::Waits;
             }
             self.extend_items_are(&items, elements);
@@ -139,7 +175,7 @@ impl Solver<'_> {
             false
         } else if referents.iter().any(|&referent| self.is_copy(referent, 0) == Some(false)) {
             false
-        } else if referents.iter().any(|&referent| self.uncopied_parameter(referent)) {
+        } else if when == Extending::Uncopied || when == Extending::End && referents.iter().any(|&referent| self.of_uncopied_parameter(referent)) {
             false
         } else if when == Extending::End && !self.in_program() {
             true
@@ -221,18 +257,24 @@ impl Solver<'_> {
         }
     }
 
-    /// Whether the type is a type parameter's of the generic fn whose body this is, which has no `Copy` bound: rustc sees no
-    /// `T: Copy`, whatever the instance's T is
-    fn uncopied_parameter(&mut self, v: u32) -> bool {
+    /// Whether the type is made of one that a type parameter without a `Copy` bound has in this instance of the generic fn:
+    /// for rustc `Option<T>` is not Copy then, whatever the instance's T is. (By the types alone: only where nothing else
+    /// tells, as a `u8` of the body's own is the instance's T too)
+    fn of_uncopied_parameter(&mut self, v: u32) -> bool {
+        fn holds(prog: &crate::program::Program, t: Ty, given: Ty, depth: u32) -> bool {
+            t == given || depth < 8 && match t {
+                Ty::Array(element, _) => holds(prog, *element, given, depth + 1),
+                Ty::Struct(sid) => prog.structs[sid as usize].args.iter().any(|&arg| holds(prog, arg, given, depth + 1)),
+                _ => false,
+            }
+        }
         if self.env.params.is_empty() {
             return false;
         }
-        let Some(generics) = self.root.and_then(|root| self.prog.sigs.get(root as usize)).map(|sig| &sig.generics) else { return false };
+        let Some(root) = self.root else { return false };
         let Some(t) = self.resolve(v) else { return false };
-        let copied = |bounds: &[String]| bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Copy"], false, 0));
-        self.env.params.iter().any(|(name, given)| {
-            *given == t && generics.iter().any(|(generic, bounds)| generic == name && !copied(bounds))
-        })
+        let prog = self.prog;
+        self.env.params.iter().any(|(name, given)| holds(prog, t, *given, 0) && prog.lacks_copy_bound(root, name))
     }
 
     /// Whether the body is the program's, not the prelude's

@@ -8130,7 +8130,7 @@ impl Cx<'_> {
         } else if (by_move || move_kw) && !self.bk_ty(t).0 && self.needs_drop(t) {
             let used: Vec<&(BPlace, Option<Ty>, CapMode, Sp)> = paths.iter().filter(|x| x.0.local == l).collect();
             let parts = !used.is_empty() && used.iter().all(|x| !x.0.proj.is_empty() && x.0.proj.iter().all(|p| matches!(p, Proj::Field(_))) && x.1.is_some_and(|pt| self.bk_ty(pt).0));
-            if parts && self.zeroable(t) {
+            if parts && self.zeroable(t) || self.holds_copied_parts(c, n, t) {
                 copy_cap = true;
             // Preserve a mixed pattern's borrows alongside its moves so
             // returning the closure still checks the borrowed fields.

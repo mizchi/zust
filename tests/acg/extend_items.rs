@@ -74,6 +74,31 @@ fn dynamic(v: &mut Vec<u8>, it: &mut dyn Iterator<Item = u8>, mut b: Box<dyn Ite
 }
 
 #[allow(warnings)]
+// The receiver's index is evaluated before the argument
+fn said<T>(name: &str, x: T) -> T {
+    print!("{} ", name);
+    x
+}
+fn in_order() {
+    let mut v = vec![vec![], vec![0u8]];
+    v[said("a", 0)].extend(said("b", 1..3));
+    Vec::extend(&mut v[said("c", 1)], said("d", vec![3]));
+    let mut i = 0;
+    v[i].extend({
+        i += 1;
+        vec![i as u8]
+    });
+    v[{
+        i -= 1;
+        i
+    }]
+    .extend(Some(i as u8 + 7));
+    println!("{:?}", v);
+    let mut rows = [[String::new(), String::new()], [String::new(), String::new()]];
+    rows[said("e", 1)][said("f", 0)].extend(said("g", vec!["x", "y"]));
+    println!("{:?}", rows);
+}
+
 fn main() {
     // every kind of argument, and the type that it tells
     let mut v = Vec::new();
@@ -211,4 +236,5 @@ fn main() {
     let mut v = vec![];
     dynamic(&mut v, &mut (0..2), Box::new(5..9));
     println!("{:?}", v);
+    in_order();
 }

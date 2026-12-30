@@ -160,7 +160,7 @@ pub struct Solver<'p> {
     std_bounds: Vec<(u32, &'static str, u32)>,
     /// The `extend`s of std's collections whose items or elements the call did not tell: the element's variable (a map's two)
     /// and the argument's or the item's (retry_extends)
-    pub(super) extends: Vec<(Vec<u32>, extend::Items)>,
+    pub(crate) extends: Vec<(Vec<u32>, extend::Items)>,
     /// The fn whose body this is, or that of a closure in it
     pub root: Option<u32>,
     /// a call's callee and its generics' type variables, whose trait bounds may pick the one impl that fits a type not

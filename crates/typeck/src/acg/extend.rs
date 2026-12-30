@@ -15,6 +15,52 @@ enum Given {
     No,
 }
 
+/// Whether evaluating e assigns, or (all) calls a fn or a macro
+fn acts(e: &Expr, all: bool) -> bool {
+    if matches!(e, Expr::Assign(..) | Expr::AssignOp(..)) || all && matches!(e, Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..)) {
+        return true;
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |x| found = found || acts(x, all));
+    found
+}
+
+/// Whether the index has to be evaluated before the argument of `vs[index].extend(..)`, which assigns or doesn't
+fn index_is_first(index: &Expr, assigns: bool) -> bool {
+    let settled = match index {
+        Expr::Lit(..) => true,
+        // (extend_indexed's own)
+        Expr::Path(None, path) => ident_of(path).is_some_and(|name| name.starts_with("<index ")),
+        _ => false,
+    };
+    !settled && (assigns || acts(index, true))
+}
+
+/// The indices in the place e that are evaluated before the argument, in their order
+fn first_indices<'e>(e: &'e Expr, assigns: bool, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::Paren(x) | Expr::Field(x, ..) | Expr::Unary(_, x, _) => first_indices(x, assigns, out),
+        Expr::Index(x, index, _) => {
+            first_indices(x, assigns, out);
+            if index_is_first(index, assigns) {
+                out.push(index);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_first_index(e: &Expr, more: &Expr) -> bool {
+    fn has(e: &Expr, assigns: bool) -> bool {
+        match e {
+            Expr::Paren(x) | Expr::Field(x, ..) | Expr::Unary(_, x, _) => has(x, assigns),
+            Expr::Index(x, index, _) => index_is_first(index, assigns) || has(x, assigns),
+            _ => false,
+        }
+    }
+    matches!(strip_paren(e), Expr::Index(..) | Expr::Field(..) | Expr::Unary(..)) && has(e, acts(more, false))
+}
+
 impl Cx<'_> {
     fn is_iterator_or_mut(&self, t: Ty) -> bool {
         // (std's `Iterator` for `&mut I` and for `Box<I>`)
@@ -139,12 +185,12 @@ impl Cx<'_> {
     }
 
     /// `Extend::extend(&mut v, more)`, `Vec::extend(&mut v, more)`, `<Vec<u8> as Extend<&u8>>::extend(&mut v, more)` of one
-    /// of std's collections: `{ let __ext_into = &mut v; __ext_into.extend(more) }`
+    /// of std's collections: `{ let into = &mut v; into.extend(more) }`
     #[cold]
     #[inline(never)]
     pub(crate) fn extend_path_call(&mut self, callee: &Expr, args: &[Expr]) -> R<Option<V>> {
         let ([target, more], Expr::Path(q, p)) = (args, callee) else { return Ok(None) };
-        let Some(owner) = self.prog.std_extend_path(q.as_deref(), p, &self.env.params) else { return Ok(None) };
+        let Some((owner, item)) = self.prog.std_extend_path(q.as_deref(), p, &self.env.params) else { return Ok(None) };
         let receiver = self.peek(target);
         let grown = |t: Ty| matches!(t, Ty::Struct(sid) if self.prog.is_prelude_struct(sid));
         // (another type's, `<Bag as Extend<u8>>::extend(&mut bag, more)` of the program's impl: by the trait's declaration)
@@ -166,11 +212,23 @@ impl Cx<'_> {
                 Ty::Ref(true, inner) => *inner,
                 _ => return err(expr_start(target), format!("mismatched types: expected `&mut _`, found `{}`", self.prog.tn(t))),
             };
-            if let Some(owner) = &owner && let Ok(written) = self.parse_ty(owner)
-                && matches!((place, written), (Ty::Struct(a), Ty::Struct(b)) if a != b && self.prog.is_prelude_struct(a) && self.collection_of(place) == place)
-                && !has_hole(self.prog, written) && !self.prog.has_param(written) && !has_hole(self.prog, place)
-            {
-                self.same(expr_start(target), place, written)?;
+            let collection = self.collection_of(place);
+            if let Some(owner) = &owner && let Ty::Struct(found) = collection && self.prog.is_prelude_struct(found) {
+                let written = self.parse_ty(owner);
+                if let Ok(written @ Ty::Struct(asked)) = written && asked != found
+                    && !has_hole(self.prog, written) && !self.prog.has_param(written) && !has_hole(self.prog, place)
+                {
+                    self.same(expr_start(target), place, written)?;
+                }
+                // (`Vec::extend(&mut deque, ..)`, with no type arguments)
+                if written.is_err() && let crate::parse::Ty::Path(None, path) = owner && let Some(name) = path.segs.last().map(|segment| &segment.name)
+                    && self.prog.struct_index.get(name.as_str()).is_some_and(|&asked| asked != self.prog.base_of(found))
+                {
+                    return err(expr_start(target), format!("mismatched types: expected `&mut {name}<_>`, found `&mut {}`", self.prog.tn(place)));
+                }
+            }
+            if let Some(item) = item {
+                self.extend_path_items(p, collection, item, more)?;
             }
         }
         let borrowed = match strip_paren(target) {
@@ -180,6 +238,7 @@ impl Cx<'_> {
         // (a place that the argument does not name: the method call's own borrow of it, which tells what the items add)
         if let Expr::Ref(true, place) = strip_paren(target)
             && let Some(root) = borrowck::root_local(strip_paren(place)) && !borrowck::mentions(more, root)
+            && (!has_first_index(place, more) || self.is_std_indexed(place))
         {
             let call = self.keep_expr(mcall(Expr::Paren(place.clone()), "extend", vec![more.clone()]));
             if let Expr::MethodCall(receiver, _, _, given, _) = call && let Expr::Paren(copy) = &**receiver {
@@ -188,7 +247,8 @@ impl Cx<'_> {
             }
             return Ok(Some(self.expr(call, None)?));
         }
-        const INTO: &str = "__ext_into";
+        // (a name that no source writes: `more` is evaluated in its scope)
+        const INTO: &str = "<extended>";
         let binding = Stmt::Let(Pat::Ident(false, false, INTO.into(), None), None, Some(borrowed), None, Default::default());
         let call = mcall(path_expr(INTO), "extend", vec![more.clone()]);
         let block = self.keep_expr(Expr::Block(None, false, Block { stmts: vec![binding, Stmt::Expr(call, false)], spos: Default::default() }));
@@ -206,6 +266,90 @@ impl Cx<'_> {
             self.copy_lets(more, &given[0]);
         }
         Ok(Some(self.expr(block, None)?))
+    }
+
+    /// `<Vec<u8> as Extend<&u8>>::extend(&mut v, more)`, with the items' type written: the collection has that impl (E0277),
+    /// and `more` gives such items (E0271)
+    #[cold]
+    #[inline(never)]
+    fn extend_path_items(&self, p: &crate::parse::Path, collection: Ty, item: &crate::parse::Ty, more: &Expr) -> R<()> {
+        let prog = self.prog;
+        let told = |t: Ty| !has_hole(prog, t) && !prog.has_param(t);
+        let Some(item) = self.parse_ty(item).ok().filter(|&item| self.user_code && told(item) && told(collection)) else { return Ok(()) };
+        if let Some(message) = self.unmet_item_goal(collection, "Extend", item) {
+            return err(p.pos, message);
+        }
+        let Some(t) = self.peek(more).filter(|&t| told(t)) else { return Ok(()) };
+        let given = match t {
+            Ty::Array(element, _) => Some(*element),
+            _ => prog.std_into_iter_assoc(t, "Item").or_else(|| prog.assoc_of_trait(t, "Item", "IntoIterator")).or_else(|| prog.assoc_of(t, "Item")),
+        };
+        if let Some(given) = given.filter(|&given| told(given) && prog.surely_apart(given, item)) {
+            let code = crate::traits::SOLVED_NO.replace("E0277", "E0271");
+            return err(expr_start(more), format!("type mismatch resolving `<{} as IntoIterator>::Item == {}`: it is `{}` {code}", prog.tn(t), prog.tn(item), prog.tn(given)));
+        }
+        Ok(())
+    }
+
+    /// Whether the indices in the place e are all of arrays, slices and std's collections, not by an IndexMut of the program's
+    fn is_std_indexed(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Paren(x) | Expr::Field(x, ..) | Expr::Unary(_, x, _) => self.is_std_indexed(x),
+            Expr::Index(x, ..) => self.is_std_indexed(x) && self.peek(x).is_some_and(|t| match self.strip_refs(t) {
+                Ty::Array(..) | Ty::Slice(_) => true,
+                Ty::Struct(sid) => self.prog.is_prelude_struct(sid),
+                _ => false,
+            }),
+            _ => true,
+        }
+    }
+
+    /// `vs[slot()].extend(items())`: the receiver's indices that the program computes, before the argument
+    #[cold]
+    #[inline(never)]
+    fn extend_indexed(&mut self, mc: &Expr, expected: Option<Ty>) -> R<V> {
+        // (names that no source writes)
+        fn named(e: &Expr, assigns: bool, count: &mut usize) -> Expr {
+            match e {
+                Expr::Paren(x) => Expr::Paren(Box::new(named(x, assigns, count))),
+                Expr::Field(x, name, at) => Expr::Field(Box::new(named(x, assigns, count)), name.clone(), *at),
+                Expr::Unary(op, x, at) => Expr::Unary(op.clone(), Box::new(named(x, assigns, count)), *at),
+                Expr::Index(x, index, at) => {
+                    let x = Box::new(named(x, assigns, count));
+                    if !index_is_first(index, assigns) {
+                        return Expr::Index(x, index.clone(), *at);
+                    }
+                    *count += 1;
+                    Expr::Index(x, Box::new(path_expr(&format!("<index {count}>"))), *at)
+                }
+                e => e.clone(),
+            }
+        }
+        let Expr::MethodCall(receiver, method, types, margs, at) = mc else { return err(SP, "internal: no extend call") };
+        let assigns = acts(&margs[0], false);
+        let place = named(receiver, assigns, &mut 0);
+        let call = self.keep_expr(Expr::MethodCall(Box::new(place), method.clone(), types.clone(), margs.clone(), *at));
+        self.copy_lets(mc, call);
+        self.scopes.push(vec![]);
+        let mut indices = vec![];
+        first_indices(receiver, assigns, &mut indices);
+        for (k, index) in indices.into_iter().enumerate() {
+            let name = format!("<index {}>", k + 1);
+            let t = self.peek(index);
+            self.bk_frame();
+            let given = self.expr(index, t);
+            let srcs = self.bk_frame_end();
+            let (v, t) = given?;
+            if t == Ty::Never {
+                self.scopes.pop();
+                return Ok((None, Ty::Never));
+            }
+            self.bind(name.clone(), t, v);
+            self.bk_def_named(&name, &srcs, index);
+        }
+        let result = self.expr(call, expected)?;
+        self.pop_scope();
+        Ok(result)
     }
 
     /// `v.extend(arg)` of one of std's collections: an arg that is no iterator is made one, by its `into_iter()`, or by the
@@ -231,6 +375,9 @@ impl Cx<'_> {
         let base = self.prog.base_of(sid) as usize;
         if !self.prog.struct_item.get(base).is_some_and(|&item| item >= self.prog.std_items_from) {
             return Ok(None);
+        }
+        if has_first_index(receiver, &margs[0]) {
+            return self.extend_indexed(mc, expected).map(Some);
         }
         let bname = self.prog.structs[base].name.clone();
         let accepts_refs = matches!(bname.as_str(), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList") && self.prog.method(sid, "__extend_ref").is_some();

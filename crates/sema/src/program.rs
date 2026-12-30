@@ -23923,6 +23923,13 @@ impl Program {
             || self.bound_implies(bound, &["Sized", "Clone", "Copy", "Default"], false, 0)
     }
 
+    /// Whether the generic fn's type parameter of this name has no bound that gives `Copy`
+    pub fn lacks_copy_bound(&self, function: u32, name: &str) -> bool {
+        self.sigs[function as usize].generics.iter().any(|(generic, bounds)| {
+            generic == name && !bounds.iter().any(|bound| self.bound_implies(bound, &["Copy"], false, 0))
+        })
+    }
+
     /// A bound b gives one of the traits `want`: itself, or through its supertraits. A trait zustc does not know (a
     /// std one's, `Fn(u8)`) gives them when `unknown` says so: as the caller's safe side is
     pub fn bound_implies(&self, b: &str, want: &[&str], unknown: bool, _depth: u32) -> bool {
@@ -36930,9 +36937,9 @@ impl Program {
     }
 
     /// `Extend::extend(&mut v, xs)`, `Vec::extend(..)`, `<Vec<u8> as Extend<&u8>>::extend(..)`: whether the path (with the
-    /// type q before it) is the `extend` of std's trait or of its collections, and the type that it writes, if it does. A
-    /// plain path's is one of std's collections or one of these type parameters
-    pub fn std_extend_path(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path, parameters: &[(String, Ty)]) -> Option<Option<crate::parse::Ty>> {
+    /// type q before it) is the `extend` of std's trait or of its collections, and the type that it writes, if it does, with
+    /// the trait's argument, if that is written. A plain path's is one of std's collections or one of these type parameters
+    pub fn std_extend_path<'p>(&self, q: Option<&crate::parse::Ty>, p: &'p crate::parse::Path, parameters: &[(String, Ty)]) -> Option<(Option<crate::parse::Ty>, Option<&'p crate::parse::Ty>)> {
         use crate::parse::{Path, Seg, Ty as PTy};
         let [prefix @ .., method] = p.segs.as_slice() else { return None };
         if method.name != "extend" || !method.args.is_empty() || self.user_traits.contains("Extend") {
@@ -36942,7 +36949,11 @@ impl Program {
             modules.is_empty() && !p.global || std_module_prefix(modules.iter().map(|s| (s.name.as_str(), s.args.is_empty())))
         };
         let by_trait = |modules: &[Seg]| from_std(modules) || matches!(modules, [module] if module.name == "iter" && !p.global);
-        match (q, prefix) {
+        let item = prefix.last().filter(|tr| tr.name == "Extend").and_then(|tr| match tr.args.as_slice() {
+            [crate::parse::GArg::Ty(item)] if !matches!(item, PTy::Infer) => Some(item),
+            _ => None,
+        });
+        let owner = match (q, prefix) {
             (Some(q), [] | [.., _]) if prefix.last().is_none_or(|tr| tr.name == "Extend" && by_trait(&prefix[..prefix.len() - 1])) => {
                 Some((!matches!(q, PTy::Infer)).then(|| q.clone()))
             }
@@ -36955,7 +36966,8 @@ impl Program {
                 (collection || parameter).then(|| Some(PTy::Path(None, Path { segs: prefix.to_vec(), ..p.clone() })))
             }
             _ => None,
-        }
+        };
+        owner.map(|owner| (owner, item))
     }
 
     /// Standard sequence receivers for qualified indexing calls, before method lookup.

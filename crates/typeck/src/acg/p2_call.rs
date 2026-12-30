@@ -9826,17 +9826,22 @@ impl Cx<'_> {
             {
                 let from_copies = matches!(self.std_struct_name(iter), "Copied" | "Cloned");
                 let copied = method != "extend" || from_copies;
-                // (a map takes the pairs of an array, `m.extend([("k", 1)])`, or copies the keys and the values)
-                let item = match self.std_struct_name(sid) {
-                    "HashMap" | "BTreeMap" if from_copies => self.prog.assoc_of(Ty::Struct(iter), "Item").unwrap_or(first),
-                    _ => first,
-                };
+                // (a map takes the pairs of an array, `m.extend([("k", 1)])`, or copies the keys and the values: what each
+                // of the two holds, `m.extend(&other)` of a `HashMap<u8, &u8>` the loans of the values)
+                let map = matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap");
+                let item = if map && from_copies { self.prog.assoc_of(Ty::Struct(iter), "Item").unwrap_or(first) } else { first };
+                let value = self.prog.structs[sid as usize].args.get(1).copied().filter(|&value| map && !from_copies && copied && self.bk_ty(value).1);
+                let mut values = vec![];
                 for src in &mut srcs {
                     if *src == borrowck::Src::Local(place.local) {
                         let stored = self.bk.iter_items.get(&place.local).copied().unwrap_or(place.local);
                         *src = borrowck::Src::Local(if copied { self.bk_copy_out_of(stored, item) } else { stored });
+                        if let Some(value) = value {
+                            values.push(borrowck::Src::Local(self.bk_copy_out_of(stored, value)));
+                        }
                     }
                 }
+                srcs.extend(values);
             }
             // Vec clones the slice's elements. Only their loans can
             // escape the call, not the borrow used to read the slice.
@@ -10420,14 +10425,19 @@ impl Cx<'_> {
     fn capture_lacks_auto(&self, sig: &FnSig, args: &[Ty], expressions: &[&Expr], skip: usize) -> Option<(Sp, String)> {
         let prog = self.prog;
         let asks = |bounds: &[String]| ["Send", "Sync"].into_iter().find(|tr| bounds.iter().any(|b| b == tr) && !prog.user_traits.contains(*tr));
-        // (the closure written for the parameter that asks, `run(f, || {})` with `F: Send`: none for F)
-        let (closure, sid, asked) = sig.generics.iter().zip(args).enumerate().find_map(|(k, ((_, bounds), &t))| {
+        // (the closures written for the parameters that ask, `run(f, || {})` with `F: Send`: none for F)
+        sig.generics.iter().zip(args).enumerate().find_map(|(k, ((_, bounds), &t))| {
             let Ty::Struct(sid) = t else { return None };
             let asked = asks(bounds).filter(|_| prog.is_closure(prog.base_of(sid)))?;
             let at = sig.params.iter().position(|&p| p == Ty::Param(k as u8))?.checked_sub(skip)?;
             let closure = strip_paren(expressions.get(at)?);
-            matches!(closure, Expr::Closure(..)).then_some((closure, sid, asked))
-        })?;
+            matches!(closure, Expr::Closure(..)).then(|| self.closure_lacks_auto(closure, sid, asked)).flatten()
+        })
+    }
+
+    /// capture_lacks_auto's for one closure, of the type sid, that a bound asks to be Send or Sync
+    fn closure_lacks_auto(&self, closure: &Expr, sid: u32, asked: &str) -> Option<(Sp, String)> {
+        let prog = self.prog;
         let def = prog.closures.get(prog.closure_of_struct.get(&prog.base_of(sid))?)?;
         prog.structs[sid as usize].fields.iter().zip(&def.captures).enumerate().find_map(|(i, (field, name))| {
             let by_ref = prog.ref_capture(sid, i);
@@ -10464,11 +10474,11 @@ impl Cx<'_> {
     }
 
     /// What a `move` closure that uses the part of a variable of type t with these names from it holds: the part, or what
-    /// it is behind, a reference, a Box or a value that implements Drop
+    /// it is behind, a reference, a Box, a value that implements Drop or (where the part is Copy) a packed one
     fn captured_part(&self, t: Ty, names: &[String]) -> Ty {
         let prog = self.prog;
         let mut part = t;
-        let mut dropped = None;
+        let (mut dropped, mut packed) = (None, None);
         for name in names {
             let Ty::Struct(sid) = part else { break };
             let def = &prog.structs[sid as usize];
@@ -10476,9 +10486,55 @@ impl Cx<'_> {
             if dropped.is_none() && prog.drop_impls.contains(&prog.base_of(sid)) {
                 dropped = Some(part);
             }
+            if packed.is_none() && prog.packed.contains_key(&prog.structs[prog.base_of(sid) as usize].name) {
+                packed = Some(part);
+            }
             part = field;
         }
-        dropped.filter(|_| !prog.implements(part, "Copy")).unwrap_or(part)
+        let whole = if prog.implements(part, "Copy") { packed } else { dropped };
+        whole.unwrap_or(part)
+    }
+
+    /// Whether the closure c, which holds its variable n of type t by value, uses only parts of it that are Copy, of a t
+    /// whose other parts can be emptied: from edition 2021 rustc's closure holds those parts alone, and the variable stays
+    /// where it was. The code then empties the other parts of the closure's copy
+    pub(crate) fn holds_copied_parts(&self, c: &Expr, n: &str, t: Ty) -> bool {
+        if self.edition() < 2021 || !self.prog.has_places(t) || !self.needs_drop(t) || !self.zeroable(t) {
+            return false;
+        }
+        let crate::ast_closure::Captured::Parts(names) = crate::ast_closure::captured_parts(c, n) else { return false };
+        !names.is_empty() && names.iter().all(|names| !names.is_empty() && {
+            let part = self.captured_part(t, names);
+            part != t && self.prog.implements(part, "Copy")
+        })
+    }
+
+    /// What the closure c, given to a thread, holds of its variable n of type t, and whether every use of it is told. From
+    /// edition 2021 a closure that uses fields of the variable alone captures those; the code stores one field, or a copy
+    /// of the variable whose other parts are emptied where the fields are all Copy, but else the whole variable, whose
+    /// other parts then go to the thread too
+    fn thread_holds(&self, c: &Expr, n: &str, t: Ty) -> (Vec<Ty>, bool) {
+        if self.edition() < 2021 || !self.prog.has_places(t) {
+            return (vec![t], true);
+        }
+        let names = match crate::ast_closure::captured_parts(c, n) {
+            crate::ast_closure::Captured::Parts(names) => names,
+            crate::ast_closure::Captured::Whole => return (vec![t], true),
+            crate::ast_closure::Captured::Unknown => return (vec![t], false),
+        };
+        let parts: Vec<Ty> = names.iter().map(|names| self.captured_part(t, names)).collect();
+        let one_field = || {
+            let k = self.closure_ix.get(&format!("@{}", c as *const Expr as usize)).or_else(|| self.closure_ix.get(&crate::ast_closure::closure_key(c)))?;
+            let def = self.prog.closures.get(self.prog.closure_by.get(&(self.root, *k))?)?;
+            let at = def.captures.iter().position(|capture| capture == n)?;
+            let (_, field) = def.owning_fields.iter().find(|(index, _)| *index == at)?;
+            let Expr::Closure(by_move, ..) = c else { return None };
+            self.prog.closure_capture_place(c, n, t, field, *by_move, self.edition())
+        };
+        if !self.needs_drop(t) || self.holds_copied_parts(c, n, t) || one_field().is_some() {
+            return (parts, true);
+        }
+        (vec![t], true)
     }
 
     /// A closure written in a spawn call: its free variables, before the call is evaluated (one given as a value is
@@ -10489,27 +10545,20 @@ impl Cx<'_> {
         };
         for n in crate::ast_closure::free_vars(strip_paren(c)) {
             let Some((_, t)) = self.lookup(&n) else { continue };
-            // (from edition 2021 a closure that uses fields of the variable alone captures those)
-            let parts = if self.edition() >= 2021 && self.prog.has_places(t) {
-                crate::ast_closure::captured_parts(strip_paren(c), &n)
-            } else {
-                crate::ast_closure::Captured::Whole
-            };
-            let held = match &parts {
-                crate::ast_closure::Captured::Parts(parts) => parts.iter().map(|names| self.captured_part(t, names)).collect(),
-                _ => vec![t],
-            };
+            let (held, told) = self.thread_holds(strip_paren(c), &n, t);
+            // (`|| { let S { n, .. } = s; n }`: a use of a Copy part borrows it)
+            let copies = told && !held.is_empty() && held.iter().all(|&held| self.prog.implements(held, "Copy") && !borrowck::has_refs(self.prog, held, 0));
             for held in held {
                 if not_send(self.prog, held) {
                     return Err(self.at(*cpos, format!("`{}` cannot be sent between threads safely", self.prog.tn(held))));
                 }
-                if !matches!(parts, crate::ast_closure::Captured::Unknown) && let Some(message) = self.param_not_send(held) {
+                if told && let Some(message) = self.param_not_send(held) {
                     return Err(self.at(*cpos, message));
                 }
             }
-            if !*mv
-                && !crate::ast_closure::moves_capture_by(strip_paren(c), std::slice::from_ref(&n), &|p, _| borrowck::pat_moves(self.prog, p, t, 0))
-                && !self.typed_capture_move(strip_paren(c), &n, t)
+            if !*mv && (copies
+                || !crate::ast_closure::moves_capture_by(strip_paren(c), std::slice::from_ref(&n), &|p, _| borrowck::pat_moves(self.prog, p, t, 0))
+                    && !self.typed_capture_move(strip_paren(c), &n, t))
             {
                 return Err(self.at(*cpos, format!("closure may outlive the current function, but it borrows `{n}`, which is owned by the current function")));
             }

@@ -29655,9 +29655,46 @@ fn extend_by_a_path_and_by_a_bound() {
         ("fn f<T, C: Extend<T>>(c: &mut C, t: T) { c.extend([t]); }", ""),
         ("fn f<T, U, C: Extend<T>>(c: &mut C, u: U) { c.extend([u]); }", "(E0271)"),
         ("fn f(b: &mut Bag) { b.extend([\"a\"]); }", "(E0271)"),
+        ("fn f(mut v: Vec<u8>, w: &[u8]) { <Vec<u8> as Extend<&u8>>::extend(&mut v, &[1]); <Vec<u8> as Extend<&u8>>::extend(&mut v, w.iter()); }", ""),
+        ("fn f(mut v: Vec<u8>) { <Vec<u8> as Extend<&u8>>::extend(&mut v, v.clone().iter()); }", "cannot use `v` because it was mutably borrowed"),
+        ("fn f(mut v: Vec<u8>) { <Vec<u8> as Extend<u8>>::extend(&mut v, &[1u8]); }", "(E0271)"),
+        ("fn f(mut v: Vec<u8>) { <Vec<u8> as Extend<u16>>::extend(&mut v, [1u8]); }", "(E0277)"),
+        ("fn f(mut b: Box<Vec<char>>) { Vec::extend(&mut b, ['b']); Extend::extend(&mut *b, ['b']); }", ""),
+        ("fn f(mut b: Box<Vec<char>>) { String::extend(&mut b, ['b']); }", "mismatched types"),
+        ("fn f(mut b: std::collections::VecDeque<char>) { Vec::extend(&mut b, ['b']); }", "mismatched types"),
+        ("fn f(v: &mut Vec<u8>) { let __ext_into = 0..2; Vec::extend(v, __ext_into); }", ""),
     ] {
         let errors = check(&format!("{table}{body}\n"));
         let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// What `v.extend(xs)` tells of v's elements in a generic fn: where the items are references to a `T` without a `Copy` bound
+/// the elements are those, whatever the T of the call is, and a type of the fn's own that is the same as that T is none
+#[test]
+fn extend_in_a_generic_fn() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{collections::*, fmt::Debug};\n\
+                 fn make<T: Default>() -> T { T::default() }\n\
+                 struct Row<T> { cells: Vec<Option<T>> }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f<T>(xs: &[T]) -> usize { let mut v = Vec::new(); v.extend(xs); v.len() } fn g() -> usize { f(&[1u8]) }", ""),
+        ("fn f<T>(xs: &[Option<T>]) -> usize { let mut v = Vec::new(); v.extend(xs); v.len() } fn g() -> usize { f(&[Some(1u8)]) }", ""),
+        ("fn f<T>(xs: &[Option<T>]) -> usize { let mut v = vec![]; v.extend(xs.iter().rev()); v.iter().filter(|x| x.is_some()).count() } fn g() -> usize { f(&[Some(1u8)]) }", ""),
+        ("fn f<T>(xs: &[(T, u8)]) -> u8 { let it = xs.iter(); let mut v = VecDeque::new(); v.extend(it); let mut n = 0; for x in &v { n += x.1.min(3); } n } fn g() -> u8 { f(&[(1u8, 2)]) }", ""),
+        ("impl<T> Row<T> { fn full(&self) -> usize { let mut v = Vec::new(); v.extend(&self.cells); v.into_iter().flatten().count() } } fn g(r: &Row<u8>) -> usize { r.full() }", ""),
+        ("fn f<T: Clone>(xs: &[T]) -> Vec<T> { let mut v = Vec::new(); v.extend(xs); v.into_iter().cloned().collect() } fn g() -> Vec<u8> { f(&[1]) }", ""),
+        ("fn f<T: Copy>(xs: &[T]) -> Vec<T> { let mut v = Vec::new(); v.extend(xs); v } fn g() -> Vec<u8> { f(&[1]) }", ""),
+        ("fn f<T: Into<u8>>(t: T, xs: &[u8]) -> Vec<u8> { let mut v = Vec::new(); v.extend(xs); v.push(t.into()); v } fn g() -> Vec<u8> { f(1u8, &[2]) }", ""),
+        ("fn f<T: Debug>(t: T) -> Vec<Option<u8>> { let a = [Some(1)]; let mut v = Vec::new(); v.extend(a.iter()); v } fn g() -> Vec<Option<u8>> { f(1u8) }", ""),
+        ("fn f() -> usize { let values = vec![make()]; let mut v = Vec::new(); v.extend(&values); let mut m = BTreeMap::<String, String>::new(); m.extend(values.iter().cloned()); v.len() }", ""),
+        ("fn f<T>(xs: &[T]) -> Vec<T> { let mut v = Vec::new(); v.extend(xs); v } fn g() -> Vec<u8> { f(&[1u8]) }", "mismatched types"),
+        ("fn f<T>(xs: &[Option<T>]) { let mut v: Vec<Option<T>> = Vec::new(); v.extend(xs); }", "(E0277)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 5 && errors[0].msg.contains(wrong) };
         assert!(right, "{body} {errors:?}");
     }
 }
@@ -29681,6 +29718,9 @@ fn extend_borrows_what_the_items_do() {
         ("fn f() -> usize { let mut v: Vec<&str> = Vec::new(); { let s = text(); let a = [s.as_str()]; v.extend(&a); } v.len() }", "(E0597)"),
         ("fn f() -> usize { let mut m = HashMap::new(); { let s = text(); let a = [(s.as_str(), 1)]; m.extend(a); } m.len() }", "(E0597)"),
         ("fn f() -> usize { let mut v = Vec::new(); { let a = vec![text()]; v.extend(a.iter().map(|p| p.as_str())); } v.len() }", "(E0597)"),
+        ("fn f(s: &str) -> HashMap<u8, &str> { let mut m: HashMap<u8, &str> = HashMap::new(); { let a = HashMap::from([(1, s)]); m.extend(&a); m.extend(a.iter()); } m }", ""),
+        ("fn f() -> usize { let mut m: HashMap<u8, &u8> = HashMap::new(); { let n = 1; let a = HashMap::from([(0, &n)]); m.extend(a.iter()); } m.len() }", "(E0597)"),
+        ("fn f() -> usize { let mut m: BTreeMap<&u8, u8> = BTreeMap::new(); { let n = 1; let a = BTreeMap::from([(&n, 0)]); m.extend(&a); } m.len() }", "(E0597)"),
         ("fn f() -> usize { let mut w = W { v: Vec::new() }; w.v.push(&text()); w.v.len() }", "(E0716)"),
         ("fn f() { let mut w = W { v: Vec::new() }; w.v.push(&text()); }", ""),
     ] {
@@ -29719,6 +29759,8 @@ fn impls_of_the_programs_beside_stds() {
         ("fn f() -> [u8; 13] { (1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8).into() }", "no method named `into` found"),
         ("fn f() -> (u8, u8) { <(u8, u8) as From<[u8; 2]>>::from([1, 2]) }", ""),
         ("fn f() -> (u8, u8) { <(u8, u8) as From<[u16; 2]>>::from([1, 2]) }", "(E0277)"),
+        ("fn f<'a>(a: &'a mut u8, b: &'a mut u8) -> (&'a u8, &'a u8) { <(&u8, &u8) as From<[&u8; 2]>>::from([a, b]) }", ""),
+        ("fn f<'a>(a: &'a mut u16, b: &'a mut u16) -> (&'a u8, &'a u8) { <(&u8, &u8) as From<[&u8; 2]>>::from([a, b]) }", "mismatched types"),
     ] {
         let errors = check(&format!("{table}{body}\n"));
         let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 12 && errors[0].msg.contains(wrong) };
@@ -29734,7 +29776,7 @@ fn what_a_closure_holds_of_a_field() {
     let table = "use std::{rc::Rc, thread};\n\
                  struct S { a: [u8; 2], b: String }\n\
                  struct G<T> { value: T, n: usize }\n\
-                 struct R { rc: Rc<u8>, n: usize }\n\
+                 struct R { rc: Rc<u8>, n: usize } struct Q { rc: Rc<u8>, n: u8, m: u8 } #[repr(packed)] struct K { rc: Rc<u8>, n: u8 }\n\
                  trait Touch { fn touch(&mut self); }\n\
                  fn call<F: Fn() -> usize>(f: F) -> usize { f() + f() }\n\
                  fn run<F: FnMut() + Send, K: Fn()>(_: F, _: K) {}\n\
@@ -29748,6 +29790,11 @@ fn what_a_closure_holds_of_a_field() {
         ("fn f(s: R) { thread::spawn(move || *s.rc); }", "`Rc<u8>` cannot be sent between threads safely"),
         ("fn f<T: Send + Touch>(mut x: T) { let g = || x.touch(); run(g, || {}); }", ""),
         ("fn f<T: Touch>(mut x: T) { let g = || x.touch(); run(g, || {}); }", "(E0277)"),
+        ("fn f(s: Q) { thread::spawn(move || s.n + s.m); }", ""),
+        ("fn f(s: Q) { thread::spawn(move || { let Q { n, m, .. } = s; n + m }); }", ""),
+        ("fn f(s: Q) { thread::spawn(|| { let Q { n, .. } = s; n }); }", "it borrows `s`"),
+        ("fn f(s: K) { thread::spawn(move || { let n = s.n; n }); }", "cannot be sent between threads safely"),
+        ("fn two<F: Fn() + Send, G: Fn() + Send>(f: F, g: G) {} fn f<T: Send>(x: T) { two(|| {}, || { let _y = &x; }); }", "(E0277)"),
     ] {
         let errors = check(&format!("{table}{body}\n"));
         let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains(wrong) };
