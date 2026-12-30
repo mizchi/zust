@@ -4596,6 +4596,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("into_iter") && sc.any_pre("array_iteration_syntax", &["["], &has_array_iteration_syntax))
         || need.contains("__ArrayIntoIter")
         || need.contains("splice")
+        // (`f([a, b])` of `fn f<I: IntoIterator>(items: I) { items.into_iter() .. }`)
+        || (need.contains("into_iter") && sc.has("IntoIterator") && (sc.has("from_fn") || sc.any("array_value", &has_array_value)))
         || ((need.contains("chain") || need.contains("zip")) && sc.any_pre("array_chain_argument", &["(["], &has_array_chain_argument))
         || (need.contains("IntoIter") && sc.has("array") && sc.any("array_into_iter_fn", &|s| {
             crate::lexer::may_have_module_function(s, "array", "IntoIter") && has_module_function(s, b"array", b"IntoIter")
@@ -4851,6 +4853,18 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("IntoIter") && (need.contains("as_slice") || need.contains("as_mut_slice")) {
         need.insert("Iterator");
     }
+    // (one that a fn takes, `v: vec::IntoIter<T>`, with nothing that makes it)
+    if sc.has("IntoIter<") {
+        need.extend(["Iterator", "next"]);
+    }
+    // (`v.extend([x])` and `v.splice(.., w)` take the items out of what they are given)
+    if need.contains("splice") || need.contains("extend") && sc.has(".extend([") {
+        need.extend(["Vec", "with_capacity", "push", "IntoIterator", "Iterator", "IntoIter", "into_iter", "next"]);
+    }
+    // (a slice's `repeat`, `[1, 2].repeat(3)`: the text's own makes no Vec)
+    if need.contains("repeat") && (need.contains("Vec") || need.contains("vec") || sc.has("&[") || sc.has("].repeat(")) {
+        need.extend(["Vec", "with_capacity", "push"]);
+    }
     // (BufReader's seek_relative seeks its reader past the buffer)
     if need.contains("seek_relative") {
         need.insert("Seek");
@@ -4929,7 +4943,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("identity");
     }
     // (`Box::from(s)` of a slice is `s.to_vec().into_boxed_slice()`)
-    if sc.has("Box") && type_function_path(&mut sc, "Box", "from") {
+    // (`U::from(x)` with U such a Box too, in a fn of the crate's with `U: From<T>`)
+    if sc.has("Box") && (type_function_path(&mut sc, "Box", "from")
+        || need.contains("from") && bound_by_from(&mut sc) && (sc.has("Box<[") || sc.has("Box<str>")))
+    {
         need.extend(["__exr_box_new", "__core_identity"]);
         if sc.has("Error") {
             need.insert("__exr_box_from_error");
@@ -4993,6 +5010,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (a `Box<str>`'s `into_string` / `clone`: the bytes back as a String, a String's copy boxed again)
     if sc.has("Box<str>") || need.contains("into_boxed_str") {
         need.extend(["__exr_boxstr_into_string", "String", "to_string", "into_boxed_str"]);
+    }
+    // (and into a `Box<[u8]>`, std's `From<Box<str>>` of it)
+    if need.contains("__exr_boxstr_into_string") && (need.contains("into") || need.contains("from")) && sc.has("Box<[u8]>") {
+        need.extend(["into_bytes", "into_boxed_slice"]);
     }
     // (`Vec::from(x)` / `x.into()` into a Vec: an array's elements pushed, a copy of a slice, a str's bytes)
     // (and a Vec given as a `From` bound's type, `R::from(x)` / `.map(From::from)` with R = Vec<u8>)
@@ -5405,6 +5426,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From")) {
             need.insert("__exr_deque_into_vec");
         }
+    }
+    // (std's `From<BinaryHeap<T>> for Vec<T>`: the heap's `into_vec`)
+    if need.contains("BinaryHeap") && (need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From"))) {
+        need.insert("into_vec");
     }
     // (`for x in d` of a collection by value: the loop calls its `into_iter`, which no word of the source names. Of
     // a map, a VecDeque or a BinaryHeap only where a loop iterates a place: `for r in m.iter().filter(..)` does not,
@@ -5832,6 +5857,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("last_chunk_mut", "__exr_slice_last_chunk_mut"),
         ("split_last_chunk", "__exr_slice_split_last_chunk"),
         ("to_vec", "__exr_slice_to_vec"),
+        ("repeat", "__exr_slice_repeat"),
         ("copy_from_slice", "__exr_slice_copy_from"),
         ("clone_from_slice", "__exr_slice_clone_from"),
         ("split_at", "__exr_slice_split_at"),
@@ -6612,8 +6638,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(FMT_NAMES.iter().copied());
     }
     // (`map[&k]` / `map["k"]` is `map.get(..).unwrap()`)
-    if (need.contains("HashMap") || need.contains("BTreeMap")) && sc.has("[") {
+    if (need.contains("HashMap") || need.contains("BTreeMap")) && (sc.has("[") || need.contains("index")) {
         need.extend(["get", "unwrap", "Option"]);
+    }
+    // (Iterator's lt, le, gt and ge are by its partial_cmp)
+    if [".lt(", ".le(", ".gt(", ".ge("].iter().any(|call| sc.has(call)) {
+        need.insert("partial_cmp");
     }
     // (the into_iter of `impl IntoIterator for &Coll` returns an iterator)
     if sc.has("IntoIterator for") {
@@ -6721,9 +6751,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["Default", "default"]);
     }
     let random_state_default = need.contains("RandomState")
-        && (need.contains("Default") || need.contains("default"));
+        && (need.contains("Default") || need.contains("default") || sc.has("RandomState") && sc.has("Default"));
     if random_state_default {
         need.extend(["Default", "default"]);
+    }
+    if need.contains("DefaultHasher") && sc.has("DefaultHasher") && sc.any("the word Default", &|src| names_word(src, "Default")) {
+        need.insert("default");
     }
     // (std's comparison traits written with a right-hand side among a trait's supertraits, `trait Foo: PartialEq<i32>`,
     // and an object of it: the declarations its table is built from, and the glue that compares two values of a type
@@ -6901,11 +6934,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // a `from` by the Rc's own path, not a `String::from` or an `impl From` beside an `Rc<RefCell<T>>`. Each path only
     // where the items name its type: a search of the text for a path it does not have looks at every place of its
     // rarest letter)
-    if (need.contains("Rc") || need.contains("Arc")) && need.contains("Box")
+    if (need.contains("Rc") || need.contains("Arc"))
+        && (need.contains("Box") || need.contains("into_boxed_slice") || need.contains("into_boxed_str"))
         && (need.contains("into") || need.contains("Into")
             || need.contains("Rc") && (sc.has("Rc::from") || sc.has("Rc::<"))
             || need.contains("Arc") && (sc.has("Arc::from") || sc.has("Arc::<"))
-            || need.contains("From") && sc.has("From::from"))
+            || need.contains("From") && sc.has("From::from")
+            || need.contains("from") && bound_by_from(&mut sc))
     {
         op_impls.push("From");
         need.insert("__rc_from_boxed");
@@ -7029,6 +7064,18 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if need.contains(owner) {
                 need.insert(gate);
             }
+        }
+    }
+    // (a `Cow<[T]>`'s order and hash, with the traits' declarations: for a program with a Cow that orders, hashes or
+    // names one of the traits, and its default)
+    if need.contains("Cow") && sc.has("Cow") {
+        if ["Eq", "Ord", "Hash", "cmp", "sort", "BTree", "max", "min"].iter().any(|w| sc.has(w)) {
+            need.extend(["__cow_slice_ord", "__cow_slice_eq", "__cow_slice_eq_items", "__cow_slice_of", "partial_cmp", "cmp", "hash"]);
+            cmp_impl = true;
+        }
+        if sc.has("Default") || sc.has("default") {
+            need.extend(["__cow_slice_default", "Default", "default"]);
+            cmp_impl = true;
         }
     }
     // (a `Cow<[T]>`'s comparisons: for a program that writes one beside a comparison)
@@ -7569,6 +7616,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 changed = true;
                 need.extend(["__nz_conv", "TryFromIntError", "from", "try_from"]);
             }
+            // (into a wider one, `n.into()` or a `U::from(n)`: its number, made one again)
+            if named || (need.contains("into") || bound_by_from(&mut sc)) && sc.has_crate("NonZero") {
+                changed = true;
+                need.extend(["get", "new_unchecked"]);
+            }
         }
         // (the operators of a borrowed Wrapping, Saturating, NonZero or IP address, gated_impl's `__ref_ops`: for a
         // program whose own text has an operator with a borrowed operand, `w + &x`, `-&n`, `w += &3`)
@@ -7830,14 +7882,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
             // (methods of common names that std's types have and the prelude's own items name for another type (a
             // Vec's `reserve`): only when the program writes the name, #256)
-            // (vec::IntoIter's, slice::Iter's and iter::Empty's clone: only for a program that writes `Clone`, a bound
-            // of an iterator it is given (every program clones something; few clone an IntoIter))
-            // (the header's own words, `impl<T> IntoIter<T> {`: owner's table is not built for this alone)
+            // (slice::Iter's and iter::Empty's clone: only for a program that writes `Clone`, a bound of an iterator it is
+            // given (every program clones something; few clone an Iter))
+            // (the header's own words, `impl<T> Iter<T> {`: owner's table is not built for this alone)
             if let (ItemKind::ImplMember(h), Some("clone")) = (it.kind, name.as_deref()) {
                 let hdr = &items()[h as usize].0;
                 let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
                 // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
-                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) {
+                if hdr.idents.iter().any(|w| matches!(word(w), "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) {
                     continue;
                 }
             }
@@ -8853,6 +8905,61 @@ fn has_try_into_string(src: &str) -> bool {
     })
 }
 
+/// Whether src writes an array of listed elements as a value (`f([a, b])`, `= [a]`), or a fn that gives an array: not an
+/// attribute, a slice's borrow, a macro's brackets or an index
+fn has_array_value(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    src.match_indices('[').any(|(at, _)| {
+        let before = src[..at].trim_end();
+        if before.ends_with("->") {
+            return true;
+        }
+        if !before.ends_with(['(', ',', '=', '{', ':', ';']) || before.ends_with("==") || before.ends_with("!=") {
+            return false;
+        }
+        // (`let xs = [..];`: only where `xs` is given to something, `f(xs)`)
+        if before.ends_with('=') && !binding_is_given_on(src, before) {
+            return false;
+        }
+        // (up to its end: a `;` of its own is a length, of a type or of one element repeated)
+        let (mut depth, mut empty) = (0u32, true);
+        for &byte in &bytes[at + 1..] {
+            match byte {
+                b']' if depth == 0 => return !empty,
+                b';' if depth == 0 => return false,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => match depth.checked_sub(1) {
+                    Some(outer) => depth = outer,
+                    None => return false,
+                },
+                _ => {}
+            }
+            empty &= byte.is_ascii_whitespace();
+        }
+        false
+    })
+}
+
+/// Whether the binding that before ends in (`let xs =`, `const XS: [u8; 2] =`) is given on somewhere in src, `f(xs)`,
+/// `f(a, xs.clone())`, `S { xs }`, `let ys = xs;`; true for what is no such binding
+fn binding_is_given_on(src: &str, before: &str) -> bool {
+    let Some(start) = ["let ", "const ", "static "].iter().filter_map(|word| before.rfind(word).map(|at| at + word.len())).max() else {
+        return true;
+    };
+    let declared = before[start..].trim_start();
+    let declared = declared.strip_prefix("mut ").unwrap_or(declared).trim_start();
+    let name = &declared[..declared.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(declared.len())];
+    // (another statement's `=` between them: `let a = 1; b = [2]`)
+    if name.is_empty() || declared[..declared.len() - 1].contains('=') {
+        return true;
+    }
+    src.match_indices(name).any(|(at, _)| {
+        let after = src[at + name.len()..].trim_start();
+        src[..at].trim_end().ends_with(['(', ',', '=', '{', ':'])
+            && (after.starts_with([')', ',', ';', '}']) || after.starts_with(".clone()") || after.starts_with(".map("))
+    })
+}
+
 /// Whether an array is written as the argument of a `.chain(..)` / `.zip(..)` (x509-cert's `find(s, b).chain([s.len()])`):
 /// codegen iterates it by value, as `[..].into_iter()` written, with the owning array iterator
 fn has_array_chain_argument(src: &str) -> bool {
@@ -8939,6 +9046,11 @@ fn has_array_iteration_syntax(src: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether the crate's own text calls a `from` and has a bound `U: From<T>`: the call may be the parameter's, `U::from(x)`
+fn bound_by_from(sc: &mut PreludeScan) -> bool {
+    (sc.has_crate(": From<") || sc.has_crate("+ From<")) && sc.has_crate("::from(")
 }
 
 /// Whether the text calls a NonZero type's from or try_from by its name, `NonZeroU64::from(n)`, `NonZero::<u8>::try_from(5)`,

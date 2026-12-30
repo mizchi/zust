@@ -34,21 +34,35 @@ impl Cx<'_> {
                 }
                 let name = &self.prog.structs[base as usize].name;
                 let mut path = if self.prog.is_prelude_ty(t) {
-                    match crate::prelude::unrenamed(name) {
-                        "Vec" => "alloc::vec::Vec".to_owned(),
-                        "String" => "alloc::string::String".to_owned(),
-                        "Cow" | "__CowSized" => "alloc::borrow::Cow".to_owned(),
-                        "Result" => "core::result::Result".to_owned(),
-                        "Option" => "core::option::Option".to_owned(),
-                        _ => return self.prog.tn(t),
+                    match (crate::prelude::unrenamed(name), def.args.as_slice()) {
+                        ("__CowStr", _) => return "alloc::borrow::Cow<'_, str>".into(),
+                        ("Cow", &[element]) => return format!("alloc::borrow::Cow<'_, [{}]>", nested(element)),
+                        ("__ArrayIntoIter", &[element, Ty::Array(_, n)]) => return format!("core::array::iter::IntoIter<{}, {n}>", nested(element)),
+                        (name, _) => match name.strip_prefix("Atomic") {
+                            Some("Ptr" | "") | None => match std_path(name) {
+                                Some(path) => path.to_owned(),
+                                None => return self.prog.tn(t),
+                            },
+                            Some(number) => return format!("core::sync::atomic::Atomic<{}>", number.to_ascii_lowercase()),
+                        },
                     }
                 } else {
                     self.reflected_item(name, depth)
                 };
                 let lifetimes = self.prog.adt_regions.get(&base).map_or(0, |r| r.lts.len());
-                let lifetimes = if path == "alloc::borrow::Cow" { 1 } else { lifetimes };
+                // (std's own, which the prelude leaves out; and its parameters' defaults, which are not shown)
+                let lent = matches!(path.as_str(), "alloc::borrow::Cow" | "core::cell::Ref" | "core::cell::RefMut" | "core::slice::iter::Iter" | "core::slice::iter::IterMut"
+                    | "core::str::iter::Chars") || path.starts_with("std::sync::poison::") && path.ends_with("Guard");
+                let lifetimes = if lent { 1 } else { lifetimes };
+                let shown = match path.as_str() {
+                    "std::collections::hash::map::HashMap" if def.args.get(2).is_some_and(|&hasher| self.prog.tn(hasher) == "RandomState") => 2,
+                    "std::collections::hash::set::HashSet" if def.args.get(1).is_some_and(|&hasher| self.prog.tn(hasher) == "RandomState") => 1,
+                    "core::ops::control_flow::ControlFlow" if def.args.get(1) == Some(&Ty::Unit) => 1,
+                    "std::sync::lazy_lock::LazyLock" | "core::cell::lazy::LazyCell" if matches!(def.args[..], [value, Ty::Fn(f)] if f.params.is_empty() && f.ret == value) => 1,
+                    _ => def.args.len(),
+                };
                 let mut args = vec!["'_".to_owned(); lifetimes];
-                for (i, &arg) in def.args.iter().enumerate() {
+                for (i, &arg) in def.args.iter().enumerate().take(shown) {
                     if let Some((_, kind)) = self
                         .prog
                         .const_param_tys
@@ -228,4 +242,81 @@ impl Cx<'_> {
         }
         Some(name)
     }
+}
+
+/// The path that std's `type_name` gives the prelude's type of the name
+#[cold]
+fn std_path(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Vec" => "alloc::vec::Vec",
+        "String" => "alloc::string::String",
+        "__CowSized" => "alloc::borrow::Cow",
+        "Result" => "core::result::Result",
+        "Option" => "core::option::Option",
+        "Rc" => "alloc::rcs::rc::Rc",
+        "__RcWeak" => "alloc::rcs::rc::Weak",
+        "Arc" => "alloc::rcs::arc::Arc",
+        "__ArcWeak" => "alloc::rcs::arc::Weak",
+        "Cell" => "core::cell::Cell",
+        "RefCell" => "core::cell::RefCell",
+        "UnsafeCell" => "core::cell::UnsafeCell",
+        "OnceCell" => "core::cell::once::OnceCell",
+        "Ref" => "core::cell::Ref",
+        "RefMut" => "core::cell::RefMut",
+        "Mutex" => "std::sync::poison::mutex::Mutex",
+        "MutexGuard" => "std::sync::poison::mutex::MutexGuard",
+        "RwLock" => "std::sync::poison::rwlock::RwLock",
+        "RwLockReadGuard" => "std::sync::poison::rwlock::RwLockReadGuard",
+        "RwLockWriteGuard" => "std::sync::poison::rwlock::RwLockWriteGuard",
+        "OnceLock" => "std::sync::once_lock::OnceLock",
+        "LazyLock" => "std::sync::lazy_lock::LazyLock",
+        "VecDeque" => "alloc::collections::vec_deque::VecDeque",
+        "BinaryHeap" => "alloc::collections::binary_heap::BinaryHeap",
+        "LinkedList" => "alloc::collections::linked_list::LinkedList",
+        "BTreeMap" => "alloc::collections::btree::map::BTreeMap",
+        "BTreeSet" => "alloc::collections::btree::set::BTreeSet",
+        "HashMap" => "std::collections::hash::map::HashMap",
+        "HashSet" => "std::collections::hash::set::HashSet",
+        "Duration" => "core::time::Duration",
+        "Instant" => "std::time::Instant",
+        "SystemTime" => "std::time::SystemTime",
+        "Range" => "core::ops::range::Range",
+        "RangeInclusive" => "core::ops::range::RangeInclusive",
+        "RangeFrom" => "core::ops::range::RangeFrom",
+        "RangeTo" => "core::ops::range::RangeTo",
+        "RangeToInclusive" => "core::ops::range::RangeToInclusive",
+        "RangeFull" => "core::ops::range::RangeFull",
+        "Bound" => "core::ops::range::Bound",
+        "ControlFlow" => "core::ops::control_flow::ControlFlow",
+        "Ordering" => "core::cmp::Ordering",
+        "Reverse" => "core::cmp::Reverse",
+        "PhantomData" => "core::marker::PhantomData",
+        "ManuallyDrop" => "core::mem::manually_drop::ManuallyDrop",
+        "MaybeUninit" => "core::mem::maybe_uninit::MaybeUninit",
+        "Wrapping" => "core::num::wrapping::Wrapping",
+        "NonZero" => "core::num::nonzero::NonZero",
+        "NonNull" => "core::ptr::non_null::NonNull",
+        "Pin" => "core::pin::Pin",
+        "Poll" => "core::task::poll::Poll",
+        "TypeId" => "core::any::TypeId",
+        "Layout" => "core::alloc::layout::Layout",
+        "PathBuf" => "std::path::PathBuf",
+        "CString" => "alloc::ffi::c_str::CString",
+        "IoError" => "core::io::error::Error",
+        "__FmtError" => "core::fmt::Error",
+        "ParseIntError" => "core::num::error::ParseIntError",
+        "ParseFloatError" => "core::num::float_parse::ParseFloatError",
+        "FromUtf8Error" => "alloc::string::FromUtf8Error",
+        "Utf8Error" => "core::str::error::Utf8Error",
+        "Ipv4Addr" => "core::net::ip_addr::Ipv4Addr",
+        "Ipv6Addr" => "core::net::ip_addr::Ipv6Addr",
+        "IpAddr" => "core::net::ip_addr::IpAddr",
+        "SocketAddr" => "core::net::socket_addr::SocketAddr",
+        "Chars" => "core::str::iter::Chars",
+        "Rev" => "core::iter::adapters::rev::Rev",
+        "JoinHandle" => "std::thread::join_handle::JoinHandle",
+        "File" => "std::fs::File",
+        "Command" => "std::process::Command",
+        _ => return None,
+    })
 }

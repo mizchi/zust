@@ -37,14 +37,16 @@ fn shared_ref_coerces(mut from: Ty, to: Ty) -> bool {
 }
 
 /// Whether a shared reference to a std owner of an unsized value (`&String`, `&Vec<T>`, `&Box<str>`, `&Arc<str>`,
-/// `&Rc<[T]>`) coerces to a `&str` / `&[T]` by deref
+/// `&Rc<[T]>`) coerces to a `&str` / `&[T]` by deref; one to a box of any value, to its reference
 fn deref_unsized_coerces(prog: &Program, from: Ty, to: Ty) -> bool {
-    let (Ty::Ref(_, inner), Ty::Ref(false, target)) = (from, to) else { return false };
-    if !matches!(*target, Ty::Str | Ty::Slice(_)) {
+    let (Ty::Ref(from_mut, inner), Ty::Ref(to_mut, target)) = (from, to) else { return false };
+    if let Ty::Box(value) = *inner {
+        return *value == *target && (from_mut || !to_mut);
+    }
+    if to_mut || !matches!(*target, Ty::Str | Ty::Slice(_)) {
         return false;
     }
     match *inner {
-        Ty::Box(b) => *b == *target,
         Ty::Struct(sid) => {
             let base = prog.base_of(sid);
             if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from) {
@@ -3513,6 +3515,10 @@ impl Inf<'_> {
     fn finish_adt_into_conversions(&mut self) {
         for (receiver, result) in std::mem::take(&mut self.adt_into_conversions) {
             let root = self.find(receiver) as usize;
+            // (between an array and a tuple of its length: the literals of one are of the other's type)
+            if matches!(self.shape[root], Some(Shape::Arr(..))) || matches!(self.shape[root], Some(Shape::Adt(base, ..)) if self.prog.is_tuple(base)) {
+                self.s.literals_converted(receiver, result);
+            }
             let Some(Shape::Adt(base, _, _)) = self.shape[root] else { continue };
             let Some(Ty::Struct(sid)) = self.resolve(result) else { continue };
             if self.prog.base_of(sid) != base {
@@ -5345,7 +5351,12 @@ impl Inf<'_> {
                 return v;
             }
         }
-        let call = matches!(e, Expr::Call(..) | Expr::MethodCall(..));
+        // (a struct literal with a closure too: a bound of the struct's may give the closure's parameters, adt_ctor)
+        let call = match e {
+            Expr::Call(..) | Expr::MethodCall(..) => true,
+            Expr::Struct(_, fields, _) => !self.prog.adt_signature_bounds.is_empty() && fields.iter().any(|(_, value)| matches!(value, Expr::Closure(..))),
+            _ => false,
+        };
         let mark = self.pending.len();
         let opaque_mark = self.pending_opaque.len();
         let late_mark = self.late.len();
@@ -8089,6 +8100,30 @@ impl Inf<'_> {
         None
     }
 
+    /// What a loop by value over a `Box` goes over (acg's loop_through_box): the box's value, but for a slice. Whether
+    /// its `into_iter` gives references: that of a `Box<[T]>` before edition 2024, and of an array (not its box) before 2021
+    fn loop_through_box(&mut self, iterable: &mut u32, first: Option<&str>) -> bool {
+        let called = first == Some("into_iter");
+        if !called && first.is_some() {
+            return false;
+        }
+        loop {
+            let root = self.find(*iterable);
+            let inner = match self.shape[root as usize] {
+                Some(Shape::Bx(inner)) => inner,
+                Some(Shape::Known(Ty::Box(inner))) => self.known(*inner),
+                Some(Shape::Arr(..) | Shape::Known(Ty::Array(..))) => return called && self.user && self.edition < 2021,
+                _ => return false,
+            };
+            let root = self.find(inner);
+            match self.shape[root as usize] {
+                Some(Shape::Slc(_) | Shape::Known(Ty::Slice(_))) => return called && self.edition < 2024,
+                Some(Shape::Known(Ty::Dyn(_) | Ty::Array(..)) | Shape::Arr(..)) | None => return false,
+                _ => *iterable = inner,
+            }
+        }
+    }
+
     fn for_loop(&mut self, p: &Pat, it: &Expr, body: &Block) -> u32 {
         let mut e: &Expr = it;
         let mut adapters: Vec<String> = vec![];
@@ -8124,7 +8159,8 @@ impl Inf<'_> {
                 Expr::Ref(m, x) => (Some(*m), &**x),
                 _ => (None, e),
             };
-            let bv = self.expr(base_e);
+            let mut bv = self.expr(base_e);
+            let shared = by_ref.is_none() && self.loop_through_box(&mut bv, adapters.first().map(String::as_str));
             open_source = self.open_default(bv);
             if !self.into_of.is_empty() && by_ref.is_none() && adapters.is_empty() {
                 into_target = self.into_target_for(bv, true);
@@ -8141,6 +8177,7 @@ impl Inf<'_> {
             for a in &adapters {
                 match a.as_str() {
                     "iter" => mode = Some(false),
+                    "into_iter" if shared => mode = Some(false),
                     "iter_mut" => mode = Some(true),
                     "copied" | "cloned" => {
                         through |= mode.is_none();
@@ -11486,6 +11523,12 @@ impl Inf<'_> {
                     return result;
                 }
             }
+            // (an array's literals too, `[1, 2].into()` as a `(u8, u8)`)
+            if let Some(Shape::Arr(..)) = self.shape[root as usize] {
+                let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
+                self.adt_into_conversions.push((receiver, result));
+                return result;
+            }
             // (a struct of the program with a parameter left open, `pass_usize(x).into()` given where `ArgReg<'_, A2>`
             // is taken (rustix's syscall! arguments): finish_adt_into_conversions)
             if let Some(Shape::Adt(base, _, count)) = self.shape[root as usize]
@@ -12762,7 +12805,11 @@ impl Inf<'_> {
             }
         }
         // The owning iterator's type carries the array length, including when the element type is still inferred.
-        if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
+        // (before edition 2021 an array's `into_iter()` is its slice's `iter()`)
+        // (nor of a type parameter's value, `i.into_iter()` of `i: I`: the bound's, by value)
+        let array_by_value = self.edition >= 2021 || !self.user || named_trait.is_some()
+            || n == "into_iter" && self.gen_root.is_some() && matches!(self.gen_ty(recv, 0), Some(Ty::Param(_)));
+        if n == "into_iter" && args.is_empty() && array_by_value && self.prog.struct_index.contains_key("IntoIter") {
             if let Expr::Array(xs) = recv {
                 let element = self.var();
                 for x in xs {
@@ -12913,12 +12960,17 @@ impl Inf<'_> {
         // inferred above so a nested method chain is visited only once.
         if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
             let root = self.find(r);
-            if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
-                return self.array_into_iter_type(element, len);
-            }
-            if let Some(Ty::Array(element, len)) = self.resolve(r) {
-                let element = self.known(*element);
-                return self.array_into_iter_type(element, len);
+            let array = match self.shape[root as usize] {
+                Some(Shape::Arr(element, len)) => Some((element, len)),
+                _ => match self.resolve(r) {
+                    Some(Ty::Array(element, len)) => Some((self.known(*element), len)),
+                    _ => None,
+                },
+            };
+            match array {
+                Some((element, len)) if array_by_value => return self.array_into_iter_type(element, len),
+                Some((element, _)) if let Some(&iter) = self.prog.struct_index.get("Iter") => return self.adt(iter, vec![element]),
+                _ => {}
             }
             // (of a placeholder bounded by IntoIterator, some iterator of its items: the prelude's own by-value one)
             if self.rigid_calls.is_some() && let Some(item) = self.resolve(r).and_then(|t| self.rigid_item(t)) {
@@ -12942,9 +12994,13 @@ impl Inf<'_> {
             }
             // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of an
             // instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls), `(1..4).into_iter()`)
-            let root = self.find(r);
+            // (and a box of one, an iterator too)
+            let mut root = self.find(r);
+            if let Some(Shape::Bx(inner)) = self.shape[root as usize] {
+                root = self.find(inner);
+            }
             let sid = match self.shape[root as usize] {
-                Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                Some(Shape::Known(Ty::Struct(sid) | Ty::Box(&Ty::Struct(sid)))) => Some(sid),
                 Some(Shape::Adt(b, _, _)) => Some(b),
                 _ => None,
             };
@@ -14692,7 +14748,7 @@ impl Inf<'_> {
                 let vb = self.prog.struct_index["Vec"];
                 self.adt(vb, vec![el])
             }
-            "to_vec" if self.prog.struct_index.contains_key("Vec") => {
+            "to_vec" | "repeat" if self.prog.struct_index.contains_key("Vec") => {
                 let vb = self.prog.struct_index["Vec"];
                 self.adt(vb, vec![el])
             }

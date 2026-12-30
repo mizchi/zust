@@ -593,8 +593,8 @@ pub struct Bk {
     pub async_lends: Vec<Ty>,
     /// Bindings whose opaque return type exposes only FnOnce, even when the hidden closure implements Fn.
     pub opaque_once: Vec<Loc>,
-    /// Where the closures of fnmut / fnonce are written
-    pub clo_at: Vec<(Ty, Sp)>,
+    /// Where the closures of fnmut / fnonce are written, and where their bodies give their results
+    pub clo_at: Vec<(Ty, Sp, Sp)>,
     /// Loans the region check found must outlive a region of locals' types (sorted by loan): those locals hold them
     pub held_by: Vec<(u32, Vec<u32>)>,
     /// The loan of each method call's receiver, by the call's address (while the region check is on)
@@ -2520,7 +2520,7 @@ impl Bk {
     /// inside its body, as does a closure erased by a wrapper.
     fn expired_loan(&self, ln: u32, name: &str, msg: String) -> BkError {
         let lo = &self.loans[ln as usize];
-        if lo.capture && self.clo_at.iter().any(|&(ty, at)| at == lo.sp
+        if lo.capture && self.clo_at.iter().any(|&(ty, at, _)| at == lo.sp
             && self.locals.iter().any(|l| l.ty == ty && l.name != TEMP))
         {
             return BkError { binding: None, sp: lo.sp, msg: format!("closure may outlive the current block, but it borrows `{name}`, which is owned by the current block (E0373)") };
@@ -6360,6 +6360,12 @@ impl Cx<'_> {
                 Some(Ev::Acc(p, Acc::Borrow(ln), sp))
             }
             _ => {
+                // (the value of a box, `b.into_iter()` with `b: Box<Vec<T>>`: it moves out of `*b`)
+                let mut t = t;
+                while let Some(boxed @ Ty::Box(i)) = t && boxed != recv_ty {
+                    p.proj.push(Proj::Deref(true));
+                    t = Some(*i);
+                }
                 if t.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Box(_))) && !self.bk_ty(recv_ty).0 {
                     return Some(Ev::Acc(p, Acc::Move, sp));
                 }
@@ -7950,6 +7956,11 @@ impl Cx<'_> {
                         if !prog.method_takes_self(pt, m, self.edition()) { return false; }
                         return pat.map_or_else(|| !self.bk.ty_info.get(&pt).map_or_else(|| is_copy(prog, pt, 0), |i| i.0), |pat| pat_moves(prog, pat, pt, 0));
                     }
+                    // (a box's value or the box itself: `|| boxed.run()` of a `run(self)`, `|| for x in
+                    // boxed.into_iter() {}`)
+                    if matches!(pt, Ty::Box(_)) || matches!(pt, Ty::Array(..)) && m == "into_iter" {
+                        return prog.method_takes_self(pt, m, self.edition());
+                    }
                     let Ty::Struct(sid) = pt else { return false };
                     let by_value = |id: u32| {
                         let sig = &prog.sigs[id as usize];
@@ -7957,7 +7968,7 @@ impl Cx<'_> {
                     };
                     let moves_receiver = match prog.self_method_of(sid, m) {
                         Some(id) => by_value(id),
-                        None if matches!(m.as_str(), "into" | "try_into") => prog.method_takes_self(pt, m, self.edition()),
+                        None if matches!(m.as_str(), "into" | "try_into" | "into_iter") => prog.method_takes_self(pt, m, self.edition()),
                         None => prog.pinned_method_takes_self(pt, m)
                             || prog.self_default_method(sid, m).map_or_else(|| prog.placeholder_method_takes_self(sid, m), by_value),
                     };

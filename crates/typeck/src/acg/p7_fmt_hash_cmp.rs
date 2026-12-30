@@ -1909,7 +1909,7 @@ impl Cx<'_> {
         let span = SP;
         let u8s = Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8))));
         Ok(match t {
-            Ty::Unit => self.b.ins().iconst(types::I64, 0),
+            Ty::Unit | Ty::Never => self.b.ins().iconst(types::I64, 0),
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {
                 let ct = clif_ty(t).unwrap();
                 let v = self.load_scalar(t, ct, x, 0);
@@ -1977,6 +1977,10 @@ impl Cx<'_> {
                 // A `Cow<str>` by its text, as it compares (Owned or Borrowed), the same as a String's hash
                 if bname == "__CowStr" && self.prog.index.contains_key("__cow_str_hash") {
                     return Ok(self.call_named("__cow_str_hash", vec![], &[(x, Ty::Ref(false, intern(t)))], span)?.0.unwrap());
+                }
+                // (and a `Cow<[T]>` by its slice: an Owned key is found by a Borrowed one)
+                if bname == "Cow" && self.prog.is_prelude_struct(sid) && let Some((fat, slice)) = self.deref_to_slice(x, sid, false) {
+                    return self.hash_at(fat, slice);
                 }
                 // A VecDeque by its elements in order, not by its ring buffer's address and head
                 if bname == "VecDeque" && self.prog.index.contains_key("__vecdeque_hash") && self.prog.is_prelude_struct(sid) {
@@ -2080,7 +2084,7 @@ impl Cx<'_> {
 
     /// `__exr_cmp::<t>(a, b)` (a, b are addresses of values of t) → an i32 of -1 / 0 / 1
     pub(crate) fn cmp_call(&mut self, a: Value, b: Value, t: Ty) -> R<Value> {
-        if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Ptr(..)) {
+        if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::Ptr(..)) {
             return self.cmp_at(a, b, t);
         }
         // If there is no glue, expand it in place
@@ -2194,7 +2198,10 @@ impl Cx<'_> {
     /// If there is a hand-written partial_cmp / cmp, calls it
     pub(crate) fn cmp_at(&mut self, a: Value, b: Value, t: Ty) -> R<Value> {
         Ok(match t {
-            Ty::Unit => self.b.ins().iconst(types::I32, 0),
+            // (`!` too: a value that is never there)
+            Ty::Unit | Ty::Never => self.b.ins().iconst(types::I32, 0),
+            // (what `where Self: PartialOrd` orders in the fn's own body)
+            Ty::Struct(_) if self.user_code && self.prog.given_by_clause(t, "PartialOrd") => self.b.ins().iconst(types::I32, 0),
             // (a fat raw pointer by its address, then its metadata, as core's: `*const [u8]`s from one start order by
             // their lengths, `*const dyn Tr`s by their vtables)
             Ty::Ptr(..) if t.is_fat() => {

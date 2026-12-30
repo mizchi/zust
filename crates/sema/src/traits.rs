@@ -485,11 +485,23 @@ fn region_free_impl_pattern(p: &Program, ty: Ty, depth: u8) -> bool {
 #[cold]
 #[inline(never)]
 pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], param: usize) -> bool {
-    let sig = &p.sigs[callee as usize];
-    let (Some(imp), Some(self_pattern)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return false };
     if p.fn_preds.is_empty() {
         return false;
     }
+    let sig = &p.sigs[callee as usize];
+    // (the prelude writes some of std's trait methods among the type's own, `Vec::clone`)
+    let of_prelude = || {
+        let own = p.item_of[callee as usize].is_none_or(|item| item < p.prelude_from);
+        match p.names[callee as usize].rsplit("::").next() {
+            _ if own => None,
+            Some("clone") => Some("Clone"),
+            Some("eq" | "ne") => Some("PartialEq"),
+            Some("partial_cmp" | "lt" | "le" | "gt" | "ge") => Some("PartialOrd"),
+            Some("cmp") => Some("Ord"),
+            _ => None,
+        }
+    };
+    let (Some(imp), Some(self_pattern)) = (sig.impl_trait.as_deref().or_else(of_prelude), sig.self_ty) else { return false };
     let mut caller = None;
     if !refute::owner_of(p, t, &mut caller, 0) || caller.is_none() && !args.iter().all(|&a| refute::owner_of(p, a, &mut caller, 0)) {
         return false;
@@ -540,7 +552,8 @@ pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], par
             // (a bound with bindings, `Mul<S, Output = P>`, too: bound_args leaves them out, and the trait's arguments
             // decide the impl)
             // (lifetimes only of references, `Mul<&'a S>`: the impl's are of its references, above)
-            if trait_name(bound) != wanted_trait || !lifetimes_of_references_only(bound) {
+            // (or of a trait whose supertrait it is, `where N<T>: Eq` for its PartialEq)
+            if trait_name(bound) != wanted_trait && (bound.contains('<') || !p.bound_implies(bound, &[wanted_trait], false, 0)) || !lifetimes_of_references_only(bound) {
                 return false;
             }
             let same_args = if bound.contains('<') {
@@ -549,12 +562,13 @@ pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], par
                         && syntax.iter().zip(trait_patterns).all(|(s, &pat)| resolve(s, "") == Some(p.subst(pat, args)))
                 })
             } else {
-                trait_patterns.is_empty()
+                // (`where Vec<T>: PartialEq`, by std's `impl<T: PartialEq<U>, U> PartialEq<Vec<U>> for Vec<T>`)
+                trait_patterns.is_empty() || matches!(trait_patterns, [pat] if p.subst(*pat, args) == owner)
             };
             // (whose bindings are the impl's associated types: `Output = u8` of an impl whose Output is `P` makes
             // the result another type, which the impl does not give, so the impl's bounds are still asked)
             same_args && resolve(subject, qual) == Some(owner)
-                && (!bound.contains('=') || p.binding_mismatch(owner, bound, &caller_names, &caller_args).is_none())
+                && (!bound.contains('=') || p.binding_mismatch(owner, bound, &caller_names, &caller_args, Some(caller_sig)).is_none())
         })
     })
 }
@@ -573,7 +587,7 @@ fn lifetimes_of_references_only(bound: &str) -> bool {
 }
 
 /// A bound's trait, its path's last segment (`a::Foo < 'x >`: `Foo`)
-pub(crate) fn trait_name(b: &str) -> &str {
+pub fn trait_name(b: &str) -> &str {
     let n = b.split(['<', '(']).next().unwrap_or(b).trim();
     n.path_tail().unwrap_or(n).trim()
 }
@@ -963,6 +977,13 @@ pub(crate) const NO_EXACT_SUPERS: &[&str] = &[
     "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign",
     "BitXorAssign", "ShlAssign", "ShrAssign", "Read", "Write", "Seek", "BufRead",
 ];
+
+/// Whether name is one of std's traits known here, none of which has an auto trait as a supertrait (nor do the Fn traits;
+/// `Send` gives no `Sync`)
+fn gives_no_auto(name: &str) -> bool {
+    STD_EXACT.contains(&name) || NO_EXACT_SUPERS.contains(&name)
+        || matches!(name, "Sized" | "Send" | "Sync" | "Unpin" | "Error" | "Deref" | "DerefMut" | "Index" | "IndexMut" | "Neg" | "Not")
+}
 
 /// The iterator traits' declared supertraits. This describes bounds on a
 /// generic parameter, independently of which iterator impls the prelude loads.
@@ -2272,7 +2293,7 @@ impl TraitDb {
                         todo.push(n);
                     } else if n == tr {
                         return Some(true);
-                    } else if !STD_EXACT.contains(&n.as_str()) && !n.starts_with('#') && !matches!(n.as_str(), "Sized" | "Send" | "Sync" | "Unpin") {
+                    } else if !gives_no_auto(&n) && !n.starts_with('#') {
                         unknown = true;
                     }
                 }
@@ -2280,8 +2301,7 @@ impl TraitDb {
             }
             return if unknown { None } else { Some(false) };
         }
-        // (std's traits zustc knows: none of them has an auto trait as a supertrait; nor do the Fn traits)
-        if STD_EXACT.contains(&name) || NO_EXACT_SUPERS.contains(&name) || matches!(name, "Sized" | "Send" | "Sync" | "Unpin" | "Error" | "Deref" | "DerefMut" | "Index" | "IndexMut" | "Neg" | "Not") || b.starts_with(['\'', '&']) {
+        if gives_no_auto(name) || b.starts_with(['\'', '&']) {
             return Some(false);
         }
         None
@@ -6609,6 +6629,12 @@ impl Cx<'_> {
                             all(self, &v, stack)
                         }
                         "Mutex" => all(self, &each(false), stack),
+                        _ if self.search.caller.is_some() => match refute::std_auto_parts(name, sync) {
+                            Some(refute::AutoParts::Never) => Ans::No,
+                            Some(refute::AutoParts::Args(kinds)) => all(self, &kinds.iter().flat_map(|&sy| each(sy)).collect::<Vec<_>>(), stack),
+                            Some(refute::AutoParts::Fields) => all(self, &sd.fields.iter().map(|f| (f.1, sync)).collect::<Vec<_>>(), stack),
+                            None => Ans::Overflow,
+                        },
                         _ => {
                             if !self.p.names_placeholder(t, 0) && self.p.implements(t, tr) {
                                 Ans::Yes
@@ -6617,6 +6643,12 @@ impl Cx<'_> {
                             }
                         }
                     };
+                }
+                if self.search.caller.is_some() && self.p.is_closure(b) {
+                    stack.push((t, sync));
+                    let lacks = self.captures_lack(sid, sync, &mut |ty, sync| self.auto_rec(ty, sync, predicates, stack, depth + 1) == Ans::No);
+                    stack.pop();
+                    return if lacks { Ans::No } else { Ans::Overflow };
                 }
                 // (a struct, enum, tuple or closure: its fields (captures))
                 // (a capture held by reference is a raw pointer: the reference it stands for. Both kinds are Sync when T

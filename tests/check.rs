@@ -29191,3 +29191,355 @@ fn a_file_ends_in_an_anonymous_constant() {
         assert!(!check(source).is_empty(), "{source}");
     }
 }
+
+/// A bound of a std trait at a type of std's or of the program's: the trait's arguments and items are compared too
+#[test]
+fn what_callees_ask_of_std_types() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{borrow::Cow, collections::*, ops::*, rc::Rc};\n\
+                 struct N;\n\
+                 fn eq<A: PartialEq<B>, B>(_: A, _: B) {}\n\
+                 fn bytes<I: IntoIterator<Item = u8>>(_: I) {}\n\
+                 fn texts<I: Iterator>(_: I) where I::Item: AsRef<str> {}\n\
+                 fn at<T: Index<usize, Output = u8>>(t: T) -> u8 { t[0] }\n\
+                 fn text<T: Deref<Target = str>>(t: T) -> usize { t.len() }\n\
+                 fn made<T>(_: T) where Vec<u8>: From<T> {}\n\
+                 fn back<I: DoubleEndedIterator>(_: I) {}\n\
+                 fn add<A: Add<B>, B>(_: A, _: B) {}\n\
+                 fn ext<C: Extend<u8>>(_: &mut C) {}\n\
+                 fn total<T: std::iter::Sum<u8>>() {}\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f() { eq(vec![1u8], [1u8]); eq(\"a\", String::new()); eq(Cow::Borrowed(\"a\"), \"b\"); eq(Some(1u8), None); eq(None, Some(1u8)); eq(vec![1u8], vec![]); eq(Some(1), None); }", ""),
+        ("fn f() { eq(vec![1u8], \"a\"); }", "is not satisfied"),
+        ("fn f() { eq(Some(N), None); }", "is not satisfied"),
+        ("fn f() { eq(String::new(), b\"a\"); }", "is not satisfied"),
+        ("fn f() { bytes(vec![1]); bytes([1, 2]); bytes(Some(3)); bytes(\"a\".bytes()); bytes(BTreeSet::from([1])); }", ""),
+        ("fn f() { bytes(vec![\"a\"]); }", "(E0271)"),
+        ("fn f() { bytes(&[1u8][..]); }", "(E0271)"),
+        ("fn f() { texts(vec![\"a\"].into_iter()); texts([String::new()].iter()); texts(\"a b\".split(' ')); }", ""),
+        ("fn f() { texts(vec![1u8].into_iter()); }", "(E0277)"),
+        ("fn f() { at([7, 8]); at(vec![7]); at(VecDeque::from([7])); }", ""),
+        ("fn f() { at(&[7]); }", "is not satisfied"),
+        ("fn f() { at(Box::new([7])); }", "is not satisfied"),
+        ("fn f() { at(vec![\"a\"]); }", "(E0271)"),
+        ("fn f() { at(String::new()); }", "is not satisfied"),
+        ("fn f() { text(String::new()); text(\"a\"); text(Rc::<str>::from(\"a\")); text(Cow::Borrowed(\"a\")); text(Box::new(String::new()).as_str()); }", ""),
+        ("fn f() { text(Box::new(1u8)); }", "(E0271)"),
+        ("fn f() { made(\"a\"); made([1u8]); made(String::new()); made(&[1u8][..]); made(VecDeque::from([1u8])); }", ""),
+        ("fn f() { made(1.5f32); }", "(E0277)"),
+        ("fn f() { made(vec![\"a\"]); }", "(E0277)"),
+        ("fn f() { back(0..3); back(vec![N].into_iter()); back(\"a\".chars().rev()); back([1u8].iter().map(|x| x + 1)); }", ""),
+        ("fn f() { back(std::iter::from_fn(|| Some(1u8)).take(3)); }", "is not satisfied"),
+        ("fn f() { back(HashMap::<u8, u8>::new().into_iter()); }", "is not satisfied"),
+        ("fn f() { add(1u8, 2u8); add(1u8, &2u8); add(String::new(), \"a\"); add(1.5, 2.5); }", ""),
+        ("fn f() { add(1u8, 2u16); }", "is not satisfied"),
+        ("fn f() { add(String::new(), String::new()); }", "is not satisfied"),
+        ("fn f() { ext(&mut Vec::new()); ext(&mut VecDeque::new()); ext(&mut BTreeSet::new()); }", ""),
+        ("fn f() { ext(&mut String::new()); }", "is not satisfied"),
+        ("fn f() { total::<u8>(); }", ""),
+        ("fn f() { total::<String>(); }", "is not satisfied"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 14 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The bounds of std's methods at a type parameter or a type of the program's that lacks them
+#[test]
+fn what_std_methods_ask_of_parameters() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{cell::Cell, collections::*};\n\
+                 struct N;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f<T: Clone>(v: &[T]) -> Vec<T> { v.iter().cloned().collect() }", ""),
+        ("fn f<T>(v: &[T]) -> Vec<T> { v.iter().cloned().collect() }", "(E0277)"),
+        ("fn f(c: &Cell<u8>) -> u8 { c.get() }", ""),
+        ("fn f(c: &Cell<N>) -> N { c.get() }", "is not satisfied"),
+        ("fn f<T: Copy>(c: &Cell<T>) -> T { c.get() }", ""),
+        ("fn f(v: Vec<f32>) -> f32 { v.into_iter().sum() }", ""),
+        ("fn f(v: Vec<N>) -> N { v.into_iter().sum() }", "(E0277)"),
+        ("fn f<T: std::iter::Sum>(v: Vec<T>) -> T { v.into_iter().sum() }", ""),
+        ("fn f<T>(v: Vec<T>) -> T { v.into_iter().sum() }", "(E0277)"),
+        ("fn f<T: Ord>(h: &mut BinaryHeap<T>, t: T) { h.push(t) }", ""),
+        ("fn f<T>(h: &mut BinaryHeap<T>, t: T) { h.push(t) }", "(E0599)"),
+        ("fn f<T: Fn() + Send + 'static>(t: T) { std::thread::spawn(t); }", ""),
+        ("fn f<T: Fn() + 'static>(t: T) { std::thread::spawn(t); }", "(E0277)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 4 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The bounds of a struct's or an enum's parameters where a value of it is made or its type is written, a closure's
+/// result and what it does with its captures included
+#[test]
+fn bounds_of_structs_and_closures() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::fmt::Display;\n\
+                 struct Q<T: Ord>(Vec<T>);\n\
+                 enum E<T: Display> { A(T), B }\n\
+                 struct S<F: Fn(u8) -> u8> { f: F }\n\
+                 struct U<F: Fn(u8)>(F);\n\
+                 struct M<F>(F) where F: FnMut(u8);\n\
+                 struct O<F: FnOnce(u8)>(F);\n\
+                 struct D<F: Fn(u8)>(Box<F>);\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(q: &Q<u8>) -> E<char> { let _q = Q(vec!['a']); if q.0.is_empty() { E::A('a') } else { E::B } }", ""),
+        ("fn f(q: &Q<f64>) {}", "(E0277)"),
+        ("fn f() { let _q = Q(vec![1.5]); }", "(E0277)"),
+        ("fn f() -> E<Vec<u8>> { E::B }", "(E0277)"),
+        ("fn f() { let _s = S { f: |x| x.wrapping_add(255) }; let _t = S { f: u8::count_ones_of }; } trait C { fn count_ones_of(self) -> u8; } impl C for u8 { fn count_ones_of(self) -> u8 { self } }", ""),
+        ("fn f() { let _s = S { f: |x: u8| x > 1 }; }", "mismatched types: expected `u8`, found `bool`"),
+        ("fn f() { let mut n = 0; let mut m = M(|x| n += x); (m.0)(1); }", ""),
+        ("fn f() { let mut n = 0; let _u = U(|x| n += x); }", "(E0594)"),
+        ("fn f() { let mut n = 0; let c = |x: u8| n += x; let _u = U(c); }", "(E0525)"),
+        ("fn f() { let v = vec![1]; let o = O(|_| drop(v)); (o.0)(1); }", ""),
+        ("fn f() { let v = vec![1]; let _m = M(|_| drop(v)); }", "(E0507)"),
+        ("fn f() { let v = vec![1]; let c = |_: u8| drop(v); let _m = M(c); }", "(E0525)"),
+        ("fn f() { let v = vec![1]; let d = D(Box::new(|x| println!(\"{x} {v:?}\"))); (d.0)(1); }", ""),
+        ("fn f() { let v = vec![1]; let _d = D(Box::new(|_| drop(v))); }", "(E0525)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 10 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A literal's type is told by a bound of a std trait: by the trait's argument, an item's type, or the one impl that
+/// fits
+#[test]
+fn literals_by_bounds_of_std_traits() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{collections::HashMap, net::IpAddr, ops::*};\n\
+                 fn eq<A: PartialEq<B>, B>(_: A, _: B) {}\n\
+                 fn into<T: Into<U>, U>(t: T) -> U { t.into() }\n\
+                 fn ip(a: impl Into<IpAddr>) -> IpAddr { a.into() }\n\
+                 fn map(m: impl Into<HashMap<String, i64>>) -> usize { m.into().len() }\n\
+                 fn at<T: Index<usize, Output = u8>>(t: T) -> u8 { t[0] }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f() -> Vec<u16> { into([1, 2]) }", ""),
+        ("fn f() -> Vec<u16> { into([1, 70000]) }", "literal out of range for `u16`"),
+        ("fn f() -> IpAddr { ip([127, 0, 0, 1]) }", ""),
+        ("fn f() -> IpAddr { ip([127, 0, 1]) }", "is not satisfied"),
+        ("fn f() -> usize { map([(String::new(), 1 << 40)]) }", ""),
+        ("fn f() -> usize { map([(\"a\", 1)]) }", "is not satisfied"),
+        ("fn f() -> u8 { at([7, 200]) }", ""),
+        ("fn f() -> u8 { at([7, 300]) }", "literal out of range for `u8`"),
+        ("fn f() { eq(vec![1u8], [200]); eq(None, Some(2u8)); }", ""),
+        ("fn f() { eq(vec![1u8], [300]); }", "literal out of range for `u8`"),
+        ("fn f() -> [u8; 3] { (1, 2, 3).into() }", ""),
+        ("fn f() -> [u8; 3] { (1, 2).into() }", "no method named `into` found for `(u8, u8)`"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 8 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A method that takes the box's value by value moves the box, in a closure too, and one of a `self: Box<Self>` as well
+#[test]
+fn a_box_is_moved_by_its_values_methods() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "struct S(Vec<u8>);\n\
+                 #[derive(Clone, Copy)] struct C(u8);\n\
+                 impl S { fn eat(self) -> usize { self.0.len() } fn look(&self) -> usize { self.0.len() } fn whole(self: Box<Self>) -> usize { self.0.len() } }\n\
+                 impl C { fn eat(self) -> u8 { self.0 } fn whole(self: Box<Self>) -> u8 { self.0 } }\n\
+                 fn once<R>(f: impl FnOnce() -> R) -> R { f() }\n\
+                 fn many<R>(f: impl Fn() -> R) -> R { f(); f() }\n\
+                 fn s() -> S { S(vec![1]) }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(b: Box<S>) -> usize { b.look() + b.eat() }", ""),
+        ("fn f(b: Box<S>) -> usize { b.eat() + b.look() }", "use of partially moved value: `b`"),
+        ("fn f(b: Box<Vec<u8>>) -> usize { b.into_iter().count() + b.len() }", "use of partially moved value: `b`"),
+        ("fn f(b: Box<Option<S>>) -> bool { b.unwrap().look() == 1 && b.is_some() }", "use of partially moved value: `b`"),
+        ("fn f(b: Box<S>) -> usize { let r = &b.0; let n = b.eat(); n + r.len() }", "cannot move out of `*b` because it is borrowed"),
+        ("fn f(b: Box<C>) -> u8 { b.eat() + b.eat() + b.whole() }", ""),
+        ("fn f(b: Box<C>) -> u8 { b.whole() + b.eat() }", "use of moved value: `b`"),
+        ("fn f(mut b: Box<S>) -> usize { let n = b.eat(); *b = s(); n + b.look() }", ""),
+        ("fn f(b: Box<S>) -> usize { once(|| b.eat()) }", ""),
+        ("fn f(b: Box<S>) -> usize { many(|| b.eat()) }", "(E0507)"),
+        ("fn f(b: Box<S>) -> usize { once(|| b.eat()) + b.look() }", "use of moved value: `b`"),
+        ("fn f(b: Box<S>) -> usize { let g = || b.eat(); g() + g() }", "use of moved value: `g`"),
+        ("fn f(b: Box<S>) -> usize { many(|| b.whole()) }", "(E0507)"),
+        ("fn f(b: Box<C>) -> u8 { many(|| b.eat()) + b.0 }", ""),
+        ("fn f(b: Box<C>) -> u8 { many(|| b.whole()) }", "(E0507)"),
+        ("fn f(b: Box<(S, u8)>) -> usize { once(|| b.0.eat()) }", ""),
+        ("fn f(b: Box<(S, u8)>) -> usize { once(|| b.0.eat()) + b.1 as usize }", "use of moved value: `b.1`"),
+        ("fn f(t: (Box<(S, u8)>, S)) -> usize { once(|| t.0.0.eat()) + t.1.look() }", ""),
+        ("fn f(t: (Box<(S, u8)>, S)) -> usize { once(|| t.0.0.eat()) + t.0.1 as usize }", "use of moved value: `t.0.1`"),
+        ("fn f(t: (Vec<u8>, S)) -> usize { once(|| { let mut n = 0; for x in t.0 { n += x as usize; } n }) + t.1.look() }", ""),
+        ("fn f(t: (Vec<u8>, S)) -> usize { once(|| { let mut n = 0; for x in t.0 { n += x as usize; } n }) + t.0.len() }", "use of moved value: `t.0`"),
+        ("fn f(t: (Vec<u8>, S)) -> usize { many(|| { let mut n = 0; for x in t.0 { n += x as usize; } n }) }", "(E0507)"),
+        ("fn f(b: Box<S>) { for _ in b {} }", "(E0277)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// `!` has the comparisons, `Debug`, `Display`, `Error`, `Hash`, `Clone` and `Copy`, and no other
+#[test]
+fn the_never_type_has_std_traits() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "fn show<T: std::fmt::Debug + PartialEq + Ord + std::hash::Hash>(_: Vec<T>) {}\n\
+                 fn need<T: Default>() {}\n\
+                 trait Co { type E: std::fmt::Debug + PartialEq; fn go(&self) -> Result<u8, Self::E>; }\n\
+                 struct A;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("impl Co for A { type E = !; fn go(&self) -> Result<u8, !> { Ok(1) } } fn f() -> bool { A.go() == Ok(1) }", ""),
+        ("fn f() { show(Vec::<!>::new()); }", ""),
+        ("fn f() { need::<!>(); }", "is not satisfied"),
+        ("fn f(r: Result<u8, !>) -> String { match r { Ok(n) => n.to_string(), Err(e) => e.to_string() } }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// `where Self: Tr` on a fn of an impl for a type with parameters: the fn may use it, and a caller must give it
+#[test]
+fn a_where_clause_on_self_is_the_fns() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{collections::HashMap, fmt::Debug, hash::Hash};\n\
+                 struct V<T>(Vec<T>);\n\
+                 struct N;\n\
+                 impl<T: Clone> Clone for V<T> { fn clone(&self) -> Self { V(self.0.clone()) } }\n\
+                 impl<T: PartialEq> PartialEq for V<T> { fn eq(&self, o: &Self) -> bool { self.0 == o.0 } }\n\
+                 fn cl<A: Clone>(a: &A) -> A { a.clone() }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("impl<T> V<T> { fn f(&self) -> (Self, Self) where Self: Clone { (self.clone(), cl(self)) } }", ""),
+        ("impl<T> V<T> { fn f(&self) -> (Self, Self) { (self.clone(), cl(self)) } }", "(E0277)"),
+        ("impl<T> V<T> { fn f(&self, o: &Self) -> bool where Self: PartialEq { *self == *o && self != o } }", ""),
+        ("impl<T> V<T> { fn f(&self, o: &Self) -> bool where Self: Eq + PartialOrd { *self == *o || *self < *o } }", ""),
+        ("impl<T> V<T> { fn f(&self) -> String where Self: Debug { format!(\"{:?} {:?}\", self, Some(self)) } }", ""),
+        ("impl<T> V<T> { fn f(&self) -> Box<dyn Debug + '_> where Self: Debug { Box::new(self) } }", ""),
+        ("impl<T> V<T> { fn f() -> Self where Self: Default { Default::default() } }", ""),
+        ("impl<T> V<T> { fn f(self) -> HashMap<Self, u8> where Self: Hash + Eq { HashMap::from([(self, 1)]) } }", ""),
+        ("impl<T> V<T> { fn f(self) -> (Self, Self) where Self: Copy { (self, self) } }", ""),
+        ("impl<T> V<T> { fn f(self) -> (Self, Self) { (self, self) } }", "use of moved value: `self`"),
+        ("impl<T> V<T> { fn f(self) -> usize where Self: Iterator<Item = u8> { self.map(|x| x as usize).sum() } }", ""),
+        ("impl<T> V<T> { fn f(v: &[Self]) -> Vec<Self> where Self: Clone { v.to_vec() } }", ""),
+        ("trait K { fn k(&self) -> Self where Self: Clone; } impl<T> K for V<T> { fn k(&self) -> Self where Self: Clone { cl(self) } }", ""),
+        ("fn f<T>(a: &V<T>, b: &V<T>) -> bool where V<T>: PartialEq { *a == *b }", ""),
+        ("trait K { fn k(&self) -> Self where Self: Clone; } impl<T> K for Vec<T> { fn k(&self) -> Self where Self: Clone { self.clone() } }", ""),
+        ("trait K { fn k(&self) -> Self where Self: Clone; } impl<T, const L: usize> K for [T; L] { fn k(&self) -> Self where Self: Clone { self.clone() } } fn f() -> [u8; 2] { [1, 2].k() }", ""),
+        ("trait K { fn k(&self) -> Self where Self: Clone; } impl<T> K for Box<T> { fn k(&self) -> Self where Self: Clone { self.clone() } } fn f() -> Box<u8> { Box::new(1u8).k() }", ""),
+        ("trait K { fn k(&self) -> Self where Self: Clone; } impl<T> K for &T { fn k(&self) -> Self where Self: Clone { self.clone() } } fn f(n: &N) -> &N { n.k() }", ""),
+        ("fn f<T>(a: &Vec<T>, b: &Vec<T>) -> bool where Vec<T>: PartialEq { a == b && *a == *b && a.eq(b) }", ""),
+        ("impl<T, U> TryFrom<(T, U)> for V<(T, U)> where Self: Clone { type Error = u8; fn try_from(x: (T, U)) -> Result<Self, u8> { Ok(V(vec![x])) } } impl<T, U> V<(T, U)> { fn f(x: (T, U)) -> Self where Self: Clone { x.try_into().ok().unwrap() } }", ""),
+        ("impl<T, U> TryFrom<(T, U)> for V<(T, U)> where Self: Clone { type Error = u8; fn try_from(x: (T, U)) -> Result<Self, u8> { Ok(V(vec![x])) } } impl<T, U> V<(T, U)> { fn f(x: (T, U)) -> Self { x.try_into().ok().unwrap() } }", "(E0277)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 8 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A Path and an OsStr are zustc's str, and an OsString its String: a bound tells them apart by its name
+#[test]
+fn paths_by_std_bounds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{borrow::{Borrow, Cow}, ffi::*, path::*, sync::Arc};\n\
+                 fn path<P: AsRef<Path>>(p: P) -> usize { p.as_ref().components().count() }\n\
+                 fn os<I: IntoIterator>(v: I) -> usize where I::Item: AsRef<OsStr> { v.into_iter().map(|x| x.as_ref().len()).sum() }\n\
+                 fn owned<I: IntoIterator>(v: I) -> Vec<OsString> where I::Item: Into<OsString> { v.into_iter().map(Into::into).collect() }\n\
+                 fn buf(p: impl Into<PathBuf>) -> PathBuf { p.into() }\n\
+                 fn key<K: Borrow<Path>>(k: &K) -> &Path { k.borrow() }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(b: &PathBuf, c: Cow<'static, Path>) { path(b); path(&&b); path(c.clone()); path(&c); path(OsString::new()); path(\"a\"); }", ""),
+        ("fn f(b: &[PathBuf]) { os(b); os(b.iter().map(|p| p)); os([OsStr::new(\"a\")]); os(Path::new(\"a/b\").components()); os([\"a\"]); }", ""),
+        ("fn f(b: &[PathBuf]) { owned(b); owned(b.to_vec()); owned([\"a\"]); owned([String::new()]); owned([Cow::Borrowed(OsStr::new(\"a\"))]); }", ""),
+        ("fn f(b: &PathBuf, c: Cow<'static, Path>) { buf(b); buf(c); buf(b.clone().into_boxed_path()); buf(OsStr::new(\"a\")); buf(\"a\"); }", ""),
+        ("fn f(b: PathBuf, c: Cow<'static, Path>, a: Arc<Path>) { key(&b); key(&c); key(&a); key(&b.into_boxed_path()); }", ""),
+        ("fn f(b: PathBuf) -> [Arc<Path>; 3] { [Arc::from(b.clone()), b.as_path().into(), Arc::<Path>::from(b)] }", ""),
+        ("fn f() { os(vec![1u8]); }", "(E0277)"),
+        ("fn f() { owned(vec![1u8]); }", "(E0277)"),
+        ("fn f() { path(1u8); }", "is not satisfied"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 8 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// `Cow<'a, B>` asks `B: ToOwned` for its clone, which the type asks itself
+#[test]
+fn a_cow_of_a_parameter_is_cloned() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::borrow::Cow;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f<B: ToOwned + ?Sized>(c: &Cow<B>) { let _ = c.clone(); }", ""),
+        ("#[derive(Clone)] struct W<'a, B: ToOwned + ?Sized>(Cow<'a, B>); fn f(w: &W<str>) -> usize { w.clone().0.len() }", ""),
+        ("struct W<'a, B: ToOwned + ?Sized>(Cow<'a, B>); impl<'a, B: ToOwned + ?Sized> Clone for W<'a, B> { fn clone(&self) -> Self { W(self.0.clone()) } }", ""),
+        ("fn f<B: ToOwned>(c: Cow<B>) -> B::Owned { c.into_owned() }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 3 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The `Output` of a bound's operator is of the right side it names, or of the type itself: beside the program's impls
+/// for a number, and among several impls of a type
+#[test]
+fn an_operators_output_by_its_right_side() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::ops::*;\n\
+                 #[derive(Clone, Copy, Debug)] struct V(f32);\n\
+                 impl Mul<V> for f32 { type Output = V; fn mul(self, o: V) -> V { o } }\n\
+                 impl Mul for V { type Output = f32; fn mul(self, o: V) -> f32 { self.0 * o.0 } }\n\
+                 impl Mul<f32> for V { type Output = V; fn mul(self, o: f32) -> V { V(self.0 * o) } }\n\
+                 fn minus<T: Mul>(a: T, b: T) where T::Output: Neg {}\n\
+                 fn scale<T: Mul<f32>>(a: T) where T::Output: Neg {}\n\
+                 fn sum<T: Mul, U: Add<Output = T::Output>>(_: T, u: U) {}\n\
+                 struct W<T: Mul, U>(T, U) where U: Add<Output = T::Output>;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f() { minus(1.0f32, 2.0); minus(V(1.0), V(2.0)); scale(1.0f32); }", ""),
+        ("fn f() { scale(V(1.0)); }", "(E0277)"),
+        ("fn f() { sum(1.0f32, 2.0f32); sum(V(1.0), 2.0f32); }", ""),
+        ("fn f() { sum(V(1.0), 2.0f64); }", "(E0271)"),
+        ("fn f() { let _ = W(1.0f32, 2.0f32); }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 11 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The branches of an `if` or a `match` meet at the reference to a box's value, and the boxes of one trait's objects
+/// are one type whatever lifetime is written
+#[test]
+fn references_that_meet_at_a_boxs_value() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "trait Tr<'a> { fn data(&self) -> &'a [u8]; }\n\
+                 struct L { v: u8, next: Option<Box<L>> }\n\
+                 fn part<'a>(x: &'a [u8]) -> Option<Box<dyn Tr<'a> + 'a>> { None }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(l: &L) -> u8 { let l = if let Some(n) = &l.next { n } else { l }; l.v }", ""),
+        ("fn f(l: &L) -> &L { let l = match &l.next { Some(n) => n, None => l }; l }", ""),
+        ("fn f(l: &mut L) { let l = if let Some(n) = &mut l.next { n } else { return }; l.v = 1; }", ""),
+        ("fn f(a: &mut Box<L>, b: &mut L, c: bool) { let l = if c { a } else { b }; l.v = 1; }", ""),
+        ("fn f(a: &Box<L>, b: &mut L, c: bool) { let l = if c { a } else { b }; l.v = 1; }", "mismatched types: expected `&Box<L>`, found `&mut L`"),
+        ("fn f(a: &Box<L>, b: &u8, c: bool) { let l = if c { a } else { b }; }", "mismatched types: expected `&Box<L>`, found `&u8`"),
+        ("fn f(x: &[u8]) -> Option<usize> { let v = [1, 2].iter().map(|&n| part(&x[..n])).collect::<Option<Vec<Box<dyn Tr<'_>>>>>()?; Some(v.len()) }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 5 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}

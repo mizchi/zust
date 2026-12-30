@@ -933,7 +933,7 @@ impl Cx<'_> {
             {
                 return Err(self.at(at, "`match` arms have incompatible types (E0308)".to_owned()));
             }
-            let (v, t) = self.coerce_first_branch(v, t, result_ty, expected);
+            let (v, t) = self.coerce_first_branch(m, v, t, result_ty, expected);
             self.finish_arm(v, t, merge, &mut result_ty, &mut param, at)?;
             for (block, target, values) in guard_exits {
                 self.b.switch_to_block(block);
@@ -1145,7 +1145,7 @@ impl Cx<'_> {
                 self.emit_owned_drop(o);
             }
         }
-        let (tv, tt) = self.coerce_first_branch(tv, tt, result_ty, expected);
+        let (tv, tt) = self.coerce_first_branch(i, tv, tt, result_ty, expected);
         self.finish_arm(tv, tt, merge, &mut result_ty, &mut param, SP)?;
         let kv_then = self.branch_facts(kv0.clone(), tt);
         self.b.switch_to_block(else_blk);

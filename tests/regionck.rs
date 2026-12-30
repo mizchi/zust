@@ -14666,14 +14666,14 @@ fn part145_std_marker_traits_in_written_types_and_at_calls() {
         ("fn need<T: Sync>(_: T) {}\nfn f<T: Clone>(t: T) { need(t) }\nfn main_() { f(std::rc::Rc::new(1)); }\n", Some((2, "the trait bound `Rc<i32>: Sync` is not satisfied (for `T`)")), Some((2, "the trait bound `Rc<i32>: Sync` is not satisfied (for `T`)"))),
         ("fn need<T: Sync>(_: T) {}\ntrait Q {}\nfn f<T: Q>(t: T) { need(t) }\nfn main_() {}\n", Some((3, "`T` cannot be shared between threads safely")), Some((3, "`T` cannot be shared between threads safely"))),
         ("fn copy<R: Unpin, W>(_: R, _: W) {}\nfn f<T>(r: T) { copy(r, ()); }\nfn main_() {}\n", Some((2, "`T` cannot be unpinned")), Some((2, "`T` cannot be unpinned"))),
-        ("use std::marker::PhantomData;\nstruct AssertSync<T: Sync>(PhantomData<T>);\nstruct Foo { bar: *const u8 }\nfn main_() { let _: AssertSync<Foo> = AssertSync(PhantomData); }\n", Some((4, "the trait bound `Foo: Sync` is not satisfied")), Some((4, "the trait bound `Foo: Sync` is not satisfied"))),
+        ("use std::marker::PhantomData;\nstruct AssertSync<T: Sync>(PhantomData<T>);\nstruct Foo { bar: *const u8 }\nfn main_() { let _: AssertSync<Foo> = AssertSync(PhantomData); }\n", Some((4, "`Foo` cannot be shared between threads safely")), Some((4, "`Foo` cannot be shared between threads safely"))),
         ("fn need<T: Sync>(_: &T) {}\nstruct Foo { bar: *const u8 }\nfn main_() { need(&Foo { bar: std::ptr::null() }); }\n", Some((3, "the trait bound `Foo: Sync` is not satisfied (for `T`)")), Some((3, "the trait bound `Foo: Sync` is not satisfied (for `T`)"))),
         ("struct NeedsSend<T: Send>(T);\nstruct S(NeedsSend<std::iter::Empty<std::rc::Rc<u8>>>);\nstruct T(NeedsSend<std::sync::atomic::AtomicPtr<u8>>);\nfn main_() {}\n", None, None),
         ("struct NeedsSend<T: Send>(T);\nstruct S(NeedsSend<std::iter::Once<std::rc::Rc<u8>>>);\nfn main_() {}\n", Some((2, "cannot be sent between threads safely")), Some((2, "cannot be sent between threads safely"))),
         ("use std::marker::PhantomPinned;\ntrait Unpin {}\nimpl<T> Unpin for T {}\nfn need<T: Unpin>(_: T) {}\nfn main_() { need(PhantomPinned); }\n", None, None),
         ("struct AN<T: Send>(T);\ntype A = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[u8; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1]; 1];\nfn main_() { let _: AN<A>; }\n", None, None),
         ("struct AN<T: Send>(T);\ntype A = std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;\nfn main_() { let _: AN<A>; }\n", None, None),
-        ("struct AN<T: Send>(T);\ntype A = std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::rc::Rc<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;\nfn main_() { let _: AN<A>; }\n", Some((3, "Send` is not satisfied")), Some((3, "Send` is not satisfied"))),
+        ("struct AN<T: Send>(T);\ntype A = std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::sync::Arc<std::rc::Rc<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;\nfn main_() { let _: AN<A>; }\n", Some((3, "cannot be sent between threads safely")), Some((3, "cannot be sent between threads safely"))),
     ]);
 }
 
@@ -14685,18 +14685,18 @@ fn part145_std_marker_traits_of_annotated_lets() {
     // `Cell<u8>: Send`, derived and written Copy impls, Option<u8> and Duration. Each as rustc 1.97)
     const PRE: &str = "use std::marker::PhantomData;\nuse std::rc::Rc;\nuse std::cell::Cell;\nstruct AS<T: Sync>(PhantomData<T>);\nstruct AN<T: Send>(PhantomData<T>);\nstruct MC<T: Copy>(PhantomData<T>);\nstruct Raw { p: *const u8 }\nstruct Plain { x: u32 }\n#[derive(Clone, Copy)] struct Cp { x: u32 }\n#[derive(Clone, Copy)] struct W<T>(T);\nstruct Ph<T>(PhantomData<T>);\nimpl<T> Clone for Ph<T> { fn clone(&self) -> Self { *self } }\nimpl<T> Copy for Ph<T> {}\nstruct SyncRaw { p: *const u8 }\nunsafe impl Sync for SyncRaw {}\nenum E { A(Rc<u8>), B }\n\n";
     let cases: &[(&str, Option<&str>)] = &[
-        ("AS<Raw>", Some("`Raw: Sync`")),
+        ("AS<Raw>", Some("`Raw` cannot be shared between threads safely")),
         ("AS<Plain>", None),
         ("AS<SyncRaw>", None),
-        ("AS<Rc<u8>>", Some("`Rc<u8>: Sync`")),
-        ("AS<Cell<u8>>", Some("`Cell<u8>: Sync`")),
-        ("AS<&'static Cell<u8>>", Some("`&Cell<u8>: Sync`")),
+        ("AS<Rc<u8>>", Some("`Rc<u8>` cannot be shared between threads safely")),
+        ("AS<Cell<u8>>", Some("`Cell<u8>` cannot be shared between threads safely")),
+        ("AS<&'static Cell<u8>>", Some("`&Cell<u8>` cannot be shared between threads safely")),
         ("AS<Vec<u8>>", None),
         ("AS<std::sync::Arc<u8>>", None),
         ("AN<Cell<u8>>", None),
-        ("AN<Rc<u8>>", Some("`Rc<u8>: Send`")),
-        ("AN<E>", Some("`E: Send`")),
-        ("AN<&'static Cell<u8>>", Some("`&Cell<u8>: Send`")),
+        ("AN<Rc<u8>>", Some("`Rc<u8>` cannot be sent between threads safely")),
+        ("AN<E>", Some("`E` cannot be sent between threads safely")),
+        ("AN<&'static Cell<u8>>", Some("`&Cell<u8>` cannot be sent between threads safely")),
         ("MC<String>", Some("`String: Copy`")),
         ("MC<Plain>", Some("`Plain: Copy`")),
         ("MC<Cp>", None),
@@ -14715,7 +14715,7 @@ fn part145_std_marker_traits_of_annotated_lets() {
     for (ty, e) in cases {
         let ctor = &ty[..2];
         let src = format!("{PRE}fn g() {{\n    let _: {ty} = {ctor}(PhantomData);\n}}\n");
-        let msg = e.map(|bound| format!("the trait bound {bound} is not satisfied"));
+        let msg = e.map(|text| if text.ends_with(": Copy`") { format!("the trait bound {text} is not satisfied") } else { text.to_owned() });
         part118_cases(&[(src.as_str(), msg.as_deref().map(|m| (19, m)), msg.as_deref().map(|m| (19, m)))]);
     }
 }
@@ -16758,7 +16758,7 @@ fn part156_comparison_and_clone_methods_of_unmet_bounds() {
         ("use std::fmt;\nstruct P<T>(T);\nimpl<T> fmt::Display for &P<T> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"p\") } }\nfn f<T>(p: P<T>) -> String { p.to_string() }", Some((4, "`P<T>` doesn't implement `std::fmt::Display`")), Some((4, "`P<T>` doesn't implement `std::fmt::Display`"))),
         ("struct P<T>(T);\nimpl<T> P<T> { fn to_string(&self) -> String { String::new() } }\nfn f<T>(p: P<T>) -> String { p.to_string() }", None, None),
         ("struct P<T>(T);\nfn f<T>(p: &P<T>) -> String { p.to_string() }", Some((2, "`P<T>` doesn't implement `std::fmt::Display`")), Some((2, "`P<T>` doesn't implement `std::fmt::Display`"))),
-        ("struct P<T>(T);\nfn f<T>(p: Box<P<T>>) -> String { p.to_string() }", Some((2, "`P<T>` doesn't implement `std::fmt::Display`")), Some((2, "`P<T>` doesn't implement `std::fmt::Display`"))),
+        ("struct P<T>(T);\nfn f<T>(p: Box<P<T>>) -> String { p.to_string() }", Some((2, "`Box<P<T>>` doesn't implement `std::fmt::Display`")), Some((2, "`Box<P<T>>` doesn't implement `std::fmt::Display`"))),
         ("#[derive(Debug)] struct P<T>(T);\nfn f<T>(p: P<T>) -> String { p.to_string() }", Some((2, "`P<T>` doesn't implement `std::fmt::Display`")), Some((2, "`P<T>` doesn't implement `std::fmt::Display`"))),
         ("use std::fmt;\nstruct P<T>(T);\nimpl<T> fmt::Display for P<T> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"p\") } }\nfn f<T>(p: P<T>) -> String { (&p).to_string() }", None, None),
         ("#[derive(Clone)] struct P<T>(T);\nfn f<T: Clone>(p: P<T>) -> P<T> { p.clone() }", None, None),
@@ -17123,7 +17123,7 @@ fn part158_nested_impl_trait_bounds_display_and_iterators_of_scalars() {
         ("fn f<T: std::fmt::Display>(_: T) {}\nfn g() { f(vec![1]); }\n", Some((2, "the trait bound `Vec<i32>: Display` is not satisfied (for `T`)")), Some((2, "the trait bound `Vec<i32>: Display` is not satisfied (for `T`)"))),
         ("fn g() { println!(\"{}\", vec![1]); }\n", Some((1, "`Vec<i32>` doesn't implement `Display`")), Some((1, "`Vec<i32>` doesn't implement `Display`"))),
         ("fn g() { let _s = format!(\"{}\", Some(1)); }\n", Some((1, "`Option<i32>` doesn't implement `Display`")), Some((1, "`Option<i32>` doesn't implement `Display`"))),
-        ("fn g() { let v = vec![1]; let _ = v.to_string(); }\n", Some((1, "no method named `to_string` found for `Vec<i32>`")), Some((1, "no method named `to_string` found for `Vec<i32>`"))),
+        ("fn g() { let v = vec![1]; let _ = v.to_string(); }\n", Some((1, "`Vec<i32>` doesn't implement `std::fmt::Display`")), Some((1, "`Vec<i32>` doesn't implement `std::fmt::Display`"))),
         ("fn g() { let _ = format!(\"{:?}\", vec![1]); }\n", None, None),
         ("fn g(_x: &dyn std::fmt::Display) {}\nfn h() { g(&vec![1]); }\n", Some((2, "the trait `Display` is not implemented for `Vec<i32>`")), Some((2, "the trait `Display` is not implemented for `Vec<i32>`"))),
         ("fn g() { let r: &[u8] = &[1]; println!(\"{}\", r); }\n", Some((1, "`&[u8]` doesn't implement `Display`")), Some((1, "`&[u8]` doesn't implement `Display`"))),

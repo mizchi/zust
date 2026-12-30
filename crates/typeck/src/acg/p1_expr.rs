@@ -80,42 +80,6 @@ impl Cx<'_> {
         }
     }
 
-    /// A struct or enum of the program's in t (through its arguments, references, pointers, arrays and slices) whose
-    /// parameter's bound, a trait of the program's alone (`struct NeedsBound<T: Bound>`), does not hold of what t gives
-    /// the parameter: (that type, the trait). Only for types without type parameters or placeholders, by the trait
-    /// solver
-    pub(crate) fn unmet_adt_bound(&self, t: Ty, depth: u32) -> Option<(Ty, String)> {
-        let prog = self.prog;
-        if depth > 8 || prog.adt_trait_bounds.is_empty() && prog.adt_signature_bounds.is_empty() {
-            return None;
-        }
-        match t {
-            Ty::Struct(sid) => {
-                let sd = &prog.structs[sid as usize];
-                let base = sd.base?;
-                for (k, tr) in prog.adt_trait_bounds.get(&base).into_iter().flatten() {
-                    let Some(&a) = sd.args.get(*k) else { continue };
-                    if self.unmet_param_bound(a, tr) {
-                        return Some((a, tr.trim().to_string()));
-                    }
-                }
-                // An associated output can supply a previously unknown parameter.
-                // Check a primitive against the standard string conversion bound too.
-                for (k, b) in prog.adt_signature_bounds.get(&base).into_iter().flatten() {
-                    let Some(&a) = sd.args.get(*k) else { continue };
-                    if b == "AsRef<str>" && !prog.tdb.user.contains("AsRef")
-                        && (a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit))
-                    {
-                        return Some((a, b.clone()));
-                    }
-                }
-                sd.args.iter().find_map(|&a| self.unmet_adt_bound(a, depth + 1))
-            }
-            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.unmet_adt_bound(*i, depth + 1),
-            _ => None,
-        }
-    }
-
     /// A declared equation such as T: Source<Item=U> constrains U even
     /// when the constructor and its expected type have already fixed it.
     pub(super) fn adt_output_mismatch(&self, sid: u32) -> Option<(u32, Ty, Ty)> {
@@ -140,11 +104,50 @@ impl Cx<'_> {
         })
     }
 
+    /// How the signature of the closure of type t differs from the one a closure-trait bound gives, `Fn(ps) -> want`
+    /// (what the bound does not tell: None): the number of its parameters or their types, at the closure; or its
+    /// result, where its body gives that. Of types that no inference or coercion changes. fe: the closure, or the
+    /// local that holds it
+    #[cold]
+    pub(crate) fn closure_differs(&self, fe: &Expr, t: Ty, ps: &[Option<Ty>], want: Option<Ty>) -> Option<String> {
+        let prog = self.prog;
+        let Ty::Struct(sid) = t else { return None };
+        let &cid = prog.closure_of_struct.get(&prog.base_of(sid))?;
+        let args = &prog.structs[sid as usize].args;
+        let sig = &prog.sigs[cid as usize];
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let (asked, has) = (ps.len(), sig.params.len().checked_sub(1)?);
+        if asked != has {
+            return Some(self.at(err_pos(fe), format!("closure is expected to take {asked} argument{}, but it takes {has} argument{} (E0593)", s(asked), s(has))));
+        }
+        // (a parameter written without its type is no type of the closure's yet, only its own type parameter)
+        let left_open = prog.closures.get(&cid).map_or(0, |cd| cd.n_parent + cd.captures.len());
+        for (&asked, &own) in ps.iter().zip(&sig.params[1..]) {
+            if matches!(own, Ty::Param(k) if k as usize >= left_open) {
+                continue;
+            }
+            let has = prog.subst(own, args);
+            if let Some(asked) = asked && has != asked && self.plain_result(has, true, 0) && self.plain_result(asked, true, 0) {
+                return Some(self.at(err_pos(fe), format!("type mismatch in closure arguments: the closure takes `{}` where the bound gives `{}` (E0631)", prog.tn(has), prog.tn(asked))));
+            }
+        }
+        let (want, got) = (want?, prog.subst(sig.ret, args));
+        if got == want || !self.plain_result(got, false, 0) || !self.plain_result(want, false, 0) {
+            return None;
+        }
+        if let Expr::Closure(_, _, _, body, at) = strip_paren(fe) {
+            let at = Some(value_pos(body)).filter(|p| p.line != 0).unwrap_or(*at);
+            return Some(self.at(at, format!("mismatched types: expected `{}`, found `{}`", prog.tn(want), prog.tn(got))));
+        }
+        let at = self.bk.clo_at.iter().find(|c| c.0 == t).map_or(err_pos(fe), |c| c.2);
+        Some(self.at(at, format!("expected this closure to return `{}`, but it returns `{}` (E0271)", prog.tn(want), prog.tn(got))))
+    }
+
     /// (E0593 / E0631 / E0271: a fn item given a field whose type is a parameter with a closure-trait bound, `S { f: hi
     /// }` or `S(hi)` for `struct S<F: Fn() -> u8>`, or a variant's: its signature is the bound's, as an argument's at a
     /// call (call_inner). A bound that names a parameter of the type's takes it from the fn. At the field's value)
     #[cold]
-    pub(crate) fn fn_items_for_adt_bounds(&self, t: Ty, vi: Option<usize>, args: &[(usize, &Expr)]) -> R<()> {
+    pub(crate) fn fn_items_for_adt_bounds(&mut self, t: Ty, vi: Option<usize>, args: &[(usize, &Expr)]) -> R<()> {
         let prog = self.prog;
         let Ty::Struct(sid) = t else { return Ok(()) };
         let Some(base) = prog.structs[sid as usize].base else { return Ok(()) };
@@ -155,9 +158,30 @@ impl Cx<'_> {
         };
         let (Some(bf), Some(inf)) = (fields(base), fields(sid)) else { return Ok(()) };
         let names: Vec<&str> = prog.structs[base as usize].generics.iter().map(String::as_str).collect();
+        // (a type of the bound's, with what the value gives the other parameters: `F: Fn(&T)` with `t: vec![1u8]`)
+        let given = &prog.structs[sid as usize].args;
+        let of_bound = |syn: &crate::types::TySyn| prog.resolve_bound_g(syn, &names, None).ok().map(|t| prog.subst(t, given)).filter(|&t| !prog.has_param(t));
         for &(fi, fe) in args {
-            let Some(&(_, Ty::Param(k), _)) = bf.get(fi) else { continue };
-            let Some(&(_, Ty::Fn(ft), _)) = inf.get(fi) else { continue };
+            let (k, value) = match (bf.get(fi).map(|f| f.1), inf.get(fi).map(|f| f.1)) {
+                (Some(Ty::Param(k)), Some(value)) => (k, value),
+                (Some(Ty::Box(&Ty::Param(k))), Some(Ty::Box(&value))) => (k, value),
+                _ => continue,
+            };
+            // (a closure, written there or before: of a signature its body and its parameters' types give it)
+            if let closure @ Ty::Struct(_) = value {
+                for (_, b) in bounds.iter().filter(|(bk, _)| *bk == k as usize) {
+                    let Some((kind, ps, ret)) = crate::ast_summary::parse_fn_bound(b) else { continue };
+                    if self.bk_on() && prog.is_closure(prog.base_of(match closure { Ty::Struct(s) => s, _ => continue })) {
+                        self.closure_kind_for_adt(fe, closure, &kind)?;
+                    }
+                    let ps: Vec<Option<Ty>> = ps.iter().map(of_bound).collect();
+                    if let Some(message) = self.closure_differs(fe, closure, &ps, of_bound(&ret)) {
+                        return Err(message);
+                    }
+                }
+                continue;
+            }
+            let Ty::Fn(ft) = value else { continue };
             let Expr::Path(None, fp) = strip_paren(fe) else { continue };
             let Some(fid) = self.fn_item(strip_paren(fe)) else { continue };
             let name = fp.segs.last().map_or("", |s| s.name.as_str());
@@ -169,19 +193,49 @@ impl Cx<'_> {
                     return Err(self.at(err_pos(fe), m));
                 }
                 for (w, &g) in ps.iter().zip(&ft.params) {
-                    let Ok(w) = prog.resolve_bound_g(w, &names, None) else { continue };
-                    if w != g && self.plain_result(w, true, 0) && self.plain_result(g, true, 0) && !prog.has_param(w) && !prog.has_param(g) {
+                    let Some(w) = of_bound(w) else { continue };
+                    if w != g && self.plain_result(w, true, 0) && self.plain_result(g, true, 0) && !prog.has_param(g) {
                         let m = format!("type mismatch in function arguments: expected `{}`, found `{}` (E0631)", prog.tn(w), prog.tn(g));
                         return Err(self.at(err_pos(fe), m));
                     }
                 }
-                let Ok(want) = prog.resolve_bound_g(&ret, &names, None) else { continue };
+                let Some(want) = of_bound(&ret) else { continue };
+                // (a result that is a parameter of the type's is what the fn gives it, `struct S<F: Fn() -> R, R>`)
+                if matches!(prog.resolve_bound_g(&ret, &names, None), Ok(Ty::Param(_))) && prog.opaque_shown.contains_key(&fid) {
+                    continue;
+                }
                 if let Some(got) = self.fn_item_result_differs(Some(fid), ft.ret, want, true, false) {
                     return Err(self.at(err_pos(fe), format!("expected `{name}` to return `{}`, but it returns `{got}` (E0271)", prog.tn(want))));
                 }
             }
         }
         Ok(())
+    }
+
+    /// A closure written where a bound asks `Fn` of it: what it captures and mutates is E0594 / E0596, at the mutation
+    fn fn_mutation_check(&self, c: &Expr, captures: &[String]) -> R<()> {
+        let Expr::Closure(_, _, _, body, csp) = c else { return Ok(()) };
+        if !self.bk.fnmut_exprs.contains(&(c as *const Expr as usize)) {
+            return Ok(());
+        }
+        let (sp, msg) = match self.fn_mutation(body, captures) {
+            Some((sp, n, true)) => (sp, format!("cannot assign to `{n}`, as it is a captured variable in a `Fn` closure (E0594)")),
+            Some((sp, n, false)) => (sp, format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")),
+            None => (*csp, "a closure that mutates what it captures is passed where `Fn` is expected (E0596)".to_string()),
+        };
+        Err(self.at(sp, msg))
+    }
+
+    /// The closure fe gives a field whose type is a parameter with a closure-trait bound: of the bound's kind (`F: Fn()`
+    /// with one that mutates or moves out what it captures). One written there is that kind, by the bound, so what its
+    /// body does is the error; one made before, or in a box, has its own kind (E0525)
+    fn closure_kind_for_adt(&mut self, fe: &Expr, closure: Ty, kind: &str) -> R<()> {
+        let c = strip_paren(fe);
+        let Expr::Closure(..) = c else { return self.made_closure_kind(kind, closure) };
+        if kind == "Fn" {
+            self.fn_mutation_check(c, &crate::ast_closure::free_vars(c))?;
+        }
+        self.fn_kind_move_check(c, &format!("{kind}()"))
     }
 
     fn adt_projection(&self, input: Ty, tr: &str, member: &str) -> Option<Ty> {
@@ -261,45 +315,6 @@ impl Cx<'_> {
         if args.iter().zip(sol).any(|(&t, known)| prog.has_param(t) || known.is_some_and(|k| k != t)) { return None; }
         let resolved = Ty::Struct(prog.instantiate(base, args.clone()).ok()?);
         (prog.tdb.holds(prog, resolved, tr) == crate::traits::Ans::Yes).then_some(args)
-    }
-
-    /// Whether a, the argument of a struct's or enum's parameter bounded by tr (adt_trait_bounds'), surely does not meet
-    /// it: of a type parameter's placeholder by its bounds, of a type without parameters or placeholders by the trait
-    /// solver, or for std's marker traits by what the type is made of
-    pub(crate) fn unmet_param_bound(&self, a: Ty, tr: &str) -> bool {
-        let prog = self.prog;
-        let tr = tr.trim();
-        // (a type parameter's placeholder, `W(t)` of an unbounded `t: T` for `struct W<T: Wf>`: by its bounds, which
-        // are its whole environment (Insts::request's placeholder_lacks))
-        if prog.is_placeholder_ty(a) {
-            return if prog.tdb.user.contains(tr) {
-                prog.tdb.placeholder_lacks_own(prog, a, tr) && prog.tdb.excludes_rigid(prog, a, tr)
-            } else {
-                prog.tdb.placeholder_lacks(prog, a, tr)
-            };
-        }
-        if prog.has_param(a) || prog.names_placeholder(a, 0) {
-            return false;
-        }
-        // (std's marker traits, `struct AssertSync<T: Sync>` given a struct with a raw pointer field, or
-        // `MustBeCopy<String>`: by what the type is made of)
-        if !prog.tdb.user.contains(tr) {
-            return marker_surely_lacks(prog, a, tr);
-        }
-        prog.tdb.holds(prog, a, tr) == crate::traits::Ans::No
-    }
-
-    /// The error of unmet_adt_bound's (x, tr): one of a type parameter's placeholder holds whatever the caller's
-    /// parameters are, so it is reported from a placeholder instance (marked as the solver's)
-    pub(crate) fn unmet_adt_message(&self, x: Ty, tr: &str) -> String {
-        let shown = crate::traits::display_ty(self.prog, x);
-        // (a trait of the program's named as one of std's, `trait Sub`, under its own name)
-        let tr = tr.replace("__u_", "");
-        if self.prog.is_placeholder_ty(x) {
-            format!("the trait bound `{shown}: {tr}` is not satisfied {}", crate::traits::SOLVED_NO)
-        } else {
-            format!("the trait bound `{shown}: {tr}` is not satisfied (E0277)")
-        }
     }
 
     /// `S::<'static>(..)` with `struct S<'a, 'b>`: E0107 for another number of lifetime arguments than the type has
@@ -2047,7 +2062,7 @@ impl Cx<'_> {
         if let (Some(want @ Ty::Box(Ty::Dyn(tr))), Some(v), Ty::Box(inner)) = (expected, v, t) {
             if !matches!(inner, Ty::Dyn(_)) {
                 let bound = crate::types::dyn_autos(tr).0;
-                if let Some((projection, wanted, found)) = self.prog.binding_mismatch(*inner, bound, &[], &[]) {
+                if let Some((projection, wanted, found)) = self.prog.binding_mismatch(*inner, bound, &[], &[], None) {
                     return err(expr_start(e), format!(
                         "type mismatch resolving `{projection} == {}`: it is `{}` (E0271)",
                         self.prog.tn(wanted), self.prog.tn(found),
@@ -3455,6 +3470,9 @@ impl Cx<'_> {
                     _ => self.cast_lints,
                 };
                 let to = self.parse_ty(ty)?;
+                if self.user_code && self.inline_depth == 0 && let Some(unmet) = self.unmet_adt_bound(to, 0) {
+                    return err(expr_start(x), unmet.message);
+                }
                 // An array can supply a slice's metadata but cannot become the tail of an unrelated struct.
                 if let Ty::Ptr(_, pointee) = to && pointee.is_dst_struct()
                     && let Expr::Ref(mutable, value) = strip_paren(x)
@@ -5564,22 +5582,11 @@ impl Cx<'_> {
         let found = match found {
             None if !to_projection && let Some(s) = self.alias_struct_instance(path) => {
                 // (the struct's bounds of what the alias gives its parameters, `type A = S<NoClone>` with `struct S<T:
-                // Clone>`: E0277 at the path (structs/struct-path-alias-bounds.rs); a std trait only for the types
-                // `implements` judges exactly, scalars and structs of no parameters)
+                // Clone>`: E0277 at the path (structs/struct-path-alias-bounds.rs))
                 let prog = self.prog;
                 let sd = &prog.structs[s as usize];
-                for (k, tr) in prog.adt_trait_bounds.get(&prog.base_of(s)).into_iter().flatten() {
-                    let Some(&a) = sd.args.get(*k) else { continue };
-                    let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit)
-                        || matches!(a, Ty::Struct(x) if prog.structs[x as usize].base.is_none() && prog.structs[x as usize].generics.is_empty());
-                    let unmet = if prog.tdb.user.contains(tr.as_str()) {
-                        prog.tdb.holds(prog, a, tr) == crate::traits::Ans::No
-                    } else {
-                        judged && !prog.implements(a, tr)
-                    };
-                    if unmet {
-                        return Err(self.at(path.pos, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", prog.tn(a))));
-                    }
+                if let Some(unmet) = self.unmet_bound_of(prog.base_of(s), &sd.args) {
+                    return Err(self.at(path.pos, unmet.message));
                 }
                 written = Some(sd.args.iter().map(|&a| Some(a)).collect());
                 Some(prog.base_of(s))
@@ -5796,8 +5803,8 @@ impl Cx<'_> {
         if let Some(sources) = sources.filter(|s| s.len() == args.len()) {
             self.bk.lit_fields = Some((addr, args.iter().map(|a| a.0).collect(), sources));
         }
-        if via_alias && let Some((a, tr)) = self.unmet_adt_bound(r.1, 0) {
-            return Err(self.at(path.pos, self.unmet_adt_message(a, &tr)));
+        if via_alias && let Some(unmet) = self.unmet_adt_bound(r.1, 0) {
+            return Err(self.at(path.pos, unmet.message));
         }
         if self.user_code && !self.prog.adt_signature_bounds.is_empty() {
             self.fn_items_for_adt_bounds(r.1, None, &args)?;
@@ -6144,16 +6151,15 @@ impl Cx<'_> {
                 let (marker, (_, field)) = projected.next().unwrap();
                 let field_call = n == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
                 let capture = if !field_call || consumes_receiver {
-                    prog.closure_capture_field(c, n, t, field, *by_move || consumes_receiver && field_call, self.edition())
-                        .map(|ty| (field.as_str(), ty))
+                    prog.closure_capture_place(c, n, t, field, *by_move || consumes_receiver && field_call, self.edition())
                 } else {
                     None
                 };
-                sol[first_marker + marker] = Some(if capture.is_some() { Ty::Bool } else { Ty::Unit });
-                if capture.is_some() {
-                    field_captures.push((i, field.as_str()));
+                sol[first_marker + marker] = Some(capture.map_or(Ty::Unit, |c| c.1));
+                if let Some((_, _, field)) = capture {
+                    field_captures.push((i, field));
                 }
-                capture
+                capture.map(|(ty, _, field)| (field, ty))
             } else {
                 None
             };
@@ -6203,14 +6209,8 @@ impl Cx<'_> {
             }
         }
         // (passed where a bound wants `Fn`: a closure that mutates what it captures is not one (E0594 / E0596))
-        if fn_only && self.bk.fnmut_exprs.contains(&(c as *const Expr as usize)) {
-            let Expr::Closure(_, _, _, body, csp) = c else { unreachable!() };
-            let (sp, msg) = match self.fn_mutation(body, &cd.captures) {
-                Some((sp, n, true)) => (sp, format!("cannot assign to `{n}`, as it is a captured variable in a `Fn` closure (E0594)")),
-                Some((sp, n, false)) => (sp, format!("cannot borrow `{n}` as mutable, as it is a captured variable in a `Fn` closure (E0596)")),
-                None => (*csp, "a closure that mutates what it captures is passed where `Fn` is expected (E0596)".to_string()),
-            };
-            return Err(self.at(sp, msg));
+        if fn_only {
+            self.fn_mutation_check(c, &cd.captures)?;
         }
         // (the body's tail where the result is `impl Fn()` / `impl FnMut()`: moving out what it captures by value is
         // E0507, at the move, as for an argument a bound wants that kind of)
@@ -6258,15 +6258,17 @@ impl Cx<'_> {
         // parameter's bound does not hold (`|&(), _|` for `F: for<'a> FnOnce(&'a (), NeedsBound<T>)` with `T = u32`):
         // E0277, as rustc's well-formedness check of the closure's signature. A bound under a binder is not checked
         // where the callee declares it, so it is here (wf/closure-wf.rs))
-        if self.user_code && !prog.adt_trait_bounds.is_empty() {
+        if self.user_code && !(prog.adt_trait_bounds.is_empty() && prog.adt_signature_bounds.is_empty()) {
             for (i, p) in inputs.iter().enumerate() {
                 let t = match (p.1.as_ref(), sig0.params.get(i + 1), hint.as_ref().and_then(|h| h.0.get(i))) {
                     (Some(_), Some(&at), _) => at,
                     (None, _, Some(&h)) => h,
                     _ => continue,
                 };
-                if let Some((a, tr)) = self.unmet_adt_bound(t, 0) {
-                    return Err(self.at(borrowck::pos(c), self.unmet_adt_message(a, &tr)));
+                // (in terms of the parent's parameters: what the parent's instance gives them)
+                let t = if prog.has_param(t) { prog.partial_subst(t, &sol) } else { t };
+                if let Some(unmet) = self.unmet_adt_bound(t, 0) {
+                    return Err(self.at(borrowck::pos(c), unmet.message));
                 }
             }
         }
@@ -7076,7 +7078,7 @@ impl Cx<'_> {
                 _ => *csp,
             };
             if !self.bk.clo_at.iter().any(|x| x.0 == st) {
-                self.bk.clo_at.push((st, at));
+                self.bk.clo_at.push((st, at, branch_pos(cbody)));
             }
         }
         // (a closure that moves what it captures out of itself is `FnOnce`)
@@ -7761,7 +7763,7 @@ impl Cx<'_> {
         let callable = crate::ast_summary::parse_fn_bound(tr);
         if self.user_code && let Some((want, _, _)) = &callable
             && matches!(want.as_str(), "Fn" | "FnMut")
-            && let Some((_, at)) = self.bk.clo_at.iter().find(|c| c.0 == t)
+            && let Some((_, at, _)) = self.bk.clo_at.iter().find(|c| c.0 == t)
         {
             let actual = if self.bk.fnonce.contains(&t) { Some("FnOnce") }
                 else if want == "Fn" && self.bk.fnmut.contains(&t) { Some("FnMut") }
@@ -12246,6 +12248,17 @@ impl Cx<'_> {
         {
             return self.expr_with_fixed_type(x, ty);
         }
+        // (`<Arc<str> as From<Cow<str>>>::from(x)`, what `U::from(x)` with `U: From<T>` becomes: `Arc::from(x)`)
+        if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "From" && method.name == "from" && method.args.is_empty()
+            && !self.prog.tdb.user.contains("From")
+            && let Some(source) = self.peek(x)
+            && let Ok(target) = self.parse_ty(q)
+            && let Some(result) = self.path_from_as_std(p, x, source, Some(target), expected)
+        {
+            return result;
+        }
         // (`<u16 as From<u8>>::from(x)`, what `T::from(byte)` with `T: From<u8>` becomes for T = u16 (cmov's
         // word_to_slice): std's widening conversion, a cast, also where the program names NonZero and the prelude's
         // `impl From<NonZero<u16>> for u16` would answer the path, the trait's argument aside. A narrowing one is E0277)
@@ -12296,7 +12309,11 @@ impl Cx<'_> {
             let owner = crate::parse::Ty::Path(None, crate::parse::Path {
                 segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos,
             });
-            if self.parse_ty(&owner).ok() == Some(ty) {
+            let written = self.parse_ty(&owner).ok();
+            if let Some(result) = self.path_from_as_std(p, x, ty, written, expected) {
+                return result;
+            }
+            if written == Some(ty) {
                 if !self.prog.trait_import_scopes.is_empty() && (ty.is_int() || ty.is_float()) {
                     self.check_numeric_from_path(p)?;
                 }
@@ -13770,6 +13787,10 @@ impl Cx<'_> {
             }
             _ => None,
         });
+        // (`Vec::<W<N>>::new()` of a `struct W<T: Tr>` without `N: Tr`)
+        if self.user_code && self.inline_depth == 0 && let Some(unmet) = seg_self.and_then(|t| self.unmet_adt_bound(t, 0)) {
+            return err(expr_start(func), unmet.message);
+        }
         if let (Some(st), Expr::Path(None, _)) = (seg_self, &**func) {
             if one_for(st) {
                 self.keep_overload.set(Some(id));

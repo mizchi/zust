@@ -23,6 +23,8 @@ pub use const_drop::{CONST_CHECK_LINE, type_always_drops};
 pub mod regionck;
 pub mod clif;
 pub use crate::lit;
+mod adt_bounds;
+pub use adt_bounds::adt_bound_unmet;
 mod p1_expr;
 mod p2_call;
 mod p3_ops;
@@ -1455,7 +1457,7 @@ fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> O
 
 /// Iterator's items, stable or not (an unstable one is rustc's E0658, not E0599), and IntoIterator's of std's blanket
 /// impl for every iterator
-const ITERATOR_ITEMS: &[&str] = &[
+pub(crate) const ITERATOR_ITEMS: &[&str] = &[
     "Item", "next", "next_chunk", "size_hint", "count", "last", "advance_by", "nth", "step_by", "chain", "zip",
     "intersperse", "intersperse_with", "map", "for_each", "filter", "filter_map", "enumerate", "peekable", "skip_while",
     "take_while", "map_while", "skip", "take", "scan", "flat_map", "flatten", "map_windows", "fuse", "inspect", "by_ref",
@@ -7096,8 +7098,8 @@ impl Cx<'_> {
                         // (`let _: T;`: T must name a type (a well-formed one); nothing else happens)
                         if let Some(t) = ann_ty {
                             let a = self.parse_let_ty(t, st)?;
-                            if self.user_code && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                                return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
+                            if self.user_code && let Some(unmet) = self.unmet_adt_bound(a, 0) {
+                                return Err(self.at(*let_at, unmet.message));
                             }
                             self.rg_let_uninit(None, t, *let_at);
                         }
@@ -7137,8 +7139,8 @@ impl Cx<'_> {
                     };
                     // (a written type that names a struct of the program's whose parameter's bound does not hold, as of a
                     // named binding: `let _: AssertSync<Foo> = ..;` (E0277))
-                    if self.user_code && let Some(a) = ann && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                        return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
+                    if self.user_code && let Some(a) = ann && let Some(unmet) = self.unmet_adt_bound(a, 0) {
+                        return Err(self.at(*let_at, unmet.message));
                     }
                     if let Some(Ty::Struct(sid)) = ann && self.prog.is_prelude_rc(self.prog.base_of(sid)) {
                         self.hint_unsized_callback(init, Ty::Struct(sid));
@@ -7345,8 +7347,8 @@ impl Cx<'_> {
                             // (a written type that names a struct of the program's whose parameter's bound does not
                             // hold: `let baz: Foo<usize>` with `struct Foo<T: Trait>` (E0277))
                             if self.user_code {
-                                if let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
-                                    return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
+                                if let Some(unmet) = self.unmet_adt_bound(a, 0) {
+                                    return Err(self.at(*let_at, unmet.message));
                                 }
                             }
                             match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
@@ -9586,7 +9588,12 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
     let into_bound = || rs.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
         bound.split_once('<').is_some_and(|(name, _)| name.trim().rsplit("::").next() == Some("Into"))
     });
-    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() && !fmt_bound() && !into_bound() {
+    // (or an IntoIterator bound before edition 2021: `i.into_iter()` of an `i: I` that is an array is by value, that of
+    // an array itself is its slice's)
+    let iter_bound = || prog.edition_of_fn(root) < 2021 && prog.struct_index.contains_key("__ArrayIntoIter") && rs.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
+        bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next() == Some("IntoIterator")
+    });
+    if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() && !fmt_bound() && !into_bound() && !iter_bound() {
         return vec![];
     }
     let mut out = vec![];

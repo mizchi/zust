@@ -1,0 +1,35 @@
+drop 1
+eat 1
+drop 2
+whole 31
+drop 3
+run 11
+drop 4
+go 21
+copied 5 5
+whole 6
+drop 6
+field 1
+drop 7
+inner 7
+other 1 9
+drop 10
+drop 11
+loop 21
+of field 12
+drop 12
+drop 13
+captured 16
+drop 16
+inner 1 17
+drop 18
+drop 19
+rest 19
+some 20
+drop 20
+seen 21
+seen 22
+drop 21
+drop 22
+drop 15
+drop 8

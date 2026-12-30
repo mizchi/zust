@@ -155,6 +155,12 @@ impl Cx<'_> {
         let pair_refs = matches!(bname.as_str(), "HashMap" | "BTreeMap") && matches!(item, Some(Ty::Struct(pair))
             if self.prog.is_tuple(pair) && matches!(self.prog.structs[pair as usize].args.as_slice(), [Ty::Ref(false, k), Ty::Ref(false, v)]
                 if self.prog.structs[sid as usize].args.get(..2) == Some(&[**k, **v][..])));
+        // (`v.extend(&[a])` of a `Vec<T>` whose T is not Copy, `s.extend([1])` of a String)
+        if self.user_code && let Some(item) = item && !has_hole(self.prog, item) && !has_hole(self.prog, rt)
+            && let Some(message) = self.unmet_item_goal(rt, "Extend", item)
+        {
+            return err(expr_start(arg), message);
+        }
         self.bind("__exr_ext".into(), t, v);
         self.bk_def_named("__exr_ext", &srcs, iter_e.unwrap_or(arg));
         // Keep the iterator alive through the call. As in a for loop,
@@ -585,8 +591,12 @@ impl Cx<'_> {
         let derived_first = receiver_ty.is_some_and(|ty| self.prog.derived_clone_first(ty));
         // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
         // Clone`: the value's clone, a `P<T>`, below)
-        let by_where = matches!(receiver_ty, Some(Ty::Ref(false, i @ Ty::Struct(_))) if self.prog.where_clone(self.root, *i));
+        let by_where = matches!(receiver_ty, Some(Ty::Ref(false, i)) if !matches!(i, Ty::Ref(..)) && self.prog.where_clone(self.root, *i));
         if let Some(pt) = receiver_ty.filter(|_| !by_where) {
+            // (std's `Vec<N>`, `[N; 2]`, `Ref<N>`: with no Clone, nor any type it derefs to)
+            if self.user_code && self.explicit_trait.is_none() && let Some(message) = self.std_method_missing(pt, "clone", "Clone") {
+                return err(span.at, message);
+            }
             if self.explicit_trait.is_none() && self.prog.struct_index.contains_key("ManuallyDrop") {
                 let declared = self.gen_ty(receiver, 0).map(|ty| (self.root, ty));
                 if let Some(want) = self.prog.manually_drop_ref_clone(pt, declared) {
@@ -785,6 +795,80 @@ impl Cx<'_> {
         self.prog.surely_not_clone(t, depth)
     }
 
+    /// rustc's E0599 for a call of the method of std's plain trait tr (`v.cmp(&w)`, `o.to_string()`, `v.clone()`) on a
+    /// value of a generic type of std's, an array, a slice or a Box, or a reference to one, when neither the type nor any
+    /// that its derefs reach has the trait, nor is an Iterator with a method of the name (`Vec<N>`, `Box<[N]>`,
+    /// `MutexGuard<N>` of an N without it). None where one may have it, or a trait of the program's has a method of the
+    /// name
+    pub(crate) fn std_method_missing(&self, t: Ty, method: &str, tr: &str) -> Option<String> {
+        let prog = self.prog;
+        let of_std = |sid: u32| prog.is_tuple(sid) || prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&item| item >= prog.prelude_from);
+        match self.strip_refs(t) {
+            Ty::Array(..) | Ty::Slice(_) | Ty::Box(_) => {}
+            Ty::Struct(sid) if !prog.structs[sid as usize].args.is_empty() && of_std(sid) => {}
+            _ => return None,
+        }
+        if prog.user_traits.contains(tr) {
+            return None;
+        }
+        let lacks = |t: Ty, tr: &str| {
+            if prog.names_placeholder(t, 0) { prog.tdb.caller_lacks(prog, t, tr, "", None, &[], &[]).is_some() } else { prog.std_bound_fails(t, tr, &|_| None).is_some() }
+        };
+        let copies = matches!(method, "clone" | "to_owned");
+        let iterates = |t: Ty| matches!(method, "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "partial_cmp" | "cmp" | "max" | "min") && !lacks(t, "Iterator");
+        let mut step = t;
+        for _ in 0..16 {
+            let missing = match step {
+                // (a shared reference's own clone; the other traits are the target's)
+                Ty::Ref(mutable, _) if copies => mutable,
+                Ty::Ref(..) => true,
+                Ty::Str => method == "clone",
+                Ty::Slice(item) if method == "to_owned" => lacks(*item, "Clone"),
+                Ty::Slice(item) => matches!(tr, "Clone" | "ToString") || lacks(*item, tr),
+                Ty::Dyn(..) => false,
+                // (a float's own)
+                Ty::F32 | Ty::F64 if matches!(method, "max" | "min" | "clamp") => false,
+                Ty::Struct(sid) if !of_std(sid) && self.called_method(sid, method).is_some() => false,
+                _ if method == "to_owned" && !prog.is_placeholder_ty(step) => lacks(step, "Clone"),
+                _ => lacks(step, tr) && !iterates(step),
+            };
+            if !missing {
+                return None;
+            }
+            let Some(next) = prog.probe_step(step) else {
+                if super::p2_call::user_trait_method(self, method) || matches!(tr, "PartialEq" | "PartialOrd") && prog.compares_with_others() {
+                    return None;
+                }
+                let compared = if matches!(tr, "PartialEq" | "PartialOrd" | "Ord") { self.unmet_cmp_method(t, method, tr) } else { None };
+                return compared.or_else(|| Some(self.method_bounds_unmet(t, method)));
+            };
+            step = next;
+        }
+        None
+    }
+
+    /// rustc's E0599 for the method of a trait of std's that a value of type t lacks
+    fn method_bounds_unmet(&self, t: Ty, method: &str) -> String {
+        let prog = self.prog;
+        let code = if prog.names_placeholder(t, 0) { super::RIGID_METHOD_BOUND } else { "(E0599)" };
+        let shown = crate::traits::display_ty(prog, t);
+        let what = match t {
+            Ty::Ref(true, _) => "mutable reference",
+            Ty::Ref(..) => "reference",
+            Ty::Array(..) => "array",
+            Ty::Slice(_) => "slice",
+            Ty::Struct(sid) if prog.is_tuple(sid) => "tuple",
+            Ty::Struct(sid) if prog.structs[prog.base_of(sid) as usize].is_enum => "enum",
+            _ => "struct",
+        };
+        // (std's `impl<T: Display + ?Sized> Display for Ref<'_, T>` and the like are there, their bounds are not met)
+        let nested = |sid: u32| matches!(self.std_struct_name(sid), "Pin" | "Cow" | "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard");
+        if method == "to_string" && !matches!(t, Ty::Ref(..)) && !matches!(t, Ty::Struct(sid) if nested(sid)) {
+            return format!("`{shown}` doesn't implement `std::fmt::Display` {code}");
+        }
+        format!("the method `{method}` exists for {what} `{shown}`, but its trait bounds were not satisfied {code}")
+    }
+
     /// The body of `__exr_clone::<T>(x: &T) -> T`
     pub(crate) fn clone_glue_body(&mut self, sig: &FnSig) -> R<()> {
         let entry = self.b.create_block();
@@ -882,6 +966,25 @@ impl Cx<'_> {
                 let sd = &self.prog.structs[sid as usize];
                 if !sd.is_enum {
                     let fields = sd.fields.clone();
+                    // (std's `impl<T: Clone> Clone for vec::IntoIter<T>`: the elements not taken yet, as a Vec of them)
+                    if let [(_, vec @ Ty::Struct(vs), vec_at), (_, Ty::Usize, taken_at)] = *fields.as_slice()
+                        && self.std_struct_name(sid) == "IntoIter" && let Some((data_at, len_at, element)) = self.vec_fields(vs)
+                    {
+                        let left = self.temp(vec);
+                        let (from, to) = (self.addr_plus(src, vec_at as i32), self.addr_plus(dst, vec_at as i32));
+                        self.copy(left, from, vec);
+                        let taken = self.load_pointer_word(src, taken_at as i32);
+                        let size = self.prog.size_align(element).0;
+                        let skipped = self.b.ins().imul_imm_s(taken, size as i64);
+                        let (data, len) = (self.load_pointer_word(left, data_at as i32), self.load_pointer_word(left, len_at as i32));
+                        let (data, len) = (self.b.ins().iadd(data, skipped), self.b.ins().isub(len, taken));
+                        self.b.ins().store(mf(), data, left, data_at as i32);
+                        self.b.ins().store(mf(), len, left, len_at as i32);
+                        self.clone_into(left, to, vec)?;
+                        let none = self.b.ins().iconst(PTR, 0);
+                        self.b.ins().store(mf(), none, dst, taken_at as i32);
+                        return Ok(());
+                    }
                     self.clone_fields(src, dst, fields)?;
                     return Ok(());
                 }
@@ -1120,8 +1223,19 @@ impl Cx<'_> {
         // (but not an impl for another instance of X: in bstr's `impl Default for Box<BStr>`, `Box::default()` where a
         // `Box<[u8]>` is expected is std's)
         let written = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+        // (nor std's impl for another form of its Cow: `impl Default for Cow<[T]>` where a `Cow<str>` is expected)
         let other_instance = |prog: &crate::program::Program, id: u32| {
             prog.sigs[id as usize].self_ty.is_some_and(|own| {
+                if matches!(own, Ty::Struct(sid) if prog.specialized_cow_variant(sid, written).is_some()) {
+                    return true;
+                }
+                // (nor that for `Rc<T>` where an `Rc<[u8]>` or an `Rc<str>` is, which have impls of their own)
+                if let (Ty::Struct(o), Some(Ty::Struct(w))) = (own, written)
+                    && prog.is_prelude_rc(prog.base_of(o)) && prog.base_of(o) == prog.base_of(w)
+                    && matches!(prog.structs[w as usize].args.as_slice(), [Ty::Str | Ty::Slice(_)])
+                {
+                    return true;
+                }
                 !prog.has_param(own) && written.is_some_and(|w| w != own && !prog.has_param(w) && !has_hole(prog, w) && match (w, own) {
                     (Ty::Box(_), Ty::Box(_)) => true,
                     (Ty::Struct(a), Ty::Struct(b)) => prog.base_of(a) == prog.base_of(b),
@@ -1268,7 +1382,50 @@ impl Cx<'_> {
             };
             return Err(self.at(path.pos, message));
         }
+        // (one of a type parameter or of std's whose arguments lack it: `<T>::default()` / `Box::<T>::default()` name an
+        // item that is not there (E0599), `<T as Default>::default()` asks the impl (E0277))
+        let named = if qself.is_some() { path.segs.len() == 1 } else { path.segs.len() == 2 && path.segs[0].name != "Default" };
+        if self.user_code && let Some(message) = self.default_unmet(t, named) {
+            return Err(self.at(path.pos, message));
+        }
         self.call_named("__exr_default", vec![t], &[], SP).map(Some)
+    }
+
+    /// std_method_missing of an iterator's method called on a range whose ends are of a type that is no `Step`
+    pub(crate) fn range_not_iterator(&self, t: Ty, method: &str) -> Option<String> {
+        let Ty::Struct(sid) = self.strip_refs(t) else { return None };
+        let &[end] = self.prog.structs[sid as usize].args.as_slice() else { return None };
+        // (`(0..3).cloned()`, whose items inference takes for references: ref_item_mismatch's error)
+        let of_refs = matches!(end, Ty::Ref(..)) && matches!(method, "cloned" | "copied");
+        if end.is_int() || of_refs || !matches!(self.std_struct_name(sid), "Range" | "RangeInclusive" | "RangeFrom") {
+            return None;
+        }
+        let tr = if method == "len" { "ExactSizeIterator" } else if super::ITERATOR_ITEMS.contains(&method) { "Iterator" } else { return None };
+        // (the range's own `eq`)
+        if super::p2_call::std_plain_trait(method, 1).is_some() { None } else { self.std_method_missing(t, method, tr) }
+    }
+
+    /// The error of a `default()` of t that no impl of std's Default and no where clause gives
+    #[cold]
+    #[inline(never)]
+    fn default_unmet(&self, t: Ty, named: bool) -> Option<String> {
+        let prog = self.prog;
+        if prog.user_traits.contains("Default") || named && super::p2_call::user_trait_method(self, "default") {
+            return None;
+        }
+        let rigid = prog.names_placeholder(t, 0);
+        let unmet = if rigid {
+            prog.tdb.caller_lacks(prog, t, "Default", "", None, &[], &[])?
+        } else {
+            let failed = prog.std_bound_fails(t, "Default", &|_| None)?;
+            format!("the trait bound `{}: {failed}` is not satisfied {}", crate::traits::display_ty(prog, t), crate::traits::SOLVED_NO)
+        };
+        Some(if named {
+            let code = if rigid { super::RIGID_METHOD_BOUND } else { "(E0599)" };
+            format!("the associated function or constant `default` exists for `{}`, but its trait bounds were not satisfied {code}", crate::traits::display_ty(prog, t))
+        } else {
+            unmet
+        })
     }
 
     /// The body of `__exr_default::<T>() -> T`

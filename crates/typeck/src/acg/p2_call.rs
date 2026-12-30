@@ -77,8 +77,22 @@ fn scalar_cmp_operator(cx: &Cx, t: Ty, method: &str) -> Option<&'static str> {
     (scalar && !user_trait_method(cx, method)).then_some(op)
 }
 
+/// The plain trait of std's that a method of the name with n arguments is of, one that std implements for its generic
+/// types by their arguments (`clone` is clone_call's)
+pub(crate) fn std_plain_trait(method: &str, n: usize) -> Option<&'static str> {
+    Some(match (method, n) {
+        ("eq" | "ne", 1) => "PartialEq",
+        ("partial_cmp" | "lt" | "le" | "gt" | "ge", 1) => "PartialOrd",
+        ("cmp" | "max" | "min", 1) | ("clamp", 2) => "Ord",
+        ("hash", 1) => "Hash",
+        ("to_string", 0) => "ToString",
+        ("to_owned", 0) => "ToOwned",
+        _ => return None,
+    })
+}
+
 /// Whether a trait of the program's declares or implements a method of the name
-fn user_trait_method(cx: &Cx, method: &str) -> bool {
+pub(crate) fn user_trait_method(cx: &Cx, method: &str) -> bool {
     cx.prog.fns_named(method).into_iter().flatten().any(|&id| {
         cx.prog.sigs[id as usize].trait_of.as_deref().or(cx.prog.sigs[id as usize].impl_trait.as_deref()).is_some_and(|tr| {
             let tr = tr.split('<').next().unwrap_or(tr).trim();
@@ -3476,6 +3490,14 @@ impl Cx<'_> {
                 self.explicit_trait = Some((method.clone(), call.tr));
             }
         }
+        // (`v.cmp(&w)`, `o.to_string()` of a type of std's whose arguments lack the trait of the method)
+        if self.user_code && gargs.is_empty() && self.explicit_trait.is_none()
+            && let Some(tr) = std_plain_trait(method, margs.len())
+            && let Some(t) = self.peek(recv)
+            && let Some(message) = self.std_method_missing(t, method, tr)
+        {
+            return err(msp.at, message);
+        }
         // Box<MaybeUninit<T>>::assume_init consumes the box itself,
         // before deref can reach MaybeUninit<T>::assume_init.
         if method == "assume_init" && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()
@@ -3965,6 +3987,12 @@ impl Cx<'_> {
             && let Some(bad) = self.prog.not_unpin(target, 0)
         {
             return err(msp.at, format!("`{}` cannot be unpinned (E0277)", self.prog.tn(bad)));
+        }
+        // (`r.map(f)`, `r.len()` of a `Range<T>`: an iterator for the types that count, `T: Step`, only)
+        if self.user_code && self.explicit_trait.is_none() && let Some(t) = receiver_type
+            && let Some(message) = self.range_not_iterator(t, method)
+        {
+            return err(msp.at, message);
         }
         if let Some(Ty::Struct(sid)) = receiver_type {
             // The Pin itself is the receiver of an inherent method with
@@ -4835,6 +4863,12 @@ impl Cx<'_> {
             // `deref_mut`): a method that takes self by value moves out of a reference, an error (E0507) as through
             // any reference)
             if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
+                // (`x.borrow().clone()` of a `RefCell<T>` where T has no Clone, nor has a guard: not the clone of a `&T`)
+                if method == "clone" && margs.is_empty() && self.user_code && self.explicit_trait.is_none()
+                    && let Some(message) = receiver_type.and_then(|t| self.std_method_missing(t, "clone", "Clone"))
+                {
+                    return err(msp.at, message);
+                }
                 let mutable = deref_mut && self.takes_mut_through(target, method);
                 let deref = Box::new(Expr::Unary("*".into(), recv.clone(), msp));
                 let direct = self.bk.direct.len();
@@ -5008,6 +5042,30 @@ impl Cx<'_> {
             if ty.is_some_and(|ty| self.prog.is_dyn_iterator_wrapper(ty)) && self.explicit_trait.is_none() {
                 return self.expr(recv, expected);
             }
+            // (a box of an iterator is one, and a value of the program's of which only the reference is an IntoIterator is
+            // borrowed out of its box)
+            if let Some(Ty::Box(inner @ Ty::Struct(sid))) = ty && self.explicit_trait.is_none()
+                && self.prog.std_method(*sid, "into_iter").is_none() && !self.prog.inherent_into_iter(*sid, None)
+            {
+                if self.prog.std_method(*sid, "next").is_some() {
+                    return self.expr(recv, expected);
+                }
+                let borrowed = Ty::Ref(false, intern(*inner));
+                if self.prog.trait_fn_for("IntoIterator", "into_iter", borrowed).is_some() {
+                    let value = Expr::Unary("*".into(), recv.clone(), Default::default());
+                    let next: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(Expr::Ref(false, Box::new(value)))), method.clone(), vec![], vec![], msp));
+                    if let Expr::MethodCall(r, ..) = next
+                        && let Expr::Ref(_, value) = strip_paren(r)
+                        && let Expr::Unary(_, copied, _) = &**value
+                    {
+                        self.copy_lets(recv, copied);
+                        self.lets.insert(&**value as *const Expr as usize, *inner);
+                        self.lets.insert(&**r as *const Expr as usize, borrowed);
+                        self.lets.insert(strip_paren(r) as *const Expr as usize, borrowed);
+                    }
+                    return self.expr(next, expected);
+                }
+            }
             // Resolve I: IntoIterator on the generic receiver before
             // applying the edition fallback for a concrete array or box.
             let via_bound = matches!(ty, Some(Ty::Array(..) | Ty::Box(Ty::Slice(_))))
@@ -5075,6 +5133,9 @@ impl Cx<'_> {
             let mut callee = crate::acg::path_of("__exr_box_slice_into_vec");
             callee.pos = msp.at;
             let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, callee)), vec![(**recv).clone()]));
+            if let Expr::Call(_, copies) = call {
+                self.copy_lets(recv, &copies[0]);
+            }
             return self.expr(call, expected);
         }
         if let Some(boxed @ Ty::Box(Ty::Slice(el))) = box_receiver {
@@ -5098,6 +5159,10 @@ impl Cx<'_> {
                     self.lets.insert(&**r as *const Expr as usize, rt);
                     if let Expr::Paren(i) = &**r {
                         self.lets.insert(&**i as *const Expr as usize, rt);
+                        // (and what inference knows of the box's own expression, `t.into().iter()` of a `T: Into<Box<[u8]>>`)
+                        if let (Expr::Ref(_, place), false) = (&**i, is_place_expr(recv)) && let Expr::Unary(_, copy, _) = &**place {
+                            self.copy_lets(recv, copy);
+                        }
                     }
                 }
                 return self.expr(ne, expected);
@@ -5218,9 +5283,17 @@ impl Cx<'_> {
                 return self.expr(ne, expected);
             }
         }
+        // (`cow.into()` as an `Arc<str>`, `(1, 2).into()` as a `[u8; 2]`: std's conversions by the types' own methods)
+        if method == "into" && margs.is_empty() && let Some(target) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(source) = self.peek(recv)
+            && let Some(result) = self.into_as_std(recv, source, target)
+        {
+            return result;
+        }
         // `let b: Box<_> = 22.into();` (`From<T> for Box<T>`): `Box::new(22)`
         // (the target annotated, or inferred from a later use: `let b = v.into(); consume(b)`)
-        let into_box = if method == "into" && margs.is_empty() { expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()).filter(|t| matches!(t, Ty::Box(_))) } else { None };
+        // (not the slice that `f(&b.into())` or `b.into().iter()` borrows: the box it is of, by inference)
+        let into_box = if method == "into" && margs.is_empty() { expected.filter(|t| !t.is_unsized() && !matches!(t, Ty::Ref(..))).or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()).filter(|t| matches!(t, Ty::Box(_))) } else { None };
         if let Some(target) = into_box {
             let rt = self.peek(recv);
             // (a Vec into a `Box<[T]>`, a String into a `Box<str>`: std's From impls, the same allocation)
@@ -5281,12 +5354,21 @@ impl Cx<'_> {
             }
             // (the value the box holds, whatever tells the target: `x.into().0` of `x: impl Into<Box<S>>`)
             let held = std_into && matches!(target, Ty::Box(inner) if rt == Some(*inner));
-            if (held || expected.is_some() && rt.is_none_or(|t| !matches!(t, Ty::Box(_) | Ty::Ref(..) | Ty::Str | Ty::Slice(_))))
+            // (an array into the `Box<[T]>` that a bound alone tells, `t.into().len()` of a `T: Into<Box<[u8]>>`)
+            let list = std_into && expected != Some(target) && matches!((target, rt), (Ty::Box(Ty::Slice(a)), Some(Ty::Array(b, _))) if *a == b);
+            if (held || list || expected.is_some() && rt.is_none_or(|t| !matches!(t, Ty::Box(_) | Ty::Ref(..) | Ty::Str | Ty::Slice(_))))
                 && !matches!(rt, Some(Ty::Struct(sid)) if self.called_method(sid, "into").is_some())
             {
                 let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
                 let bn = crate::parse::Path { call_origin: None, global: false, segs: vec![seg("Box"), seg("new")], pos: Default::default() };
                 let c = Expr::Call(Box::new(Expr::Path(None, bn)), vec![(**recv).clone()]);
+                if list {
+                    use crate::parse::Ty as Written;
+                    let boxed = crate::parse::Seg { args: vec![GArg::Ty(Written::Slice(Box::new(Written::Infer)))], ..seg("Box") };
+                    let boxed = crate::parse::Path { call_origin: None, global: false, segs: vec![boxed], pos: Default::default() };
+                    let c = self.keep_expr(paren(Expr::Cast(Box::new(c), Box::new(Written::Path(None, boxed)))));
+                    return self.expr(c, Some(target));
+                }
                 let c = self.keep_expr(c);
                 // (an array literal into a `Box<[u8]>`: the box of a `[u8; N]`, unsized where it is taken. Its literals
                 // are u8s, which inference, not knowing the `into`, made i32s)
@@ -10297,7 +10379,59 @@ impl Cx<'_> {
             };
             return Err(self.at(value_pos(c), format!("`{}` cannot be sent between threads safely", self.prog.tn(bad.unwrap_or(t)))));
         }
-        Ok(())
+        match self.param_not_send(t) {
+            Some(message) => Err(self.at(value_pos(c), message)),
+            None => Ok(()),
+        }
+    }
+
+    /// The error of a closure written for a type parameter bounded by Send or Sync that lacks it by a variable it captures,
+    /// of a type made of the generic fn's type parameters, as its body uses the variable: a `&T` where it only reads it
+    /// (T Sync), the whole of it where it names none of its parts. (What the closure's type alone tells is caller_lacks')
+    #[cold]
+    #[inline(never)]
+    fn capture_lacks_auto(&self, sig: &FnSig, args: &[Ty], expressions: &[&Expr]) -> Option<(Sp, String)> {
+        let prog = self.prog;
+        let asks = |bounds: &[String]| ["Send", "Sync"].into_iter().find(|tr| bounds.iter().any(|b| b == tr) && !prog.user_traits.contains(*tr));
+        let mut closures = expressions.iter().map(|e| strip_paren(e)).filter(|e| matches!(e, Expr::Closure(..)));
+        let (closure, None) = (closures.next()?, closures.next()) else { return None };
+        let (sid, asked) = sig.generics.iter().zip(args).find_map(|((_, bounds), &t)| match t {
+            Ty::Struct(sid) if prog.is_closure(prog.base_of(sid)) => asks(bounds).map(|tr| (sid, tr)),
+            _ => None,
+        })?;
+        let def = prog.closures.get(prog.closure_of_struct.get(&prog.base_of(sid))?)?;
+        prog.structs[sid as usize].fields.iter().zip(&def.captures).enumerate().find_map(|(i, (field, name))| {
+            let by_ref = prog.ref_capture(sid, i);
+            let t = match field.1 {
+                Ty::Ptr(_, inner) if by_ref.is_some() => *inner,
+                t => t,
+            };
+            if !prog.names_placeholder(t, 0) || prog.has_places(t) && !crate::ast_closure::captures_whole(closure, name) {
+                return None;
+            }
+            let shares = |copy| crate::ast_closure::only_shares_capture(closure, name, copy, &|method| self.method_reads(t, method));
+            let tr = match by_ref {
+                _ if asked == "Sync" => "Sync",
+                Some(true) => "Send",
+                Some(false) => shares(prog.implements(t, "Copy")).then_some("Sync")?,
+                None if def.by_move || prog.surely_moves(t) => "Send",
+                // (a Copy value that the body uses is borrowed)
+                None => (!matches!(t, Ty::Ref(..)) && prog.implements(t, "Copy") && shares(true)).then_some("Sync")?,
+            };
+            Some((closure_at(closure), prog.tdb.caller_lacks(prog, t, tr, "", None, &[], &[])?))
+        })
+    }
+
+    /// Whether the method a call on a value of type t finds is t's own and takes `&self`
+    fn method_reads(&self, t: Ty, method: &str) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        self.called_method(sid, method).or_else(|| self.placeholder_method(sid, method))
+            .is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(false, _))))
+    }
+
+    /// The error of a type made of the generic fn's type parameters whose bounds do not give Send
+    fn param_not_send(&self, t: Ty) -> Option<String> {
+        (self.prog.names_placeholder(t, 0)).then(|| self.prog.tdb.caller_lacks(self.prog, t, "Send", "", None, &[], &[])).flatten()
     }
 
     /// A closure written in a spawn call: its free variables, before the call is evaluated (one given as a value is
@@ -10310,6 +10444,9 @@ impl Cx<'_> {
             let Some((_, t)) = self.lookup(&n) else { continue };
             if not_send(self.prog, t) {
                 return Err(self.at(*cpos, format!("`{}` cannot be sent between threads safely", self.prog.tn(t))));
+            }
+            if let Some(message) = self.param_not_send(t) {
+                return Err(self.at(*cpos, message));
             }
             if !*mv
                 && !crate::ast_closure::moves_capture_by(strip_paren(c), std::slice::from_ref(&n), &|p, _| borrowck::pat_moves(self.prog, p, t, 0))
@@ -13501,7 +13638,14 @@ impl Cx<'_> {
                 let ty = match a {
                     // (`f::<true>()`: a bool const argument, which the parser reads as a type path)
                     GArg::Ty(t) if crate::ast_types::bool_arg(t).is_some() => self.resolve_body_ty(&crate::ast_types::bool_arg(t).unwrap()).or_else(|er| err(SP, er))?,
-                    GArg::Ty(t) => self.parse_ty(t)?,
+                    GArg::Ty(t) => {
+                        let t = self.parse_ty(t)?;
+                        // (`size_of::<W<N>>()` of a `struct W<T: Tr>` without `N: Tr`)
+                        if self.user_code && self.inline_depth == 0 && let Some(unmet) = self.unmet_adt_bound(t, 0) {
+                            return err(SP, unmet.message);
+                        }
+                        t
+                    }
                     // `f::<3>()`: const ジェネリクスの引数
                     GArg::Const(e) => {
                         let declared = sig.generics.get(first + i).map(|(_, bounds)| {
@@ -15219,7 +15363,10 @@ impl Cx<'_> {
                     let item = self.prog.assoc_of_trait(gt, "Item", "Iterator").unwrap_or(item);
                     if !matches!(item, Ty::Ref(..)) && !self.prog.has_param(item) && !has_hole(self.prog, item) {
                         let (x, i) = (self.prog.tn(gt), self.prog.tn(item));
-                        return Some(format!("expected `{x}` to be an iterator that yields `&_`, but it yields `{i}` (E0271)"));
+                        // (a type parameter is no reference, whatever it is; a projection may be one)
+                        let rigid = self.prog.is_placeholder_ty(item) && !i.contains("::") && !i.contains(" as ");
+                        let code = if rigid { crate::traits::SOLVED_NO.replace("E0277", "E0271") } else { "(E0271)".to_string() };
+                        return Some(format!("expected `{x}` to be an iterator that yields `&_`, but it yields `{i}` {code}"));
                     }
                 }
             }
@@ -16247,11 +16394,17 @@ impl Cx<'_> {
         // (std's Iterator::max / min / cmp of an item, and its collect into a set, a map or a heap of a key, that surely
         // lacks Ord / Eq / Hash: unmet_item_bound)
         if self.user_code && sig.trait_of.as_deref() == Some("Iterator")
-            && matches!(self.prog.names[id as usize].path_tail(), Some("max" | "min" | "cmp" | "collect"))
+            && matches!(self.prog.names[id as usize].path_tail(), Some("max" | "min" | "cmp" | "collect" | "sum" | "product" | "unzip"))
             && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from)
             && let Some(e) = self.unmet_item_bound(id, &sig, &args)
         {
             return err(span, e);
+        }
+        // (a closure given for an `F: Send`, by how its body uses what it captures, `run(|| show(&a))`: a `&T`, T Sync)
+        if self.user_code && self.env_rigid && let Some((expressions, ..)) = expressions
+            && let Some((at, message)) = self.capture_lacks_auto(&sig, &args, expressions)
+        {
+            return Err(self.at(at, message));
         }
         let mut g = self.insts.lock().unwrap();
         // The placeholder check can prove a mutable reference lacks Copy or
@@ -17425,6 +17578,20 @@ impl Cx<'_> {
     fn from_takes(&self, c: u32, source: Ty) -> bool {
         let sig = &self.prog.sigs[c as usize];
         sig.params.len() == 1 && self.prog.match_ty(sig.params[0], source, &mut vec![None; sig.generics.len()])
+    }
+
+    /// `recv.into()` by `std_conversion`, unless a trait of the program's has an `into`
+    fn into_as_std(&mut self, recv: &Expr, source: Ty, target: Ty) -> Option<R<V>> {
+        if !self.may_convert_as_std(source) {
+            return None;
+        }
+        // (`Scramble::into(v)`: that trait's)
+        let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr) == "Into");
+        if named == Some(false) || self.prog.tdb.user.contains("From") || self.prog.tdb.user.contains("Into") || user_trait_method(self, "into") {
+            return None;
+        }
+        let ne = self.std_conversion(recv, source, target)?;
+        Some(self.expr(ne, Some(target)))
     }
 
     /// Whether the program's own `From` impls for Vec (`impl From<Str> for Vec<u8>`) leave std's to `Vec::from(x)` of
@@ -20209,6 +20376,14 @@ impl Cx<'_> {
                                     }
                                     return Err(self.at(super::borrowck::pos(a), format!("type mismatch in closure arguments: the closure takes `{}` where the bound gives `{}` (E0631)", self.prog.tn(at), self.prog.tn(bb))));
                                 }
+                                // (and its result, where its body gives it)
+                                let want = self.prog.partial_subst(*output, &sol);
+                                let got = self.prog.subst(s0.ret, args);
+                                if got != want && !self.prog.has_param(want)
+                                    && let Some(message) = self.closure_differs(a, t, &vec![None; bps.len()], Some(want))
+                                {
+                                    return Err(message);
+                                }
                             }
                         }
                     }
@@ -20830,6 +21005,9 @@ impl Cx<'_> {
                 if let Some(&t) = self.prog.structs[s as usize].args.first() {
                     if not_send(self.prog, t) {
                         return Err(self.at(span, format!("`{}` cannot be sent between threads safely", self.prog.tn(t))));
+                    }
+                    if let Some(message) = self.param_not_send(t) {
+                        return Err(self.at(span, message));
                     }
                 }
             }
@@ -25507,62 +25685,79 @@ impl Cx<'_> {
     }
 }
 
-/// The first capture (of caps, with its type) that e gives away as a method's receiver by value (`y.into_iter()`) or
-/// as a `for` loop's iterable, with where it is written (not in a nested closure)
-fn receiver_move_site(e: &Expr, caps: &[(String, Ty)], takes_self: &dyn Fn(Ty, &str) -> bool, site: &mut Option<(String, crate::parse::Pos)>) {
+/// Whether a value of a capture's type, or the one at the field path of it, is taken by the method named, or by value
+/// where none is
+type TakesCapture<'a> = &'a dyn Fn(Ty, Option<&str>, Option<&str>) -> bool;
+
+/// The first capture (of caps, with its type), or field of one, that e gives away as a method's receiver by value
+/// (`y.into_iter()`, `y.0.into_iter()`) or as a `for` loop's iterable, with where it is written (not in a nested
+/// closure)
+fn receiver_move_site(e: &Expr, caps: &[(String, Ty)], takes: TakesCapture, site: &mut Option<(String, crate::parse::Pos)>) {
     if site.is_some() || matches!(e, Expr::Closure(..)) {
         return;
     }
-    let cap = |x: &Expr| match strip_paren(x) {
-        Expr::Path(None, p) if p.segs.len() == 1 => caps.iter().find(|(n, _)| *n == p.segs[0].name).map(|(n, t)| (n.clone(), *t, p.pos)),
-        _ => None,
+    let given = |x: &Expr, method: Option<&str>| {
+        let mut fields: Vec<&str> = vec![];
+        let mut x = strip_paren(x);
+        while let Expr::Field(base, field, _) = x {
+            fields.push(field);
+            x = strip_paren(base);
+        }
+        let Expr::Path(None, p) = x else { return None };
+        let (n, t) = caps.iter().find(|(n, _)| p.segs.len() == 1 && *n == p.segs[0].name)?;
+        fields.reverse();
+        let path = fields.join(".");
+        if path.is_empty() {
+            return takes(*t, None, method).then(|| (n.clone(), p.pos));
+        }
+        takes(*t, Some(&path), method).then(|| (format!("{n}.{path}"), p.pos))
     };
     match e {
         Expr::MethodCall(recv, m, _, _, _) => {
-            if let Some((n, _, at)) = cap(recv).filter(|&(_, t, _)| takes_self(t, m)) {
-                *site = Some((n, at));
+            *site = given(recv, Some(m));
+            if site.is_some() {
                 return;
             }
         }
         Expr::For(_, p, it, body) => {
-            if let Some((n, _, at)) = cap(it).filter(|(_, t, _)| matches!(t, Ty::Struct(_) | Ty::Box(_))) {
-                *site = Some((n, at));
+            *site = given(it, None);
+            if site.is_some() {
                 return;
             }
-            receiver_move_site(it, caps, takes_self, site);
-            return block_move_site(body, &unshadowed(caps, p), takes_self, site);
+            receiver_move_site(it, caps, takes, site);
+            return block_move_site(body, &unshadowed(caps, p), takes, site);
         }
         // (a name a pattern binds is no longer the capture: `{ let v = vec![2]; for _ in v {} }` moves the block's
         // own `v`, in the scope the pattern binds it)
-        Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::Const(b) => return block_move_site(b, caps, takes_self, site),
+        Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::Const(b) => return block_move_site(b, caps, takes, site),
         Expr::Match(scrut, arms) => {
-            receiver_move_site(scrut, caps, takes_self, site);
+            receiver_move_site(scrut, caps, takes, site);
             for a in arms {
                 let caps = unshadowed(caps, &a.pat);
                 if let Some(g) = &a.guard {
-                    receiver_move_site(g, &caps, takes_self, site);
+                    receiver_move_site(g, &caps, takes, site);
                 }
-                receiver_move_site(&a.body, &caps, takes_self, site);
+                receiver_move_site(&a.body, &caps, takes, site);
             }
             return;
         }
         Expr::If(cond, then, _) | Expr::While(_, cond, then) if let_pats(cond).next().is_some() => {
-            receiver_move_site(cond, caps, takes_self, site);
+            receiver_move_site(cond, caps, takes, site);
             let inner = let_pats(cond).fold(caps.to_vec(), |c, p| unshadowed(&c, p));
-            block_move_site(then, &inner, takes_self, site);
+            block_move_site(then, &inner, takes, site);
             if let Expr::If(_, _, Some(els)) = e {
-                receiver_move_site(els, caps, takes_self, site);
+                receiver_move_site(els, caps, takes, site);
             }
             return;
         }
         _ => {}
     }
-    crate::ast_closure::each_child_pub(e, &mut |x| receiver_move_site(x, caps, takes_self, site));
+    crate::ast_closure::each_child_pub(e, &mut |x| receiver_move_site(x, caps, takes, site));
 }
 
 /// receiver_move_site in a block's statements, each `let` taking the names it binds out of caps for the statements
 /// after it
-fn block_move_site(b: &crate::parse::Block, caps: &[(String, Ty)], takes_self: &dyn Fn(Ty, &str) -> bool, site: &mut Option<(String, crate::parse::Pos)>) {
+fn block_move_site(b: &crate::parse::Block, caps: &[(String, Ty)], takes: TakesCapture, site: &mut Option<(String, crate::parse::Pos)>) {
     let mut caps = caps.to_vec();
     for st in &b.stmts {
         if site.is_some() {
@@ -25571,14 +25766,14 @@ fn block_move_site(b: &crate::parse::Block, caps: &[(String, Ty)], takes_self: &
         match st {
             crate::parse::Stmt::Let(p, _, init, els, _) => {
                 if let Some(i) = init {
-                    receiver_move_site(i, &caps, takes_self, site);
+                    receiver_move_site(i, &caps, takes, site);
                 }
                 if let Some(els) = els {
-                    block_move_site(els, &caps, takes_self, site);
+                    block_move_site(els, &caps, takes, site);
                 }
                 caps = unshadowed(&caps, p);
             }
-            crate::parse::Stmt::Expr(x, _) => receiver_move_site(x, &caps, takes_self, site),
+            crate::parse::Stmt::Expr(x, _) => receiver_move_site(x, &caps, takes, site),
             crate::parse::Stmt::Item(_) => {}
         }
     }
@@ -25644,7 +25839,10 @@ impl Cx<'_> {
             let site = crate::ast_closure::move_site_by(c, &caps, &by).or_else(|| {
                 let Expr::Closure(_, _, _, body, _) = c else { return None };
                 let mut site = None;
-                receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m, self.edition()), &mut site);
+                receiver_move_site(body, &types, &|t, path, method| {
+                    let given = path.map_or(Some(t), |path| prog.owning_capture_field(t, path, false));
+                    given.is_some_and(|t| method.map_or_else(|| matches!(t, Ty::Struct(_) | Ty::Box(_) | Ty::Array(..)), |m| prog.method_takes_self(t, m, self.edition())))
+                }, &mut site);
                 site
             });
             let site = site.or_else(|| crate::ast_closure::field_move_site(c, &caps, &|name, path, pat| {
@@ -25669,6 +25867,15 @@ impl Cx<'_> {
     pub(crate) fn ret_closure_kind(&mut self, block: &crate::parse::Block, want: &str, t: Ty) -> R<()> {
         let Some(Stmt::Expr(e, false)) = block.stmts.last() else { return Ok(()) };
         if matches!(strip_paren(e), Expr::Closure(..)) || !matches!(t, Ty::Struct(_)) {
+            return Ok(());
+        }
+        self.made_closure_kind(want, t)
+    }
+
+    /// The closure of type t, made before a bound asks that kind (`want`) of it: E0525 at the closure where its body
+    /// makes it less
+    pub(crate) fn made_closure_kind(&self, want: &str, t: Ty) -> R<()> {
+        if want == "FnOnce" {
             return Ok(());
         }
         let has = if self.bk.fnonce.contains(&t) {
