@@ -28854,6 +28854,19 @@ fn a_loop_copies_only_copies() {
         ("fn h(s: N) { for x in [&s].into_iter().copied() { println!(\"{:?}\", x); } }", "`N: Copy` is not satisfied (E0277)"),
         ("fn h(s: &[&N]) { for x in s.iter().copied() { println!(\"{:?}\", x); } }", ""),
         ("fn h<T: std::fmt::Debug + Copy>(s: T) { for x in vec![&s].into_iter().copied() { println!(\"{:?}\", x); } }", ""),
+        // (each of several, of what it gets)
+        ("fn h(s: String) { for x in [&s].iter().copied().cloned() { let _y: String = x; } }", ""),
+        ("fn h(s: String) { for x in [&s].iter().cloned().copied() { let _y: String = x; } }", "`String: Copy` is not satisfied (E0277)"),
+        ("fn h(s: N) { for x in [&s].iter().copied().cloned() { println!(\"{:?}\", x); } }", "`N: Clone` is not satisfied (E0277)"),
+        ("fn h(s: String) { let r = &s; for x in [&r].iter().copied().copied().cloned() { let _y: String = x; } }", ""),
+        ("fn h(s: Vec<u8>) { for x in s.iter().copied().copied() { println!(\"{}\", x); } }", "yields `u8` (E0271)"),
+        ("fn h(s: Vec<u8>) { for (i, x) in s.iter().enumerate().copied() { println!(\"{} {}\", i, x); } }", "(E0271)"),
+        ("fn h(s: &str) { for x in [s].iter().copied().cloned() { println!(\"{}\", x); } }", "`str: Clone` is not satisfied (E0277)"),
+        ("fn h<T>(s: Vec<T>) { for x in s.iter().cloned() { drop(x); } }", "`T: Clone` is not satisfied (E0277)"),
+        ("fn h<T: Clone>(s: Vec<T>) { for x in s.iter().copied() { drop(x); } }", "`T: Copy` is not satisfied (E0277)"),
+        ("fn h<T>(s: &[&T]) { for x in s.iter().copied().cloned() { drop(x); } }", "`T: Clone` is not satisfied (E0277)"),
+        ("fn h<T>(s: Vec<Vec<T>>) where Vec<T>: Clone { for x in s.iter().cloned() { drop(x); } }", ""),
+        ("fn h<T>(s: Vec<Option<T>>) where Option<T>: Copy { for x in s.iter().copied() { drop(x); } }", ""),
     ] {
         let errors = check(&format!("{table}{body}\n"));
         let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 3 && errors[0].msg.contains(wrong) };
@@ -29125,6 +29138,11 @@ fn a_bounds_arguments_by_their_text() {
           fn h<T: A<Item = u8> + Take<u8>>() -> u8 {\n<T as Take<<T as A>::Item>>::take() }\nfn main() {}\n", 0),
         ("trait A { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
           fn h<U, T: A<Item = U> + Take<U>>() -> u8 {\n<T as Take<T::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = Result<u8, u16>> + Take<Result<u8, u16>>>() -> u8 {\n<T as Take<<T as A>::Item>>::take() }\nfn main() {}\n", 0),
+        ("trait A { type Item; } trait B { type Item; } trait Take<X> { fn take() -> u8 { 1 } }\n\
+          fn h<T: A<Item = Result<u8, u16>> + B<Item = Result<u8, u32>> + Take<<T as A>::Item>>() -> u8 {\n\
+          <T as Take<<T as B>::Item>>::take() }\nfn main() {}\n", 3),
     ] {
         let errors = check(source);
         let right = if line == 0 { errors.is_empty() } else { errors.len() == 1 && errors[0].line == line && errors[0].msg.contains("E0277") };

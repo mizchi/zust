@@ -857,14 +857,17 @@ impl HoistScan {
     }
 }
 
-/// The first `copied` or `cloned` of the adapters a loop's iterator is written with, and where its name is
-fn copying_adapter(e: &Expr) -> Option<(&str, crate::parse::Pos)> {
+/// The `copied` and `cloned` of the adapters a loop's iterator is written with, in their order, and where each name is
+fn copying_adapters<'e>(e: &'e Expr, out: &mut Vec<(&'e str, crate::parse::Pos)>) {
     match e {
-        Expr::Paren(e) => copying_adapter(e),
+        Expr::Paren(e) => copying_adapters(e, out),
         Expr::MethodCall(recv, name, _, args, sp) if args.is_empty() => {
-            copying_adapter(recv).or_else(|| matches!(name.as_str(), "copied" | "cloned").then_some((name.as_str(), sp.at)))
+            copying_adapters(recv, out);
+            if matches!(name.as_str(), "copied" | "cloned") {
+                out.push((name, sp.at));
+            }
         }
-        _ => None,
+        _ => {}
     }
 }
 
@@ -1611,30 +1614,51 @@ impl Cx<'_> {
             }
         }
         // (`copied` / `cloned` of the elements themselves, references an array or a Vec by value holds: `for x in
-        // refs.into_iter().cloned()` of a `Vec<&String>`)
-        let mut through = false;
-        let mut through_clone = false;
+        // refs.into_iter().cloned()` of a `Vec<&String>`, and each past the first of a loop over references, `for x in
+        // refs.iter().copied().cloned()`; whether each clones)
+        let mut through: Vec<bool> = vec![];
         for a in &adapters {
             match a.as_str() {
                 "iter" => mode = Some(false),
                 "iter_mut" => mode = Some(true),
                 "copied" | "cloned" => {
-                    if mode.is_none() && !through {
-                        through = true;
-                        through_clone = a == "cloned";
+                    if mode.is_none() {
+                        through.push(a == "cloned");
                     }
                     mode = None;
                 }
                 _ => {}
             }
         }
-        // (`copied` is of a Copy, `cloned` of a Clone: the loop would read a String's bytes twice)
-        if mode.is_none() && let Some((name, at)) = copying_adapter(fexpr) {
-            let of = if through && let Ty::Ref(_, inner) = elem { *inner } else { elem };
-            let lacks = if name == "copied" { super::p1_expr::marker_surely_lacks(self.prog, of, "Copy") } else { self.prog.surely_not_clone(of, 1) };
-            if lacks {
+        // (`copied` is of a Copy, `cloned` of a Clone: the loop would read a String's bytes twice. Each asks it of what
+        // the reference it gets points to)
+        if mode.is_none() && adapters.iter().any(|a| matches!(a.as_str(), "copied" | "cloned")) {
+            let mut copying = vec![];
+            copying_adapters(fexpr, &mut copying);
+            let first = copying.len().saturating_sub(through.len());
+            // (after an `enumerate` the items are pairs, no references)
+            let paired = adapters.iter().position(|a| a == "enumerate").map(|k| adapters[..k].iter().filter(|a| matches!(a.as_str(), "copied" | "cloned")).count());
+            let mut of = elem;
+            for (k, &(name, at)) in copying.iter().enumerate() {
+                if paired.is_some_and(|paired| k >= paired) {
+                    return err(at, "type mismatch: expected an iterator of `&_`, but it yields pairs of `enumerate` (E0271)");
+                }
+                if k >= first {
+                    let Ty::Ref(false, inner) = of else {
+                        return err(at, format!("type mismatch: expected an iterator of `&_`, but it yields `{}` (E0271)", self.prog.tn(of)));
+                    };
+                    of = *inner;
+                }
                 let tr = if name == "copied" { "Copy" } else { "Clone" };
-                return err(at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(of)));
+                if self.prog.names_placeholder(of, 0) {
+                    if let Some(message) = self.prog.tdb.caller_lacks(self.prog, of, tr, "", None, &[], &[]) {
+                        return err(at, message);
+                    }
+                } else if matches!(of, Ty::Str | Ty::Slice(_) | Ty::Dyn(_))
+                    || if name == "copied" { super::p1_expr::marker_surely_lacks(self.prog, of, tr) } else { self.prog.surely_not_clone(of, 1) }
+                {
+                    return err(at, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", self.prog.tn(of)));
+                }
             }
         }
         // (`for x in &[S { .. }]`: the array is a temporary the loop borrows; it is dropped at the end of the
@@ -1647,7 +1671,7 @@ impl Cx<'_> {
         // By value (`for x in arr`): the elements move into x, so the array is not dropped.
         // A Vec gets length 0 here, so its drop only frees the buffer
         // (`v.iter().copied()` / `.cloned()`: the elements are copied out of a borrow, v stays as it is)
-        let borrowed = adapters.iter().any(|a| matches!(a.as_str(), "iter" | "iter_mut") || !through && matches!(a.as_str(), "copied" | "cloned"));
+        let borrowed = adapters.iter().any(|a| matches!(a.as_str(), "iter" | "iter_mut") || through.is_empty() && matches!(a.as_str(), "copied" | "cloned"));
         if mode.is_none() && !borrowed {
             let vec = match self.peek(base_e) {
                 Some(Ty::Struct(sid)) => self.vec_fields(sid),
@@ -1713,21 +1737,27 @@ impl Cx<'_> {
         // (`v.iter().cloned()`: each element is cloned (`Clone::clone` of a reference to it, a user's `Clone` too), not
         // copied bit for bit; a primitive's clone is its copy)
         let prim = matches!(elem, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128 | Ty::Isize | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::Usize | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Unit | Ty::Ref(false, _));
-        let clone_elems = mode.is_none() && borrowed && !through && adapters.iter().any(|a| a == "cloned") && !prim;
+        let clone_elems = mode.is_none() && borrowed && through.is_empty() && adapters.iter().any(|a| a == "cloned") && !prim
+            // (of a type with the caller's parameters in it, what gives it Clone is judged above, a where clause too)
+            && !self.prog.names_placeholder(elem, 0);
         let (val, vt) = match mode {
             Some(m) => (Some(addr), Ty::Ref(m, intern(elem))),
-            None if through && let Ty::Ref(false, inner) = elem => {
-                let (reference, _) = self.read(Place::Mem(addr, 0, elem));
-                if through_clone {
-                    self.bind("__exr_cl".into(), elem, reference);
-                    let ce = self.keep_expr(mcall(path_expr("__exr_cl"), "clone", vec![]));
-                    self.keep_to_std(ce, *inner);
-                    self.expr(ce, Some(*inner))?
-                } else if let Some(reference) = reference {
-                    self.read(Place::Mem(reference, 0, *inner))
-                } else {
-                    (None, *inner)
+            None if !through.is_empty() => {
+                let (mut val, mut vt) = self.read(Place::Mem(addr, 0, elem));
+                for &clone in &through {
+                    let Ty::Ref(false, inner) = vt else { break };
+                    (val, vt) = if clone && !self.prog.names_placeholder(*inner, 0) {
+                        self.bind("__exr_cl".into(), vt, val);
+                        let ce = self.keep_expr(mcall(path_expr("__exr_cl"), "clone", vec![]));
+                        self.keep_to_std(ce, *inner);
+                        self.expr(ce, Some(*inner))?
+                    } else if let Some(reference) = val {
+                        self.read(Place::Mem(reference, 0, *inner))
+                    } else {
+                        (None, *inner)
+                    };
                 }
+                (val, vt)
             }
             None if clone_elems => {
                 self.bind("__exr_cl".into(), Ty::Ref(false, intern(elem)), Some(addr));

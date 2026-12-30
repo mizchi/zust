@@ -1,0 +1,16 @@
+clone 1
+got 11
+drop 11
+clone 2
+got 12
+drop 12
+text
+0 text
+1 text
+8
+8
+clone 1
+["text", "more"] 1
+drop 11
+drop 2
+drop 1
