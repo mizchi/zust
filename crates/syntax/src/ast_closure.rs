@@ -2704,6 +2704,103 @@ pub fn captures_whole(c: &Expr, n: &str) -> bool {
     total > 0 && total == whole && !binds_name(body, n, 0)
 }
 
+/// What a closure's body uses of a variable that it captures
+pub enum Captured {
+    Whole,
+    /// These fields of it alone, each by its names from the variable (`v.a.b`: a, b)
+    Parts(Vec<Vec<String>>),
+    Unknown,
+}
+
+/// What the closure body uses of the captured variable n: a field of it, by its name (`n.a`, `n.a.len()`) or in a pattern
+/// (`let S { a, .. } = n`), is a part; any other use is of the whole of it
+#[cold]
+#[inline(never)]
+pub fn captured_parts(c: &Expr, n: &str) -> Captured {
+    /// The names of the fields from n to e, where e is a field of it or n itself
+    fn place(e: &Expr, n: &str) -> Option<Vec<String>> {
+        match e {
+            Expr::Paren(x) => place(x, n),
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n => Some(vec![]),
+            Expr::Field(x, name, _) => {
+                let mut names = place(x, n)?;
+                names.push(name.clone());
+                Some(names)
+            }
+            _ => None,
+        }
+    }
+    fn bound(p: &Pat, at: &[String], parts: &mut Vec<Vec<String>>) {
+        let mut inner = |name: String, p: &Pat| {
+            let mut names = at.to_vec();
+            names.push(name);
+            bound(p, &names, parts);
+        };
+        match p {
+            Pat::Wild | Pat::Rest => {}
+            Pat::Struct(_, fields, _) => fields.iter().for_each(|(name, p)| inner(name.clone(), p)),
+            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) if !ps.iter().any(|p| matches!(p, Pat::Rest)) => {
+                ps.iter().enumerate().for_each(|(i, p)| inner(i.to_string(), p));
+            }
+            _ => parts.push(at.to_vec()),
+        }
+    }
+    fn block(b: &Block, n: &str, parts: &mut Vec<Vec<String>>) -> bool {
+        b.stmts.iter().all(|s| match s {
+            Stmt::Let(p, _, init, els, ..) => {
+                let init = init.as_ref().is_none_or(|init| match place(init, n) {
+                    Some(names) => {
+                        bound(p, &names, parts);
+                        true
+                    }
+                    None => uses(init, n, parts),
+                });
+                init && els.as_ref().is_none_or(|b| block(b, n, parts))
+            }
+            Stmt::Expr(e, _) => uses(e, n, parts),
+            Stmt::Item(_) => true,
+        })
+    }
+    /// Whether every use in e is told
+    fn uses(e: &Expr, n: &str, parts: &mut Vec<Vec<String>>) -> bool {
+        if let Some(names) = place(e, n) {
+            parts.push(names);
+            return true;
+        }
+        match e {
+            Expr::Macro(p, g, at) => {
+                if !g.text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == n) {
+                    return true;
+                }
+                let listed = p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "print" | "println" | "eprint" | "eprintln" | "format" | "write"
+                    | "writeln" | "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq" | "debug_assert_ne" | "panic" | "vec"));
+                listed && macro_args_in(g, at.at).is_some_and(|args| args.iter().all(|a| {
+                    // (`"{n}"` borrows the whole of it)
+                    if matches!(a, Expr::Lit(text, _) if text.contains(&format!("{{{n}"))) {
+                        parts.push(vec![]);
+                    }
+                    let a = if let Expr::Assign(_, value, _) = a { value } else { a };
+                    uses(a, n, parts)
+                }))
+            }
+            Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::Const(b) => block(b, n, parts),
+            Expr::If(c, t, e) => uses(c, n, parts) && block(t, n, parts) && e.as_deref().is_none_or(|e| uses(e, n, parts)),
+            Expr::While(_, c, b) | Expr::For(_, _, c, b) => uses(c, n, parts) && block(b, n, parts),
+            _ => {
+                let mut told = true;
+                each_child(e, &mut |x| told = told && uses(x, n, parts));
+                told
+            }
+        }
+    }
+    let Expr::Closure(_, _, _, body, _) = c else { return Captured::Unknown };
+    let mut parts = vec![];
+    if binds_name(body, n, 0) || !uses(body, n, &mut parts) {
+        return Captured::Unknown;
+    }
+    if parts.iter().any(Vec::is_empty) { Captured::Whole } else { Captured::Parts(parts) }
+}
+
 /// Whether the closure body assigns to a captured variable (`r = ..` / `n += 1` / `v.x = ..`)
 pub fn assigns_capture(c: &Expr, caps: &[String]) -> bool {
     let Expr::Closure(_, _, _, body, _) = c else { return false };

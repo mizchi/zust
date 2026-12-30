@@ -84,7 +84,8 @@ fn iterator_values_and_direct_slice_loops() {
         "let r = (0..n).rev();", "let r = 0..n; for i in r {}", "let mut r = 0..n; for i in &mut r {}", "let r = 0..n; for i in &r {}",
         "let r = 0..n; let c = r.clone().count();", "let r = 'a'..='e'; for c in r {}", "let r = 0..n; let s = r.clone(); for i in s {}",
         "let r = b'a'..=n; for b in r {}", "let r = 'a'..=c; for c in r {}", "let r = c..='z'; for c in r {}",
-        "let r = b'0'..=b'9'; for b in r {}", "let r = b'0'..self.end; for b in r {}"] {
+        "let r = b'0'..=b'9'; for b in r {}", "let r = b'0'..self.end; for b in r {}",
+        "let mut r = 0..n; let i = &mut r; i.take(2)", "let mut r = 0..n; f(& mut r);"] {
         assert!(iter_chain(code), "{code}");
     }
     for code in ["let rs = vec![0..2, 3..5];", "let rs = [(0..2), (5..7)];", "let r = if a { 0..3 } else { 5..7 };",
@@ -465,6 +466,35 @@ fn boxed_slice_at(src: &str, i: usize) -> bool {
         return false;
     }
     src[i + 3..].trim_start().strip_prefix('<').is_some_and(|rest| rest.trim_start().starts_with('['))
+}
+
+/// Whether the `::from(` at i is that of one of std's collections, of a name or a field: `BTreeSet::from(xs)`
+fn collection_from_name_at(src: &str, i: usize) -> bool {
+    // (`HashMap::<_, _>::from(a)` too)
+    let owner = if src[..i].ends_with('>') { src[..i].rfind("::<").map_or("", |k| &src[..k]) } else { &src[..i] };
+    ["HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap", "LinkedList"].iter().any(|name| owner.ends_with(name))
+        && src[i + "::from(".len()..].trim_start().starts_with(|c: char| c.is_alphabetic() || c == '_')
+}
+
+/// Whether the `extend` at i is a call whose argument may be a `&mut` of a collection: `v.extend(&mut w)`,
+/// `v.extend(m.get_mut(&k).unwrap())`, or a name or a field, `v.extend(more)`
+fn extended_by_mut_at(src: &str, i: usize) -> bool {
+    let Some(argument) = src[i + "extend".len()..].trim_start().strip_prefix('(') else { return false };
+    let mut depth = 0usize;
+    let end = argument.bytes().position(|c| match c {
+        b'(' | b'[' | b'{' => {
+            depth += 1;
+            false
+        }
+        b')' | b']' | b'}' if depth > 0 => {
+            depth -= 1;
+            false
+        }
+        b')' => true,
+        _ => false,
+    });
+    let argument = argument[..end.unwrap_or(argument.len())].trim_end();
+    argument.contains("mut") || argument.ends_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
 /// Whether the `split` at i is a `.split(..)` that may take a separator that is not a char: `s.split("ab")`, and so
@@ -3690,8 +3720,12 @@ fn let_range_calls(src: &str) -> bool {
             }
             // (a for loop's: `in r`, `in &mut r`, by the range's next; or `in &r`, which is none, rustc's E0277)
             let before = src[..at].trim_end();
-            let before = before.strip_suffix("mut").filter(|p| p.ends_with(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
-                .map_or(before, str::trim_end);
+            let mutable = before.strip_suffix("mut").filter(|p| p.ends_with(|c: char| !c.is_ascii_alphanumeric() && c != '_'));
+            let before = mutable.map_or(before, str::trim_end);
+            // (or a `&mut` of it, which something goes through: `let i = &mut r; i.take(2)`, `(&mut r).map(..)`)
+            if mutable.is_some() && before.ends_with('&') {
+                return true;
+            }
             let before = before.strip_suffix('&').map_or(before, str::trim_end);
             if before.strip_suffix("in").is_some_and(|p| !p.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')) {
                 return true;
@@ -4598,6 +4632,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         || need.contains("splice")
         // (`f([a, b])` of `fn f<I: IntoIterator>(items: I) { items.into_iter() .. }`)
         || (need.contains("into_iter") && sc.has("IntoIterator") && (sc.has("from_fn") || sc.any("array_value", &has_array_value)))
+        // (`a.into_iter()` with `a: A` of a `type A = [Token; 2];`)
+        || (need.contains("into_iter") && sc.any_pre("array_alias", &["= ["], &has_array_alias))
         || ((need.contains("chain") || need.contains("zip")) && sc.any_pre("array_chain_argument", &["(["], &has_array_chain_argument))
         || (need.contains("IntoIter") && sc.has("array") && sc.any("array_into_iter_fn", &|s| {
             crate::lexer::may_have_module_function(s, "array", "IntoIter") && has_module_function(s, b"array", b"IntoIter")
@@ -4657,7 +4693,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         || (no_std && uses_std && sc.any_pre("panic_with_args", &PANIC_MACROS, &panic_with_args))
     {
         need.extend(FMT_NAMES.iter().copied());
-        if sc.has("{:?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
+        if sc.has("?}") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("dbg!") {
             need.extend(["__range_debug", "__open_range_debug"]);
         }
         // (a raw pointer's `{:?}`, its address, and a fn pointer's, also of one no type the program writes names:
@@ -6053,7 +6089,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // `HashMap::from([..])` becomes vec![..] (`Vec::with_capacity` + push, as the `vec!` rule above: `BinaryHeap::from`
     // names neither)
-    if sc.has("::from([") {
+    // (and `HashMap::from(pairs)`, whose `pairs` may be an array)
+    if sc.has("::from([")
+        || ["HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap", "LinkedList"].iter().any(|n| need.contains(n))
+            && sc.any_text_match("::from(", |i| collection_from_name_at(sc.src, i))
+    {
         need.extend(["from", "vec", "reverse", "pop", "insert", "Vec", "with_capacity", "push", "__exr_memset"]);
     }
     if need.contains("extend") && need.contains("String") {
@@ -6585,7 +6625,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // `x.extend(arg)`: codegen makes arg into_iter / iter, and calls __extend_ref when the elements are references
     if need.contains("extend") {
         need.extend(["__extend_ref", "into_iter", "iter", "Iterator"]);
-        if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "LinkedList"].iter().any(|n| need.contains(n)) {
+        // (`v.extend(&mut w)`, whose items are `&mut T`: of an argument that says so, or of a name, which may hold one)
+        if sc.any_text_match("extend", |i| extended_by_mut_at(src, i)) {
+            need.extend(["iter_mut", "__exr_slice_iter_mut"]);
+        }
+        if boxed_slice {
+            need.extend(["into_vec", "__exr_box_slice_into_vec", "Vec"]);
+        }
+        if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "LinkedList", "PathBuf"].iter().any(|n| need.contains(n)) {
             need.insert("copied");
         }
         if need.contains("HashMap") || need.contains("BTreeMap") { need.insert("__extend_pair_refs"); }
@@ -8937,6 +8984,14 @@ fn has_array_value(src: &str) -> bool {
             empty &= byte.is_ascii_whitespace();
         }
         false
+    })
+}
+
+/// Whether src names an array type, `type A = [Token; 2];`
+fn has_array_alias(src: &str) -> bool {
+    src.match_indices("= [").any(|(at, _)| {
+        let line = src[..at].rfind(['\n', ';', '{', '}']).map_or(0, |start| start + 1);
+        src[line..at].trim_start().trim_start_matches("pub ").starts_with("type ")
     })
 }
 

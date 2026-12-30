@@ -33,159 +33,6 @@ impl Cx<'_> {
     pub(crate) fn is_iterator_ty(&self, t: Ty) -> bool {
         matches!(t, Ty::Struct(_)) && self.prog.implements(t, "Iterator")
     }
-
-    /// `v.extend(arg)` (Vec / BinaryHeap): instead of IntoIterator, turns an arg that is not an iterator into
-    /// `arg.into_iter()` (value) / `arg.iter()` (reference / array). If the elements are `&T`, __extend_ref (T: Copy)
-    pub(crate) fn extend_call(&mut self, mc: &Expr, expected: Option<Ty>) -> R<Option<V>> {
-        let Expr::MethodCall(receiver, method, _, margs, _) = mc else { return Ok(None) };
-        if method != "extend" || margs.len() != 1 {
-            return Ok(None);
-        }
-        // (the `recv.extend(__exr_ext)` rebuilt below is an ordinary method call)
-        if matches!(&margs[0], Expr::Path(_, p) if is_ident(p, "__exr_ext")) {
-            return Ok(None);
-        }
-        let Some(rt) = self.peek(receiver).map(|t| self.strip_refs(t)) else {
-            return Ok(None);
-        };
-        let Ty::Struct(sid) = rt else { return Ok(None) };
-        // (the prelude's collections only: a program's own `LinkedList` or `HashMap` keeps its extend, by ordinary
-        // dispatch, whatever its argument)
-        let base = self.prog.base_of(sid) as usize;
-        if !self.prog.struct_item.get(base).is_some_and(|&item| item >= self.prog.std_items_from) {
-            return Ok(None);
-        }
-        let bname = self.prog.structs[base].name.clone();
-        let accepts_refs = matches!(bname.as_str(), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque") && self.prog.method(sid, "__extend_ref").is_some();
-        // (other collections and String: make the argument an iterator, then go to the prelude's extend)
-        let other = matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String" | "VecDeque" | "LinkedList")
-            && self.prog.std_method(sid, "extend").is_some();
-        if !accepts_refs && !other {
-            return Ok(None);
-        }
-        let elem = if accepts_refs {
-            *self.prog.structs[sid as usize].args.first().ok_or("internal: bad Vec")?
-        } else {
-            Ty::Unit
-        };
-        let arg = &margs[0];
-        let at = self.peek(arg);
-        let move_array = matches!(at, Some(Ty::Array(e, _)) if self.needs_drop(*e) || !self.prog.implements(*e, "Copy"));
-        let iterator = |cx: &Self, t| cx.is_iterator_ty(t)
-            || matches!(t, Ty::Ref(true, inner) if cx.is_iterator_ty(*inner));
-        let paren = |e: &Expr| Expr::Paren(Box::new(e.clone()));
-        let iter_e: Option<Expr> = match at {
-            None => None,
-            Some(t) if iterator(self, t) => None,
-            Some(Ty::Ref(_, Ty::Array(..))) if matches!(strip_paren(arg), Expr::Ref(..)) => {
-                Some(mcall(path_expr("__exr_arr"), "iter", vec![]))
-            }
-            Some(Ty::Ref(_, _)) => match strip_paren(arg) {
-                Expr::Ref(_, inner) => Some(mcall(paren(inner), "iter", vec![])),
-                _ => Some(mcall(paren(arg), "iter", vec![])),
-            },
-            // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
-            // (the array itself evaluated first, below: a copy of it would lose what the type inference gave its
-            // elements, `v.extend([OsString::from("-i"), path.join("x").into()])` (cc))
-            Some(Ty::Array(..)) if move_array => Some(mcall(super::vec_from(path_expr("__exr_arr")), "into_iter", vec![])),
-            Some(Ty::Array(..)) if matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList") => {
-                Some(mcall(path_expr("__exr_arr"), "into_iter", vec![]))
-            }
-            Some(Ty::Array(..)) => Some(mcall(path_expr("__exr_arr"), "iter", vec![])),
-            Some(_) => Some(mcall(paren(arg), "into_iter", vec![])),
-        };
-        let iter_e: Option<&'static Expr> = iter_e.map(|e| self.keep_expr(e));
-        if let (Some(e), Some(t)) = (iter_e, at) { self.keep_to_std(e, t); }
-        self.scopes.push(vec![]);
-        // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
-        let array = match (at, strip_paren(arg)) {
-            (Some(Ty::Array(..)), _) => Some(arg),
-            (Some(Ty::Ref(_, Ty::Array(e, _))), Expr::Ref(_, inner)) => {
-                if self.needs_drop(**e) {
-                    return err(SP, "`extend` with an array of values that need drop is not supported");
-                }
-                Some(inner.as_ref())
-            }
-            _ => None,
-        };
-        if let Some(array) = array {
-            // The iterator borrows the temporary, but a copied element
-            // still holds any references from the array expression.
-            self.bk_frame();
-            let value = self.expr(array, None);
-            let srcs = self.bk_frame_end();
-            let (v, t) = value?;
-            self.bind("__exr_arr".into(), t, v);
-            self.bk_def_named("__exr_arr", &srcs, array);
-        }
-        // (what the iterator holds (`v.iter()` of `v.extend(&v)`): the `__exr_ext` local holds it until the call)
-        self.bk_frame();
-        let r = match iter_e {
-            Some(e) => self.expr(e, None),
-            None => self.expr(arg, None),
-        };
-        let srcs = self.bk_frame_end();
-        let (mut v, mut t) = r?;
-        if t == Ty::Never {
-            self.scopes.pop();
-            return Ok(Some((None, Ty::Never)));
-        }
-        // (an argument whose type the inference did not know, syn's `self.messages.extend(another.messages)`: once
-        // lowered, a collection's `into_iter()` (a reference's `iter()`), as for a known one)
-        if at.is_none() && iter_e.is_none() && !iterator(self, t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
-            self.bind("__exr_ext0".into(), t, v);
-            let m = if matches!(t, Ty::Ref(..)) { "iter" } else { "into_iter" };
-            let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
-            self.keep_to_std(e, t);
-            let (v2, t2) = self.expr(e, None)?;
-            v = v2;
-            t = t2;
-        }
-        let item = self.prog.assoc_of(t, "Item");
-        // Extend matches the iterator's item type. Only Extend<&T>
-        // copies items, and it needs T: Copy.
-        let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(false, i)) if *i == elem);
-        if accepts_refs && matches!(t, Ty::Ref(true, _)) && let Some(actual) = item
-            && actual != elem && !(by_ref && self.prog.implements(elem, "Copy"))
-            && [elem, actual].into_iter().all(|a| !self.prog.has_param(a) && !has_hole(self.prog, a) && !self.prog.names_placeholder(a, 0))
-        {
-            return err(SP, format!("the trait bound `{}: Extend<{}>` is not satisfied (E0277)", self.prog.tn(rt), self.prog.tn(actual)));
-        }
-        // (a map's key and value: its first two arguments, before a HashMap's hasher)
-        let pair_refs = matches!(bname.as_str(), "HashMap" | "BTreeMap") && matches!(item, Some(Ty::Struct(pair))
-            if self.prog.is_tuple(pair) && matches!(self.prog.structs[pair as usize].args.as_slice(), [Ty::Ref(false, k), Ty::Ref(false, v)]
-                if self.prog.structs[sid as usize].args.get(..2) == Some(&[**k, **v][..])));
-        // (`v.extend(&[a])` of a `Vec<T>` whose T is not Copy, `s.extend([1])` of a String)
-        if self.user_code && let Some(item) = item && !has_hole(self.prog, item) && !has_hole(self.prog, rt)
-            && let Some(message) = self.unmet_item_goal(rt, "Extend", item)
-        {
-            return err(expr_start(arg), message);
-        }
-        self.bind("__exr_ext".into(), t, v);
-        self.bk_def_named("__exr_ext", &srcs, iter_e.unwrap_or(arg));
-        // Keep the iterator alive through the call. As in a for loop,
-        // only the items can pass borrows to the destination collection.
-        if item.is_some_and(|ty| borrowck::holds_no_closure(self.prog, ty)) {
-            if self.bk_on() && matches!(bname.as_str(), "HashMap" | "BTreeMap")
-                && let Some(source) = self.bk_extended_views(arg)
-                && let Some(it) = self.bk_local_of("__exr_ext")
-            {
-                self.bk.iter_items.insert(it, source);
-            } else {
-                self.bk_iter_items("__exr_ext", &srcs);
-            }
-        }
-        let r = Expr::Paren(receiver.clone());
-        let method = if by_ref { "__extend_ref" } else if pair_refs { "__extend_pair_refs" } else { "extend" };
-        let e = mcall(r, method, vec![path_expr("__exr_ext")]);
-        let e = self.keep_expr(e);
-        // (the argument was evaluated before: the receiver's `&mut` is taken while it is held (as an operator's, not
-        // two-phase after it), so an iterator of the receiver (`v.extend(v.iter())`) conflicts with it (E0502))
-        self.bk.op_call = e as *const Expr as usize;
-        let res = self.expr(e, expected)?;
-        self.pop_scope();
-        Ok(Some(res))
-    }
 }
 
 impl Cx<'_> {
@@ -590,8 +437,11 @@ impl Cx<'_> {
         // A derived Clone takes &S before autoderef can reach S::clone(self).
         let derived_first = receiver_ty.is_some_and(|ty| self.prog.derived_clone_first(ty));
         // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
-        // Clone`: the value's clone, a `P<T>`, below)
-        let by_where = matches!(receiver_ty, Some(Ty::Ref(false, i)) if !matches!(i, Ty::Ref(..)) && self.prog.where_clone(self.root, *i));
+        // Clone`: the value's clone, a `P<T>`, below; or the receiver, `v[0].clone()` of `where Vec<T>: Clone`)
+        let by_where = receiver_ty.is_some_and(|t| {
+            let value = if let Ty::Ref(false, i) = t { *i } else { t };
+            !matches!(value, Ty::Ref(..)) && self.prog.where_clone(self.root, value)
+        });
         if let Some(pt) = receiver_ty.filter(|_| !by_where) {
             // (std's `Vec<N>`, `[N; 2]`, `Ref<N>`: with no Clone, nor any type it derefs to)
             if self.user_code && self.explicit_trait.is_none() && let Some(message) = self.std_method_missing(pt, "clone", "Clone") {

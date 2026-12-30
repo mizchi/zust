@@ -41431,7 +41431,8 @@ type Need = (Ty, String, Option<u32>);
 
 /// Whether a type parameter with the bounds bs, in an item that names these words, may have std's trait tr by one of std's
 /// impls for any type: `T: Display` gives ToString, `String: From<T>` gives `T: Into<String>`, and any T is its own `From<T>`
-fn std_blanket_gives(prog: &Program, tr: &str, bound: &str, owner: Option<u32>, bs: &[String], names: &dyn Fn(&str) -> bool) -> bool {
+/// outlives_static: whether the parameter may outlive 'static, which std's `impl<T: 'static + ?Sized> Any for T` asks
+fn std_blanket_gives(prog: &Program, tr: &str, bound: &str, owner: Option<u32>, bs: &[String], names: &dyn Fn(&str) -> bool, outlives_static: bool) -> bool {
     let by: &[&str] = match tr {
         "ToString" => &["Display"],
         "ToOwned" => &["Clone"],
@@ -41440,7 +41441,8 @@ fn std_blanket_gives(prog: &Program, tr: &str, bound: &str, owner: Option<u32>, 
         "Into" => &["From"],
         "TryFrom" | "TryInto" => &["TryFrom", "From", "Into"],
         "From" => &[],
-        "Borrow" | "BorrowMut" | "Any" => return true,
+        "Borrow" | "BorrowMut" => return true,
+        "Any" => return outlives_static,
         _ => return false,
     };
     // (an argument that may be the parameter itself)
@@ -41639,7 +41641,9 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                         sized()
                     } else {
                         bs.iter().any(|b| b == tr || prog.bound_implies(b, &[tr.as_str()], true, 0)) || word(text, tr)
-                            || user_trait(tr).is_none() && std_blanket_gives(prog, tr, bound, *owner, &bs, &|w| word(text, w))
+                            || user_trait(tr).is_none() && std_blanket_gives(prog, tr, bound, *owner, &bs, &|w| word(text, w),
+                                // (a trait of the program's may have it as its supertrait)
+                                text.contains("'static") || bs.iter().any(|b| user_trait(crate::traits::trait_name(b)).is_some()))
                             // (an impl for any type, `impl<T> Tr<u8> for T`: not judged)
                             || !bare && prog.tdb.clauses.get(tr.as_str()).is_some_and(|clauses| clauses.iter().any(|c| !matches!(c.self_ty, Some(t) if !matches!(t, Ty::Param(_)))))
                             || (prog.tdb.clauses.contains_key(tr) && blanket_proves(prog, sums, tr, &bs, sized(), 0))
@@ -41657,6 +41661,9 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                         } else {
                             n.clone()
                         };
+                        if tr == "Any" && user_trait(tr).is_none() {
+                            return Some(format!("the parameter type `{n}` may not live long enough (E0310)"));
+                        }
                         // (std's messages of the auto traits: "`F` cannot be sent between threads safely")
                         if matches!(tr.as_str(), "Send" | "Sync") || !bare {
                             return Some(format!("{} (E0277)", crate::traits::not_held(&n, bound)));

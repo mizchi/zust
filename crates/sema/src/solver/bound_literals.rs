@@ -31,18 +31,24 @@ impl Solver<'_> {
     /// seen again when the body's other expressions have told the types (finish_std_bounds)
     #[cold]
     #[inline(never)]
-    pub(super) fn wait_for_std_bounds(&mut self, generics: &[(String, Vec<String>)], pv: &[Option<u32>]) {
-        for ((_, bounds), v) in generics.iter().zip(pv) {
-            let Some(v) = *v else { continue };
+    pub(super) fn wait_for_std_bounds(&mut self, generics: &[(String, Vec<String>)], pv: &mut [Option<u32>]) {
+        for (k, (_, bounds)) in generics.iter().enumerate() {
+            let Some(v) = pv.get(k).copied().flatten() else { continue };
             for bound in bounds {
                 let Some(name) = told_by_std(self.prog, crate::traits::trait_name(bound)) else { continue };
                 let Some((_, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
                 let [argument] = arguments.as_slice() else { continue };
+                // (a parameter that only bounds name, the T of `fn add<T, C: Extend<T>, I: IntoIterator<Item = T>>(c: C,
+                // i: I)`: one variable, which the other bound tells)
+                if let TySyn::Named(parameter) = argument
+                    && let Some(index) = generics.iter().position(|(generic, _)| generic == parameter)
+                    && let Some(slot @ None) = pv.get_mut(index)
+                {
+                    *slot = Some(self.var());
+                }
                 let Some(argument) = self.bound_argument(argument, generics, pv) else { continue };
-                let (left, right) = (self.find(v), self.find(argument));
-                let open = |s: &Self, v: u32| s.shape[v as usize].is_none() && s.number(v).is_none();
-                let known = |s: &Self, v: u32| matches!(s.shape[v as usize], Some(Shape::Known(_)));
-                if open(self, left) || open(self, right) && !known(self, left) {
+                // (also the parts of a type: the elements of `Vec::new()`, the literals of `vec![0]`)
+                if !self.known_in_full(v, 0) || !self.known_in_full(argument, 0) {
                     self.std_bounds.push((v, name, argument));
                 }
             }
@@ -311,7 +317,7 @@ impl Solver<'_> {
     }
 
     /// Whether v is a number: a float's, and whether it is a literal without a type yet
-    fn number(&self, v: u32) -> Option<(bool, bool)> {
+    pub(super) fn number(&self, v: u32) -> Option<(bool, bool)> {
         match self.shape[v as usize] {
             None if self.int_lit[v as usize] => Some((false, true)),
             None if self.float_lit[v as usize] => Some((true, true)),
@@ -382,7 +388,10 @@ impl Solver<'_> {
             // (an address of bytes: `[127, 0, 0, 1]` for an `IpAddr`, and with a port for a `SocketAddr`)
             (None, None) => {
                 match shape {
-                    Shape::Known(Ty::Struct(sid)) => self.address_literals(v, self.prog.structs[sid as usize].name.as_str()),
+                    // (std's: a program may have an `Ipv4Addr` of its own)
+                    Shape::Known(Ty::Struct(sid)) if self.prog.is_prelude_struct(sid) => {
+                        self.address_literals(v, crate::prelude::unrenamed(&self.prog.structs[sid as usize].name));
+                    }
                     Shape::Known(t) if number_kind(t).is_some() => {}
                     _ => self.literals_as_other(v, target, true, 0),
                 }
@@ -521,7 +530,15 @@ impl Solver<'_> {
         let v = self.find(v);
         let item = self.find(item);
         let Some((base, arguments)) = self.std_instance(v) else { return };
+        // (not told yet, `add(Vec::new(), [1u8])` of `fn add<T, C: Extend<T>, I: IntoIterator<Item = T>>`; or a `&T`,
+        // which is the element or is copied into it)
         if extends && (self.shape[item as usize].is_none() && self.number(item).is_none() || self.referent(item).is_some()) {
+            if self.prog.is_prelude_struct(base)
+                && matches!(crate::prelude::unrenamed(&self.prog.structs[base as usize].name),
+                    "Vec" | "VecDeque" | "BinaryHeap" | "BTreeSet" | "HashSet" | "LinkedList" | "HashMap" | "BTreeMap")
+            {
+                self.extend_bound(base, &arguments, item);
+            }
             return;
         }
         match self.prog.structs[base as usize].name.as_str() {
@@ -548,16 +565,17 @@ impl Solver<'_> {
         }
     }
 
-    /// `V: Index<I, Output = X>` of one of std's lists: the element of an integer's index is X, that of a range's in X
-    pub(super) fn indexed_by_std_bound(&mut self, v: u32, bound: &str, generics: &[(String, Vec<String>)], pv: &[Option<u32>]) {
+    /// `V: Index<I, Output = X>` of one of std's lists: the element of an integer's index is X, that of a range's in X.
+    /// Whether V is one
+    pub(super) fn indexed_by_std_bound(&mut self, v: u32, bound: &str, generics: &[(String, Vec<String>)], pv: &[Option<u32>]) -> bool {
         if self.prog.user_traits.contains("Index") {
-            return;
+            return false;
         }
         let v = self.find(v);
-        let Some(element) = self.listed_element(v) else { return };
-        let Some((_, arguments)) = crate::ast_summary::bound_args(bound) else { return };
-        let [index] = arguments.as_slice() else { return };
-        let Some(index) = self.bound_argument(index, generics, pv) else { return };
+        let Some(element) = self.listed_element(v) else { return false };
+        let Some((_, arguments)) = crate::ast_summary::bound_args(bound) else { return true };
+        let [index] = arguments.as_slice() else { return true };
+        let Some(index) = self.bound_argument(index, generics, pv) else { return true };
         for (name, written) in crate::ast_summary::assoc_bindings(bound) {
             let Some(output) = self.bound_argument(&written, generics, pv).filter(|_| name == "Output") else { continue };
             if self.number(index).is_some() {
@@ -566,6 +584,7 @@ impl Solver<'_> {
                 self.open_as(element, asked, 0);
             }
         }
+        true
     }
 
     /// A slice's index, or the ends of a range of them: usize

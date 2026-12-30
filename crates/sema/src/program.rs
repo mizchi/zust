@@ -12983,12 +12983,16 @@ impl Program {
     /// for the object, `impl Other for dyn Obj<A = u8> { type A = u16; }`, gives that trait's A)
     fn dyn_binding(&self, t: Ty, tr: Option<&str>, name: &str) -> Option<Ty> {
         // (and a `&mut dyn Iterator<Item = X>`'s Item, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I`: the
-        // adapters its by-value methods make of the reference, `objs.chain(..)` (cc))
+        // adapters its by-value methods make of the reference, `objs.chain(..)` (cc); and a `&mut Box<dyn Iterator>`'s)
         // (by the bare name or the one qualified by the trait, `#tr:Iterator:Item`, that an adapter's bound asks)
         let (bare, qualified) = crate::ast_types::split_trait_assoc(name);
         let (t, by_mut_ref) = match t {
-            Ty::Ref(true, d @ Ty::Dyn(_)) if bare == "Item" && qualified.is_none_or(|q| q == "Iterator") && !self.user_traits.contains("Iterator")
-                && tr.is_none_or(|tr| tr.split('<').next().unwrap_or(tr).trim().path_tail() == Some("Iterator")) => (*d, true),
+            Ty::Ref(true, d) if let Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)) = d
+                && bare == "Item" && qualified.is_none_or(|q| q == "Iterator") && !self.user_traits.contains("Iterator")
+                && tr.is_none_or(|tr| tr.split('<').next().unwrap_or(tr).trim().path_tail() == Some("Iterator")) =>
+            {
+                (if let Ty::Box(object) = d { **object } else { *d }, true)
+            }
             t => (t, false),
         };
         let name = if by_mut_ref { bare } else { name };
@@ -14306,7 +14310,7 @@ impl Program {
 
     /// Sized iterator receivers covered by IntoIterator's identity impl.
     pub fn is_dyn_iterator_wrapper(&self, ty: Ty) -> bool {
-        let (Ty::Ref(true, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object))) = ty else { return false };
+        let (Ty::Ref(true, Ty::Dyn(object) | Ty::Box(Ty::Dyn(object))) | Ty::Box(Ty::Dyn(object))) = ty else { return false };
         let principal = crate::types::dyn_autos(object).0.split('<').next().unwrap_or("").trim();
         !self.user_traits.contains("IntoIterator") && !self.user_traits.contains("Iterator")
             && self.trait_or_super(principal.path_tail().unwrap_or(principal), "Iterator")
@@ -14314,8 +14318,9 @@ impl Program {
 
     pub fn boxed_dyn_iterator_method(&self, ty: Ty, method: &str) -> Option<u32> {
         // (and of a `&mut dyn Iterator`, std's `impl<I: Iterator + ?Sized> Iterator for &mut I`: its by-value
-        // adapters take the reference itself, `objs.chain(..)` with `objs: &mut dyn Iterator<Item = &Path>` (cc))
-        let by_ref = matches!(ty, Ty::Ref(true, Ty::Dyn(_)));
+        // adapters take the reference itself, `objs.chain(..)` with `objs: &mut dyn Iterator<Item = &Path>` (cc); and of
+        // a `&mut Box<dyn Iterator>`, `lines.by_ref().take(2)`)
+        let by_ref = matches!(ty, Ty::Ref(true, Ty::Dyn(_) | Ty::Box(Ty::Dyn(_))));
         if !matches!(ty, Ty::Box(Ty::Dyn(_))) && !by_ref {
             return None;
         }
@@ -22876,6 +22881,24 @@ impl Program {
         value.ok().filter(|&t| !self.has_param(t))
     }
 
+    /// The result of the trait's method that placeholder sid's bound gives, `Self::Item` of `fn next(&self) -> Self::Item`:
+    /// where another trait's bound binds the name (`T: A + B<Item = u8>`), with the trait that declares the method
+    pub fn declared_result(&self, sid: u32, method: u32) -> Ty {
+        let sig = &self.sigs[method as usize];
+        if let Ty::Assoc(projection) = sig.ret && projection.base == Ty::Param(0)
+            && let Some(tr) = sig.trait_of.as_deref()
+            && self.assoc_bounds.contains_key(&(tr.to_string(), projection.name.clone()))
+            && self.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| bounds.iter().any(|b| {
+                b.contains('=') && b.split('<').next().unwrap_or(b).trim().path_tail() != tr.path_tail()
+                    && crate::ast_summary::assoc_bindings(b).iter().any(|(name, _)| *name == projection.name)
+            }))
+        {
+            let name = format!("{}{tr}:{}", crate::ast_types::TRAIT_ASSOC, projection.name);
+            return Ty::Assoc(intern_assoc(AssocTy { base: projection.base, name }));
+        }
+        sig.ret
+    }
+
     /// The associated type of placeholder sid as the trait tr of a path has it, `<T as A>::Item` of `T: B<Item = u8> +
     /// A`: that of its own bound where another trait's binds the name, else that of the first bound that declares it
     fn assoc_placeholder_of_trait(&self, sid: u32, name: &str, tr: Option<&str>) -> Option<u32> {
@@ -26862,10 +26885,21 @@ impl Program {
             let mut k = 0;
             while k < traits.len() && traits.len() < 64 {
                 for sup in self.trait_supers.get(&traits[k]).into_iter().flatten() {
-                    // (`trait Num: Mul`: the type itself is the right side of its operator; of another right side
-                    // written, `Mul<f32>`, it is not looked up)
-                    if a.name == "Output" && self.right_side_is_self(crate::traits::trait_name(sup)) {
-                        return (!sup.contains('<')).then(|| self.assoc_of_targs(base, crate::traits::trait_name(sup), &[base], "Output")).flatten();
+                    // (`trait Num: Mul`: the type itself is the right side of its operator, unless the trait writes
+                    // another, `Mul<f32>`; trait_supers has the name alone)
+                    let operator = crate::traits::trait_name(sup);
+                    if a.name == "Output" && self.right_side_is_self(operator) {
+                        let written = self.trait_super_args.get(&traits[k]);
+                        let right = match written.and_then(|(_, sups)| sups.iter().find(|s| crate::traits::trait_name(s) == operator)) {
+                            None => return self.assoc_of_targs(base, operator, &[base], "Output"),
+                            Some(sup) => crate::ast_summary::bound_args(sup).and_then(|(_, arguments)| match arguments.as_slice() {
+                                [right] if written.is_some_and(|(parameters, _)| parameters.is_empty()) => self.pred_subject(right, "", sig, &[], args),
+                                _ => None,
+                            }),
+                        };
+                        if let Some(output) = right.and_then(|right| self.assoc_of_targs(base, operator, &[right], "Output")) {
+                            return Some(output);
+                        }
                     }
                     let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
                     if !traits.contains(&sup) {
@@ -28772,7 +28806,9 @@ impl Program {
             }
         }
         if unresolved.is_some() {
-            return unresolved;
+            // (std's `impl<I: Iterator + ?Sized> Iterator for Box<I>` is not for a slice, whose box is an IntoIterator)
+            let boxed_slice = std_impls && matches!(t, Ty::Box(Ty::Slice(_))) && matches!(name, "Item" | "IntoIter");
+            return boxed_slice.then(|| self.std_into_iter_assoc(t, name)).flatten().or(unresolved);
         }
         if let Some((projection, _)) = declared {
             return Some(Ty::Struct(projection));
@@ -29387,9 +29423,11 @@ impl Program {
     }
 
     pub fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
-        // An array's item is known before its IntoIter adapter is selected.
-        if name == "Item" && let Ty::Array(element, _) = t {
-            return Some(*element);
+        // An array's item is known before its IntoIter adapter is selected, and a boxed slice's
+        match t {
+            Ty::Array(element, _) if name == "Item" => return Some(*element),
+            Ty::Box(Ty::Slice(element)) if name == "Item" => return Some(**element),
+            _ => {}
         }
         let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.std_method(sid, "next").is_some());
         // (a method's result for the receiver type `recv`: the impl's parameters solved from its self type)
@@ -29413,7 +29451,7 @@ impl Program {
             // (an iterator is its own, and `&mut I` of one: its Item was looked for already, by the Iterator impl)
             t if is_iter(t) => return (name == "IntoIter").then_some(t),
             Ty::Ref(true, i) if is_iter(*i) => return if name == "IntoIter" { Some(t) } else { self.assoc_of(*i, "Item") },
-            Ty::Ref(m, Ty::Slice(e) | Ty::Array(e, _)) => slice_iter(m, **e)?,
+            Ty::Ref(m, Ty::Slice(e) | Ty::Array(e, _) | Ty::Box(Ty::Slice(e))) => slice_iter(m, **e)?,
             Ty::Array(e, n) if self.struct_index.contains_key("__ArrayIntoIter") => {
                 let base = self.struct_index["__ArrayIntoIter"];
                 Ty::Struct(self.instantiate(base, vec![*e, Ty::Array(intern(Ty::Unit), n)]).ok()?)
@@ -29426,6 +29464,8 @@ impl Program {
                 }
                 Ty::Struct(self.instantiate(c, vec![slice_iter(false, *e)?, *e]).ok()?)
             }
+            // (a boxed slice's is its Vec's)
+            Ty::Box(Ty::Slice(e)) => Ty::Struct(self.instantiate(*self.struct_index.get("IntoIter")?, vec![**e]).ok()?),
             // (`&Vec<T>` / `&mut Vec<T>`: what `for x in &v` iterates, when the collection's own into_iter takes it by
             // value; a collection's into_iter of `&self` is its own)
             // (a prelude collection's into_iter the program does not call is left out of the prelude: std's takes the
@@ -36885,6 +36925,35 @@ impl Program {
         match (tr.name.as_str(), method.name.as_str()) {
             ("Index", "index") => Some(false),
             ("IndexMut", "index_mut") => Some(true),
+            _ => None,
+        }
+    }
+
+    /// `Extend::extend(&mut v, xs)`, `Vec::extend(..)`, `<Vec<u8> as Extend<&u8>>::extend(..)`: whether the path (with the
+    /// type q before it) is the `extend` of std's trait or of its collections, and the type that it writes, if it does. A
+    /// plain path's is one of std's collections or one of these type parameters
+    pub fn std_extend_path(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path, parameters: &[(String, Ty)]) -> Option<Option<crate::parse::Ty>> {
+        use crate::parse::{Path, Seg, Ty as PTy};
+        let [prefix @ .., method] = p.segs.as_slice() else { return None };
+        if method.name != "extend" || !method.args.is_empty() || self.user_traits.contains("Extend") {
+            return None;
+        }
+        let from_std = |modules: &[Seg]| {
+            modules.is_empty() && !p.global || std_module_prefix(modules.iter().map(|s| (s.name.as_str(), s.args.is_empty())))
+        };
+        let by_trait = |modules: &[Seg]| from_std(modules) || matches!(modules, [module] if module.name == "iter" && !p.global);
+        match (q, prefix) {
+            (Some(q), [] | [.., _]) if prefix.last().is_none_or(|tr| tr.name == "Extend" && by_trait(&prefix[..prefix.len() - 1])) => {
+                Some((!matches!(q, PTy::Infer)).then(|| q.clone()))
+            }
+            (None, [modules @ .., owner]) if owner.name == "Extend" => by_trait(modules).then_some(None),
+            (None, [modules @ .., owner]) => {
+                let collection = matches!(owner.name.as_str(), "Vec" | "VecDeque" | "BinaryHeap" | "LinkedList" | "HashSet" | "BTreeSet" | "HashMap" | "BTreeMap" | "String")
+                    && from_std(modules)
+                    && self.struct_index.get(owner.name.as_str()).is_some_and(|&sid| self.is_prelude_struct(sid));
+                let parameter = modules.is_empty() && !p.global && owner.args.is_empty() && parameters.iter().any(|(name, _)| *name == owner.name);
+                (collection || parameter).then(|| Some(PTy::Path(None, Path { segs: prefix.to_vec(), ..p.clone() })))
+            }
             _ => None,
         }
     }

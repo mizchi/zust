@@ -58,7 +58,7 @@ impl Cx<'_> {
                     "std::collections::hash::map::HashMap" if def.args.get(2).is_some_and(|&hasher| self.prog.tn(hasher) == "RandomState") => 2,
                     "std::collections::hash::set::HashSet" if def.args.get(1).is_some_and(|&hasher| self.prog.tn(hasher) == "RandomState") => 1,
                     "core::ops::control_flow::ControlFlow" if def.args.get(1) == Some(&Ty::Unit) => 1,
-                    "std::sync::lazy_lock::LazyLock" | "core::cell::lazy::LazyCell" if matches!(def.args[..], [value, Ty::Fn(f)] if f.params.is_empty() && f.ret == value) => 1,
+                    "std::sync::lazy_lock::LazyLock" | "core::cell::lazy::LazyCell" if matches!(def.args[..], [value, Ty::Fn(f)] if f.params.is_empty() && f.ret == value && !f.is_unsafe && !f.foreign_abi) => 1,
                     _ => def.args.len(),
                 };
                 let mut args = vec!["'_".to_owned(); lifetimes];
@@ -270,6 +270,7 @@ fn std_path(name: &str) -> Option<&'static str> {
         "RwLockWriteGuard" => "std::sync::poison::rwlock::RwLockWriteGuard",
         "OnceLock" => "std::sync::once_lock::OnceLock",
         "LazyLock" => "std::sync::lazy_lock::LazyLock",
+        "LazyCell" => "core::cell::lazy::LazyCell",
         "VecDeque" => "alloc::collections::vec_deque::VecDeque",
         "BinaryHeap" => "alloc::collections::binary_heap::BinaryHeap",
         "LinkedList" => "alloc::collections::linked_list::LinkedList",

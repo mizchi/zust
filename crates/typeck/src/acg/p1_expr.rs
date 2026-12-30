@@ -1656,7 +1656,7 @@ impl Cx<'_> {
     }
 
     /// An independently typed expression can coerce even inside a trait method's argument.
-    fn expr_with_fixed_type(&mut self, e: &Expr, ty: Ty) -> R<V> {
+    pub(crate) fn expr_with_fixed_type(&mut self, e: &Expr, ty: Ty) -> R<V> {
         let trait_pick = std::mem::take(&mut self.trait_pick);
         let result = self.expr(e, Some(ty));
         self.trait_pick = trait_pick;
@@ -8761,6 +8761,10 @@ impl Cx<'_> {
                         self.bk.activate = Some((borrow, reservation));
                     }
                 }
+                // (the items of `it` that `it.by_ref().find(..)` gives: not the loan of `it`)
+                if let Some(mark) = recv_mark.filter(|_| self.bk_on() && matches!(self.peek(recv), Some(Ty::Ref(true, _)))) {
+                    self.recv_apart_begin(id, receiver, mark, true, None);
+                }
                 let result = self.call_fn(id, Some((fat, receiver)), &args, tf, expected, SP);
                 self.bk_call_temps_end(first_temp);
                 return result;
@@ -9132,7 +9136,10 @@ impl Cx<'_> {
                 .and_then(|ty| self.recv_apart(decl, ty).map(|split| (ty, split)));
             if let Some((ty, split)) = pinned {
                 self.recv_apart_begin(decl, ty, mark, true, Some(split))
-            } else if self.static_result(ds) {
+            } else if self.static_result(ds)
+                // (the items of the object that `it.by_ref()` or a `&mut it` gives: not the loan of `it`)
+                || matches!(ds.params[0], Ty::Ref(true, _)) && matches!(self.peek(recv), Some(Ty::Ref(true, _))) && self.bk_ret_names_no_region(decl)
+            {
                 self.recv_apart_begin(decl, ds.params[0], mark, true, None)
             } else {
                 None
@@ -12255,9 +12262,22 @@ impl Cx<'_> {
             && !self.prog.tdb.user.contains("From")
             && let Some(source) = self.peek(x)
             && let Ok(target) = self.parse_ty(q)
-            && let Some(result) = self.path_from_as_std(p, x, source, Some(target), expected)
         {
-            return result;
+            // (x of the source that the trait's argument writes, where it is one of these conversions)
+            let by_parts = match (source, target) {
+                (Ty::Array(..), Ty::Struct(sid)) | (Ty::Struct(sid), Ty::Array(..)) => self.prog.is_tuple(sid),
+                _ => false,
+            };
+            if by_parts {
+                self.from_source_args(p, cargs)?;
+            }
+            if let Some(result) = self.path_from_as_std(p, x, source, Some(target), expected) {
+                return result;
+            }
+            // (no crate can write another impl between the two)
+            if by_parts && self.user_code && [source, target].into_iter().all(|t| !has_hole(self.prog, t) && !self.prog.has_param(t) && !self.prog.names_placeholder(t, 0)) {
+                return err(p.pos, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(source), self.prog.tn(target)));
+            }
         }
         // (`<u16 as From<u8>>::from(x)`, what `T::from(byte)` with `T: From<u8>` becomes for T = u16 (cmov's
         // word_to_slice): std's widening conversion, a cast, also where the program names NonZero and the prelude's
@@ -12965,6 +12985,9 @@ impl Cx<'_> {
             {
                 return r;
             }
+        }
+        if let Some(result) = self.extend_path_call(func, cargs)? {
+            return Ok(result);
         }
         if let Some(e) = self.prim_method_call(c) {
             // The written scalar type supplies the argument of a by-value byte conversion.

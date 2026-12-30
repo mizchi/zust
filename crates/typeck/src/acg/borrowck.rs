@@ -4420,7 +4420,7 @@ impl Cx<'_> {
         // finishes. Iterator::Item can borrow the input the iterator holds,
         // but its lifetime cannot come from the call to next(&mut self).
         let borrowed = match self.bk.locals[it as usize].ty {
-            Ty::Ref(true, inner @ Ty::Struct(_)) if self.prog.implements(*inner, "Iterator") => Some(*inner),
+            Ty::Ref(true, inner @ (Ty::Struct(_) | Ty::Box(Ty::Dyn(_)))) if self.prog.implements(*inner, "Iterator") => Some(*inner),
             // (and so for std's adapters of one whose items are I's, `i.by_ref().take(2)`'s `Take<&mut I>`)
             ty @ Ty::Struct(_) => self.bk_adapted_mut_iterator(ty, 0),
             _ => None,
@@ -4460,7 +4460,7 @@ impl Cx<'_> {
             return None;
         }
         self.prog.structs[sid as usize].args.iter().find_map(|&arg| match arg {
-            Ty::Ref(true, inner @ Ty::Struct(_)) if self.prog.implements(*inner, "Iterator") => Some(*inner),
+            Ty::Ref(true, inner @ (Ty::Struct(_) | Ty::Box(Ty::Dyn(_)))) if self.prog.implements(*inner, "Iterator") => Some(*inner),
             arg @ Ty::Struct(_) => self.bk_adapted_mut_iterator(arg, depth + 1),
             _ => None,
         })
@@ -4473,6 +4473,22 @@ impl Cx<'_> {
         } else {
             sources
         }
+    }
+
+    /// A hidden local of the items of an iterator of type ty that copy out of what the iterated values point to
+    /// (bk_iter_copies_referent): each loan of its sources gives way to what the borrowed local holds
+    pub(crate) fn bk_referent_sources(&mut self, ty: Ty, sources: &[Src]) -> u32 {
+        let mut held: Vec<Src> = vec![];
+        for &source in sources {
+            let local = match source {
+                Src::Loan(loan) => self.bk.loans[loan as usize].place.local,
+                Src::Local(local) => local,
+            };
+            if !held.contains(&Src::Local(local)) && self.bk.locals.get(local as usize).is_some_and(|l| l.refs) {
+                held.push(Src::Local(local));
+            }
+        }
+        self.bk_scope_sources(ty, held)
     }
 
     fn bk_scope_sources(&mut self, ty: Ty, sources: Vec<Src>) -> u32 {
@@ -5955,6 +5971,9 @@ impl Cx<'_> {
         }
         let mut d = vec![];
         self.bk_direct_through(e, &mut d);
+        if d.is_empty() && matches!(t, Ty::Struct(_)) {
+            self.bk_adapted_block_local(e, t, &mut d);
+        }
         if d.is_empty() {
             return;
         }
@@ -5965,6 +5984,32 @@ impl Cx<'_> {
         self.bk_ev(Ev::Def(id, d));
         self.bk.block_val.insert(blk as *const crate::parse::Block as usize, id);
         self.bk.scope_temps.push((self.scopes.len().saturating_sub(2), id));
+    }
+
+    /// An adapter over a `&mut` of a local, a block's value: `let c = { let mut it = v.iter(); it.by_ref().take(2) };`
+    /// holds the loan of `it` (E0597). The loans among the innermost frame's sources of a local whose type the
+    /// adapter's `&mut` points to
+    #[cold]
+    fn bk_adapted_block_local(&self, e: &Expr, t: Ty, out: &mut Vec<Src>) {
+        let Expr::MethodCall(recv, ..) = strip_paren(e) else { return };
+        let Some(iterated) = self.bk_adapted_mut_iterator(t, 0) else { return };
+        let mut root = &**recv;
+        while let Expr::MethodCall(inner, ..) = strip_paren(root) {
+            root = inner;
+        }
+        let root = match strip_paren(root) {
+            Expr::Ref(true, place) => place,
+            root => root,
+        };
+        let Some((place, _)) = self.bk_place(root) else { return };
+        for &source in self.bk.frames.last().into_iter().flatten() {
+            if let Src::Loan(id) = source
+                && let loan = &self.bk.loans[id as usize].place
+                && loan.local == place.local && loan.proj.is_empty() && self.bk.locals[loan.local as usize].ty == iterated
+            {
+                out.push(source);
+            }
+        }
     }
 
     /// A `match` or an `if let` (e, of type t if known) whose value may hold what a binding of an arm owns: a hidden
@@ -7958,8 +8003,9 @@ impl Cx<'_> {
                     }
                     // (a box's value or the box itself: `|| boxed.run()` of a `run(self)`, `|| for x in
                     // boxed.into_iter() {}`)
+                    // (an array of Copy items is copied out)
                     if matches!(pt, Ty::Box(_)) || matches!(pt, Ty::Array(..)) && m == "into_iter" {
-                        return prog.method_takes_self(pt, m, self.edition());
+                        return prog.method_takes_self(pt, m, self.edition()) && (matches!(pt, Ty::Box(_)) || !is_copy(prog, pt, 0));
                     }
                     let Ty::Struct(sid) = pt else { return false };
                     let by_value = |id: u32| {

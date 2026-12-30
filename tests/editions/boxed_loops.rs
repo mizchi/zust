@@ -58,10 +58,40 @@ fn first<I: IntoIterator>(i: I) -> Option<I::Item> {
     iter.next()
 }
 
+// (so are the method calls on a type parameter's value)
+fn each<I: IntoIterator>(i: I)
+where
+    I::Item: Kind,
+{
+    for x in i.into_iter() {
+        println!("each: {}", x.kind());
+    }
+}
+
+fn every<I: IntoIterator + Clone>(i: &I) -> Vec<I::Item> {
+    i.clone().into_iter().collect::<Vec<_>>()
+}
+
+// (the elements that `extend` puts in are an array's or a box's own)
+fn extended(a: [D; 2], b: Box<[D]>) -> Vec<D> {
+    let mut v = Vec::new();
+    v.extend(a);
+    v.extend(b);
+    v
+}
+
 #[allow(warnings)]
 fn main() {
     for x in stream([D(16), D(17)]).iter {
         println!("stream: {}", kind(&x));
+    }
+    each([D(20), D(21)]);
+    each(vec![D(22), D(23)].into_boxed_slice());
+    let mut n: u8 = every(&[1u8, 2]).into_iter().sum();
+    n += every(&Box::new([3u8, 4])).into_iter().sum::<u8>();
+    println!("every: {n}");
+    for x in extended([D(24), D(25)], vec![D(26)].into()) {
+        println!("extended: {}", kind(&x));
     }
     println!("first: {}", kind(&first([D(18), D(19)]).unwrap()));
     let a = [D(1), D(2)];

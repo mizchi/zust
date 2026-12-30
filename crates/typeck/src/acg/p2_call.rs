@@ -5068,11 +5068,7 @@ impl Cx<'_> {
             }
             // Resolve I: IntoIterator on the generic receiver before
             // applying the edition fallback for a concrete array or box.
-            let via_bound = matches!(ty, Some(Ty::Array(..) | Ty::Box(Ty::Slice(_))))
-                && !self.env.params.is_empty()
-                && matches!(self.gen_ty(recv, 0), Some(Ty::Param(i)) if self.prog.sigs[self.root as usize].generics.get(i as usize)
-                    .is_some_and(|(_, bounds)| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).rsplit("::").next() == Some("IntoIterator")
-                        || self.prog.bound_implies(b, &["IntoIterator"], false, 0))));
+            let via_bound = ty.is_some_and(|t| self.into_iter_by_bound(recv, t));
             let explicit = via_bound || self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr.rsplit("::").next() == Some("IntoIterator"));
             let target = match ty {
                 Some(Ty::Box(inner @ Ty::Box(_))) if !explicit => Some(*inner),
@@ -8050,6 +8046,22 @@ impl Cx<'_> {
                     Place::Mem(a, o, Ty::Struct(sid)) => break (a, o, sid),
                     Place::Mem(a, o, rt @ (Ty::Ref(_, Ty::Dyn(tr)) | Ty::Box(Ty::Dyn(tr)))) => {
                         let mut fat = self.addr_plus(a, o);
+                        // (std's `Iterator for &mut I` with I the box: an adapter takes the reference to it)
+                        if let Ty::Box(_) = rt && let Some(receiver @ Ty::Ref(true, _)) = receiver_type
+                            && receiver == Ty::Ref(true, intern(rt)) && self.explicit_trait.is_none()
+                            && let Some(id) = prog.boxed_dyn_iterator_method(receiver, method)
+                        {
+                            if self.bk_on() {
+                                self.bk_mut_use(recv);
+                            }
+                            let args = margs.iter().collect::<Vec<_>>();
+                            let apart = if self.bk_on() && self.items_of_iterated(id) { self.iter_items_apart(recv_mark, &[rt]) } else { None };
+                            let r = self.call_fn(id, Some((fat, receiver)), &args, tf, expected, SP);
+                            if let Some(t0) = apart {
+                                self.bk_call_temps_end(t0);
+                            }
+                            return r;
+                        }
                         // (a copy of a reference's pair, as `(*p).m()` takes: an argument that reassigns the reference,
                         // `b.f({ b = c; 1 })`, must not give the call the new object's table)
                         if matches!(rt, Ty::Ref(..)) && !margs.is_empty() {
@@ -9803,20 +9815,25 @@ impl Cx<'_> {
             let mut srcs = self.bk_frame_end();
             // The iterator is live during extend, but only the
             // yielded items can carry loans into the destination collection.
-            if matches!(method, "extend" | "__extend_ref")
+            if matches!(method, "extend" | "__extend_ref" | "__extend_pair_refs")
                 && matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap" | "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList")
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
                 && let [arg] = margs.as_slice()
                 && let Some((place, Some(iter))) = self.bk_place(arg)
                 && place.proj.is_empty()
                 && let Ty::Struct(iter) = self.strip_refs(iter)
-                && let Some(&item) = self.prog.structs[sid as usize].args.first()
+                && let Some(&first) = self.prog.structs[sid as usize].args.first()
             {
+                let from_copies = matches!(self.std_struct_name(iter), "Copied" | "Cloned");
+                let copied = method != "extend" || from_copies;
+                // (a map takes the pairs of an array, `m.extend([("k", 1)])`, or copies the keys and the values)
+                let item = match self.std_struct_name(sid) {
+                    "HashMap" | "BTreeMap" if from_copies => self.prog.assoc_of(Ty::Struct(iter), "Item").unwrap_or(first),
+                    _ => first,
+                };
                 for src in &mut srcs {
                     if *src == borrowck::Src::Local(place.local) {
                         let stored = self.bk.iter_items.get(&place.local).copied().unwrap_or(place.local);
-                        let copied = !matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap")
-                            && (method == "__extend_ref" || matches!(self.std_struct_name(iter), "Copied" | "Cloned"));
                         *src = borrowck::Src::Local(if copied { self.bk_copy_out_of(stored, item) } else { stored });
                     }
                 }
@@ -10385,19 +10402,31 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether `recv.into_iter()` with recv an array or a boxed slice is a type parameter's by its bound, `i: I` of an
+    /// `I: IntoIterator`: by value in every edition
+    pub(crate) fn into_iter_by_bound(&self, recv: &Expr, t: Ty) -> bool {
+        matches!(t, Ty::Array(..) | Ty::Box(Ty::Slice(_)))
+            && !self.env.params.is_empty()
+            && matches!(self.gen_ty(recv, 0), Some(Ty::Param(i)) if self.prog.sigs[self.root as usize].generics.get(i as usize)
+                .is_some_and(|(_, bounds)| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).rsplit("::").next() == Some("IntoIterator")
+                    || self.prog.bound_implies(b, &["IntoIterator"], false, 0))))
+    }
+
     /// The error of a closure written for a type parameter bounded by Send or Sync that lacks it by a variable it captures,
     /// of a type made of the generic fn's type parameters, as its body uses the variable: a `&T` where it only reads it
     /// (T Sync), the whole of it where it names none of its parts. (What the closure's type alone tells is caller_lacks')
     #[cold]
     #[inline(never)]
-    fn capture_lacks_auto(&self, sig: &FnSig, args: &[Ty], expressions: &[&Expr]) -> Option<(Sp, String)> {
+    fn capture_lacks_auto(&self, sig: &FnSig, args: &[Ty], expressions: &[&Expr], skip: usize) -> Option<(Sp, String)> {
         let prog = self.prog;
         let asks = |bounds: &[String]| ["Send", "Sync"].into_iter().find(|tr| bounds.iter().any(|b| b == tr) && !prog.user_traits.contains(*tr));
-        let mut closures = expressions.iter().map(|e| strip_paren(e)).filter(|e| matches!(e, Expr::Closure(..)));
-        let (closure, None) = (closures.next()?, closures.next()) else { return None };
-        let (sid, asked) = sig.generics.iter().zip(args).find_map(|((_, bounds), &t)| match t {
-            Ty::Struct(sid) if prog.is_closure(prog.base_of(sid)) => asks(bounds).map(|tr| (sid, tr)),
-            _ => None,
+        // (the closure written for the parameter that asks, `run(f, || {})` with `F: Send`: none for F)
+        let (closure, sid, asked) = sig.generics.iter().zip(args).enumerate().find_map(|(k, ((_, bounds), &t))| {
+            let Ty::Struct(sid) = t else { return None };
+            let asked = asks(bounds).filter(|_| prog.is_closure(prog.base_of(sid)))?;
+            let at = sig.params.iter().position(|&p| p == Ty::Param(k as u8))?.checked_sub(skip)?;
+            let closure = strip_paren(expressions.get(at)?);
+            matches!(closure, Expr::Closure(..)).then_some((closure, sid, asked))
         })?;
         let def = prog.closures.get(prog.closure_of_struct.get(&prog.base_of(sid))?)?;
         prog.structs[sid as usize].fields.iter().zip(&def.captures).enumerate().find_map(|(i, (field, name))| {
@@ -10434,6 +10463,24 @@ impl Cx<'_> {
         (self.prog.names_placeholder(t, 0)).then(|| self.prog.tdb.caller_lacks(self.prog, t, "Send", "", None, &[], &[])).flatten()
     }
 
+    /// What a `move` closure that uses the part of a variable of type t with these names from it holds: the part, or what
+    /// it is behind, a reference, a Box or a value that implements Drop
+    fn captured_part(&self, t: Ty, names: &[String]) -> Ty {
+        let prog = self.prog;
+        let mut part = t;
+        let mut dropped = None;
+        for name in names {
+            let Ty::Struct(sid) = part else { break };
+            let def = &prog.structs[sid as usize];
+            let Some(&(_, field, _)) = def.fields.iter().find(|field| field.0 == *name).filter(|_| !def.is_enum) else { break };
+            if dropped.is_none() && prog.drop_impls.contains(&prog.base_of(sid)) {
+                dropped = Some(part);
+            }
+            part = field;
+        }
+        dropped.filter(|_| !prog.implements(part, "Copy")).unwrap_or(part)
+    }
+
     /// A closure written in a spawn call: its free variables, before the call is evaluated (one given as a value is
     /// check_spawn_value's, after)
     fn check_spawn_closure(&self, c: &Expr) -> R<()> {
@@ -10442,11 +10489,23 @@ impl Cx<'_> {
         };
         for n in crate::ast_closure::free_vars(strip_paren(c)) {
             let Some((_, t)) = self.lookup(&n) else { continue };
-            if not_send(self.prog, t) {
-                return Err(self.at(*cpos, format!("`{}` cannot be sent between threads safely", self.prog.tn(t))));
-            }
-            if let Some(message) = self.param_not_send(t) {
-                return Err(self.at(*cpos, message));
+            // (from edition 2021 a closure that uses fields of the variable alone captures those)
+            let parts = if self.edition() >= 2021 && self.prog.has_places(t) {
+                crate::ast_closure::captured_parts(strip_paren(c), &n)
+            } else {
+                crate::ast_closure::Captured::Whole
+            };
+            let held = match &parts {
+                crate::ast_closure::Captured::Parts(parts) => parts.iter().map(|names| self.captured_part(t, names)).collect(),
+                _ => vec![t],
+            };
+            for held in held {
+                if not_send(self.prog, held) {
+                    return Err(self.at(*cpos, format!("`{}` cannot be sent between threads safely", self.prog.tn(held))));
+                }
+                if !matches!(parts, crate::ast_closure::Captured::Unknown) && let Some(message) = self.param_not_send(held) {
+                    return Err(self.at(*cpos, message));
+                }
             }
             if !*mv
                 && !crate::ast_closure::moves_capture_by(strip_paren(c), std::slice::from_ref(&n), &|p, _| borrowck::pat_moves(self.prog, p, t, 0))
@@ -13241,7 +13300,7 @@ impl Cx<'_> {
             return;
         }
         match t {
-            Ty::Ref(true, x @ Ty::Struct(_)) => out.push(*x),
+            Ty::Ref(true, x @ (Ty::Struct(_) | Ty::Box(Ty::Dyn(_)))) => out.push(*x),
             Ty::Struct(s) => {
                 let base = self.prog.base_of(s);
                 if !self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
@@ -13948,7 +14007,10 @@ impl Cx<'_> {
             && self.prog.is_placeholder(placeholder)
             && let Some(arguments) = self.placeholder_bound_targs(placeholder, tr)
         {
-            for (slot, argument) in sol.iter_mut().skip(1).zip(arguments) {
+            // (only the trait's own parameters: the prelude writes some of std's traits without theirs, `trait Extend
+            // { fn extend<I>(..) }`, where the bound's `u8` is no `I`)
+            let own = self.prog.trait_ngen.get(tr).copied().unwrap_or(usize::MAX);
+            for (slot, argument) in sol.iter_mut().take(own).skip(1).zip(arguments) {
                 if slot.is_none() {
                     *slot = argument;
                 }
@@ -16401,8 +16463,8 @@ impl Cx<'_> {
             return err(span, e);
         }
         // (a closure given for an `F: Send`, by how its body uses what it captures, `run(|| show(&a))`: a `&T`, T Sync)
-        if self.user_code && self.env_rigid && let Some((expressions, ..)) = expressions
-            && let Some((at, message)) = self.capture_lacks_auto(&sig, &args, expressions)
+        if self.user_code && self.env_rigid && let Some((expressions, skip, _)) = expressions
+            && let Some((at, message)) = self.capture_lacks_auto(&sig, &args, expressions, skip)
         {
             return Err(self.at(at, message));
         }
@@ -17070,6 +17132,19 @@ impl Cx<'_> {
                 let tr = tr.rsplit("::").next().unwrap_or(tr);
                 fit.retain(|&c| base(c).map(|b| b.rsplit("::").next().unwrap_or(b)) == Some(tr));
             }
+            // (`(&mut s).into_iter()` with impls for `&S` and for `&mut S`: the receiver tells the one of its own type)
+            if matches!(at, Ty::Ref(..)) && fit.len() > 1 {
+                let own_type = |c: u32| {
+                    let sig = &self.prog.sigs[c as usize];
+                    sig.params.first().is_some_and(|&pt| self.prog.match_ty_exact(pt, at, &mut vec![None; sig.generics.len()]))
+                };
+                if fit.iter().any(|&c| own_type(c)) {
+                    fit.retain(|&c| own_type(c));
+                    if let [one] = fit[..] && !inherent {
+                        return one;
+                    }
+                }
+            }
             let one_trait = fit.windows(2).all(|w| base(w[0]) == base(w[1]));
             if fit.len() > 1 && one_trait && !inherent {
                 // (a generic impl's result with its parameters as the argument solves them: `impl<T> From<T> for
@@ -17589,6 +17664,9 @@ impl Cx<'_> {
         let named = self.explicit_trait.as_ref().filter(|(m, _)| m == "into").map(|(_, tr)| tr.rsplit("::").next().unwrap_or(tr) == "Into");
         if named == Some(false) || self.prog.tdb.user.contains("From") || self.prog.tdb.user.contains("Into") || user_trait_method(self, "into") {
             return None;
+        }
+        if self.is_rc_str_as_bytes(source, target) {
+            return Some(self.expr_with_fixed_type(recv, source).map(|(value, _)| (value, target)));
         }
         let ne = self.std_conversion(recv, source, target)?;
         Some(self.expr(ne, Some(target)))
@@ -24859,7 +24937,9 @@ impl Cx<'_> {
             && (prefix.is_empty() || crate::program::std_module_prefix(prefix.iter().map(|s| (s.name.as_str(), s.args.is_empty()))))
             && cargs.len() == 1
         {
-            if let Expr::Array(_) = &cargs[0] {
+            // (a value that is an array too, `let a = [("x", 1)]; HashMap::from(a)`)
+            let std_owner = || self.prog.struct_index.get(owner.name.as_str()).is_some_and(|&sid| self.prog.is_prelude_struct(sid));
+            if matches!(&cargs[0], Expr::Array(_)) || matches!(self.peek(&cargs[0]), Some(Ty::Array(..))) && std_owner() {
                 return Some(Expr::Call(func.clone(), vec![crate::acg::vec_from(cargs[0].clone())]));
             }
         }

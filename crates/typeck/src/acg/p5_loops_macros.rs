@@ -1011,9 +1011,10 @@ impl Cx<'_> {
             t = *inner;
             around.push(t);
         }
+        let by_bound = called && self.into_iter_by_bound(base, written);
         match t {
-            Ty::Box(Ty::Slice(_)) if called && self.edition() < 2024 => name = "iter",
-            Ty::Array(..) if called && t == written && self.edition() < 2021 && self.user_code => name = "iter",
+            Ty::Box(Ty::Slice(_)) if called && self.edition() < 2024 && !by_bound => name = "iter",
+            Ty::Array(..) if called && t == written && self.edition() < 2021 && self.user_code && !by_bound => name = "iter",
             Ty::Struct(sid) if called && t != written && prog.std_method(sid, "into_iter").is_none() && prog.std_method(sid, "next").is_none()
                 && prog.trait_fn_for("IntoIterator", "into_iter", Ty::Ref(false, intern(t))).is_some() =>
             {
@@ -5523,6 +5524,9 @@ impl Cx<'_> {
         }
         // (`NonZeroU16::from(n)` itself is by the prelude's impl)
         let by_impl = matches!(source, Ty::Struct(sid) if self.std_struct_name(sid) == "NonZero") && owner.name != "From";
+        if self.is_rc_str_as_bytes(source, target) {
+            return Some(self.expr_with_fixed_type(x, source).map(|(value, _)| (value, target)));
+        }
         if !by_impl && self.may_convert_as_std(source) && let Some(ne) = self.std_conversion(x, source, target) {
             return Some(self.expr(ne, Some(target)));
         }
@@ -5534,6 +5538,16 @@ impl Cx<'_> {
             return Some(self.call_fn(id, None, &[x], None, Some(target), SP));
         }
         None
+    }
+
+    /// An `Rc<str>` or an `Arc<str>` into the `Rc<[u8]>` or `Arc<[u8]>` of its bytes: the same pointer, to the same
+    /// allocation with its counts
+    pub(crate) fn is_rc_str_as_bytes(&self, source: Ty, target: Ty) -> bool {
+        let (Ty::Struct(from), Ty::Struct(to)) = (source, target) else { return false };
+        let name = self.std_struct_name(from);
+        matches!(name, "Rc" | "Arc") && self.std_struct_name(to) == name
+            && self.prog.structs[from as usize].args.first() == Some(&Ty::Str)
+            && matches!(self.prog.structs[to as usize].args.first(), Some(Ty::Slice(Ty::U8)))
     }
 
     /// Whether `x.into()` / `X::from(x)` of an x of this type may be one of `std_conversion`'s
@@ -5562,8 +5576,9 @@ impl Cx<'_> {
         let parts = |of: Ty, item: Ty, n: i64| tuple(of) && args(of).len() as i64 == n && args(of).iter().all(|&a| a == item);
         // (`__exr_x`: the value converted)
         let block = match (source, target) {
-            (Ty::Array(item, n), _) if parts(target, *item, n as i64) => Some((n as usize, true)),
-            (_, Ty::Array(item, n)) if parts(source, *item, n as i64) => Some((n as usize, false)),
+            // (std has them for tuples of up to twelve)
+            (Ty::Array(item, n), _) if n <= 12 && parts(target, *item, n as i64) => Some((n as usize, true)),
+            (_, Ty::Array(item, n)) if n <= 12 && parts(source, *item, n as i64) => Some((n as usize, false)),
             _ => None,
         }.map(|(n, from_array)| {
             let list = (0..n).map(|i| format!("__exr_x{i},")).collect::<String>();
@@ -5589,15 +5604,10 @@ impl Cx<'_> {
             Ty::Box(Ty::Str) if matches!(target, Ty::Box(_)) && bytes => &["into_string", "into_bytes", "into_boxed_slice"],
             t if name(t) == "__CowStr" && to == Ty::Str => &["into_owned", "into"],
             t if name(t) == "Cow" && matches!(to, Ty::Slice(item) if args(t).first() == Some(item)) => &["into_owned", "into"],
-            // (`Rc<str>` into the `Rc<[u8]>` of its bytes)
-            Ty::Struct(_) if bytes && held(source) == Some(Ty::Str) && name(source) == name(target) => &["as_bytes", "into"],
             _ => return None,
         };
         let ne = steps.iter().fold(Expr::Paren(Box::new(x.clone())), |e, m| mcall(e, m, vec![]));
         let ne = self.keep_expr(ne);
-        if let Expr::MethodCall(bytes, ..) = ne && steps[0] == "as_bytes" {
-            self.lets.insert(&**bytes as *const Expr as usize, Ty::Ref(false, intern(Ty::Slice(intern(Ty::U8)))));
-        }
         let mut inner = ne;
         while let Expr::MethodCall(receiver, ..) = inner {
             inner = receiver;
@@ -6944,6 +6954,20 @@ impl Cx<'_> {
                 np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.fn_value(ne, id, _expected);
+            }
+            // (`Vec::default` alone: of the arguments that the inference, or the fn type expected here, gives)
+            let told = |t: Option<Ty>| t.and_then(|t| match t {
+                Ty::Fn(f) if f.params.is_empty() && !self.prog.has_param(f.ret) && !has_hole(self.prog, f.ret) => Some((f, f.ret)),
+                _ => None,
+            });
+            if let Some((f, ret)) = told(self.lets.get(&(e as *const Expr as usize)).copied()).or_else(|| told(_expected))
+                && let Ty::Struct(sid) = ret
+                && self.prog.structs[self.prog.base_of(sid) as usize].name == segs[segs.len() - 2]
+                && self.prog.implements(ret, "Default")
+                && let Some(&id) = self.prog.index.get("__exr_default")
+            {
+                let ne: &Expr = self.keep_expr(path_expr("__exr_default"));
+                return self.fn_value(ne, id, Some(Ty::Fn(f)));
             }
         }
         // `crate::...::NAME` (const / static) by its last segment

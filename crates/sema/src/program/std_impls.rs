@@ -58,7 +58,7 @@ impl Program {
     pub(super) fn only_forward(&self, t: Ty, depth: u32) -> bool {
         let inner = match t {
             Ty::Ref(true, inner) | Ty::Box(inner) => *inner,
-            Ty::Struct(sid) if self.is_prelude_struct(sid) => match self.structs[self.base_of(sid) as usize].name.as_str() {
+            Ty::Struct(sid) if self.is_prelude_struct(sid) => match self.std_name(sid) {
                 "HmIter" | "HmIterMut" | "HmKeys" | "HmValues" | "HmValuesMut" | "HmIntoIter" | "HmIntoKeys" | "HmIntoValues"
                     | "HmSetIter" | "SetIntoIter" | "Scan" | "MapWhile" | "TakeWhile" | "SkipWhile" | "Cycle"
                     | "__IterSuccessors" | "__IterFromFn" | "__IterRepeatWith" | "RangeFrom" | "IoLines" | "IoBytes" | "ReadDir"
@@ -125,6 +125,11 @@ impl Program {
             }
             _ => false,
         }
+    }
+
+    /// `apart` of two types that nobody wrote: an i32 or an f64 may be a literal's
+    pub fn surely_apart(&self, a: Ty, b: Ty) -> bool {
+        self.apart(a, b, false)
     }
 
     /// Whether a (what a call gives) and b (what a bound asks) are surely two types. An i32 or an f64 may be what
@@ -222,10 +227,15 @@ impl Program {
         (a != b || self.apart(t, u, written)).then_some(false)
     }
 
+    /// The name that std gives the prelude's struct sid, whatever a program's own of the name made of it here
+    fn std_name(&self, sid: u32) -> &str {
+        crate::prelude::unrenamed(&self.structs[self.base_of(sid) as usize].name)
+    }
+
     /// std_from_head, or the name of another struct of std's
     fn std_head(&self, t: Ty) -> Option<&str> {
         self.std_from_head(t).or_else(|| match t {
-            Ty::Struct(sid) if self.is_prelude_struct(sid) => Some(self.structs[self.base_of(sid) as usize].name.as_str()),
+            Ty::Struct(sid) if self.is_prelude_struct(sid) => Some(self.std_name(sid)),
             _ => None,
         })
     }
@@ -237,7 +247,7 @@ impl Program {
             Ty::Slice(e) => (Seq::Slice, *e, behind),
             Ty::Array(e, _) => (Seq::Array, *e, behind),
             Ty::Struct(sid) if self.is_prelude_struct(sid) => {
-                let kind = match self.structs[self.base_of(sid) as usize].name.as_str() {
+                let kind = match self.std_name(sid) {
                     "Vec" => Seq::Vec,
                     "VecDeque" => Seq::Deque,
                     "Cow" => Seq::Cow,
@@ -257,7 +267,7 @@ impl Program {
             Ty::Ref(true, inner) => return self.std_from_head(*inner).and_then(|_| self.std_as_mut(*inner, u, written)),
             Ty::Box(inner) => !self.apart(*inner, u, written),
             Ty::Array(e, _) | Ty::Slice(e) => slice(*e),
-            Ty::Struct(sid) if self.is_prelude_struct(sid) => match self.structs[self.base_of(sid) as usize].name.as_str() {
+            Ty::Struct(sid) if self.is_prelude_struct(sid) => match self.std_name(sid) {
                 "Vec" => slice(self.first_arg(t)?) || !self.apart(t, u, written),
                 "String" if self.text_aliased() => return None,
                 "String" => u == Ty::Str,
@@ -318,7 +328,7 @@ impl Program {
             Ty::Box(Ty::Slice(e)) => one(**e),
             Ty::Struct(sid) if self.is_prelude_struct(sid) => {
                 let args = self.structs[sid as usize].args.as_slice();
-                match (self.structs[self.base_of(sid) as usize].name.as_str(), args) {
+                match (self.std_name(sid), args) {
                     ("Vec" | "VecDeque" | "LinkedList" | "Option" | "Result", &[e, ..]) => one(e),
                     ("BTreeSet" | "HashSet" | "BinaryHeap", &[e, ..]) if by != Some(true) => one(e),
                     ("BTreeMap" | "HashMap", &[k, v, ..]) => Some(Items { by, key: Some(k), item: v }),
@@ -363,7 +373,7 @@ impl Program {
             ("Deref" | "DerefMut", "Target", []) if !self.user_traits.contains("Deref") => self.probe_step(t)?,
             ("Index" | "IndexMut", "Output", &[index]) if !self.user_traits.contains("Index") => {
                 let range = matches!(index, Ty::Struct(sid) if self.is_prelude_struct(sid)
-                    && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive" | "RangeFull"));
+                    && matches!(self.std_name(sid), "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive" | "RangeFull"));
                 match (self.std_from_head(t)?, t) {
                     ("String" | "str", _) if range => Ty::Str,
                     ("[;]", Ty::Array(element, _)) | ("[]", Ty::Slice(element)) => if range { Ty::Slice(element) } else { *element },

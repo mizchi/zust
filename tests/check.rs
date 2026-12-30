@@ -29543,3 +29543,241 @@ fn references_that_meet_at_a_boxs_value() {
         assert!(right, "{body} {errors:?}");
     }
 }
+
+/// `extend` of std's collections asks for an iterator, and for items that are the collection's or references to `Copy`
+/// ones
+#[test]
+fn what_extend_takes() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{collections::*, marker::PhantomData, path::PathBuf};\n\
+                 struct N(u8);\n\
+                 fn text() -> String { String::from(\"a\") }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(v: &mut Vec<u8>) { v.extend([1]); v.extend(&[1]); v.extend(vec![1u8].iter()); v.extend(\"ab\".bytes()); v.extend(b\"a\"); v.extend(Some(5)); }", ""),
+        ("fn f(s: &mut String) { s.extend([\"a\", \"b\"]); s.extend([\"a\"].iter().copied()); s.extend(['a']); s.extend(\"a\".chars()); s.extend([text()]); s.extend(vec![Box::<str>::from(\"a\")]); }", ""),
+        ("fn f(m: &mut HashMap<u8, String>) { m.extend([(1, text())]); m.extend(BTreeMap::from([(1, text())])); m.extend(vec![text()].into_iter().map(|s| (2, s))); }", ""),
+        ("fn f(m: &mut BTreeMap<u8, char>, n: &HashMap<u8, char>) { m.extend(n); m.extend(n.iter().map(|(k, v)| (*k, *v))); m.extend(&[(1u8, 2u8)].map(|(a, b)| (a, b as char))); }", "(E0277)"),
+        ("fn f(p: &mut PathBuf) { p.extend([\"a\", \"b\"]); p.extend([PathBuf::new()]); p.extend([\"a\"].iter()); }", ""),
+        ("fn f(v: &mut Vec<u8>, mut it: Box<dyn Iterator<Item = u8>>, i: &mut dyn Iterator<Item = u8>) { v.extend(&mut it); v.extend(it); v.extend(i); }", ""),
+        ("fn f(v: &mut Vec<N>, b: Box<[N]>, w: &mut Vec<N>) { v.extend(b); v.extend(w.drain(..)); v.extend(Some(N(1))); v.extend(None::<N>); }", ""),
+        ("fn f(v: &mut Vec<u8>) { v.extend(5u8); }", "no method `into_iter` on type `u8`"),
+        ("fn f(v: &mut Vec<u8>) { v.extend(\"ab\"); }", "(E0277)"),
+        ("fn f(v: &mut Vec<u8>, w: Box<Vec<u8>>) { v.extend(&w); }", "(E0277)"),
+        ("fn f(v: &mut Vec<u8>) { v.extend(\"ab\".chars()); }", "(E0277)"),
+        ("fn f(v: &mut Vec<u8>) { v.extend(vec![Some(5u8)]); }", "(E0277)"),
+        ("fn f(v: &mut Vec<N>, w: &[N]) { v.extend(w); }", "(E0277)"),
+        ("fn f(v: &mut Vec<String>) { v.extend([\"a\"]); }", "(E0277)"),
+        ("fn f(v: &mut Vec<String>, w: &Vec<String>) { v.extend(w.iter()); }", "(E0277)"),
+        ("fn f(v: &mut HashSet<String>) { v.extend(\"a b\".split(' ')); }", "(E0277)"),
+        ("fn f(s: &mut String) { s.extend(vec![1u8]); }", "(E0277)"),
+        ("fn f(s: &mut String) { s.extend([\"a\", \"b\"].iter()); }", "(E0277)"),
+        ("fn f(s: &mut String) { s.extend(&vec![text()]); }", "(E0277)"),
+        ("fn f(m: &mut HashMap<String, u8>) { m.extend([(\"a\", 1)]); }", "(E0277)"),
+        ("fn f(m: &mut HashMap<u8, u8>) { m.extend([(1u8, &2u8)]); }", "(E0277)"),
+        ("fn f(m: &mut BTreeMap<u8, u8>) { m.extend(vec![(1u8, 1u8, 1u8)]); }", "(E0277)"),
+        ("fn f(m: &mut BTreeMap<u8, u8>) { m.extend(BTreeSet::from([1u8])); }", "(E0277)"),
+        ("fn f(m: &mut VecDeque<u8>) { m.extend(&[1i32]); }", "(E0277)"),
+        ("fn f<T>(v: &mut Vec<T>, w: &[T]) { v.extend(w); }", "(E0277)"),
+        ("fn f<T: Copy>(v: &mut Vec<T>, w: &[T]) { v.extend(w); }", ""),
+        ("fn f<T: Clone>(v: &mut Vec<T>, w: &[T]) { v.extend(w.iter().cloned()); }", ""),
+        ("fn f<T, I: IntoIterator<Item = T>>(v: &mut Vec<T>, i: I) { v.extend(i); }", ""),
+        ("fn f<T, U, I: Iterator<Item = U>>(v: &mut Vec<T>, i: I) { v.extend(i); }", "(E0277)"),
+        ("fn f<T, U>(v: &mut Vec<T>, w: Vec<U>) { v.extend(w); }", "(E0277)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 5 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The elements that `extend` puts in tell the collection's type: at once by a value or by a reference to what isn't
+/// `Copy`, and by a later use otherwise
+#[test]
+fn extend_tells_an_elements_type() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::collections::*;\n\
+                 struct N(u8);\n\
+                 fn need<T>(_: &T) {}\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f() -> Vec<u8> { let mut v = Vec::new(); v.extend([1]); v.extend(vec![2]); v }", ""),
+        ("fn f() -> usize { let mut v = Vec::new(); v.extend(vec![String::new()]); v[0].len() }", ""),
+        ("fn f(w: &[N]) -> u8 { let mut v = Vec::new(); v.extend(w); v[0].0 }", ""),
+        ("fn f(w: &[u8]) -> Vec<u8> { let mut v = Vec::new(); v.extend(w); v }", ""),
+        ("fn f(w: &[u8]) -> Vec<&u8> { let mut v = Vec::new(); v.extend(w); v }", ""),
+        ("fn f(w: &[u8]) { let mut v = Vec::new(); v.extend(w); }", "cannot infer type parameter `T`"),
+        ("fn f(w: &[u8]) { let mut v = Vec::new(); v.extend(w); need::<Vec<u8>>(&v); }", ""),
+        ("fn f(w: &[(u8, N)]) { let mut m = HashMap::new(); m.extend(w); }", "(E0277)"),
+        ("fn f() -> u8 { let mut m = HashMap::new(); m.extend([(\"k\", 2u8)]); m[\"k\"] }", ""),
+        ("fn f(n: &HashMap<u8, char>) -> HashMap<u8, char> { let mut m = HashMap::new(); m.extend(n); m }", ""),
+        ("fn f() { let mut m = HashMap::new(); m.extend([1u8]); }", "(E0277)"),
+        ("fn f() -> Vec<u8> { let mut v = Vec::default(); v.extend([1]); v }", ""),
+        ("fn f() -> usize { let mut v = Vec::default(); v.push(1u8); v.extend(\"ab\".bytes()); v.len() }", ""),
+        ("fn f(o: Option<Vec<u8>>) -> usize { let v = o.unwrap_or_else(Vec::default); v.len() }", ""),
+        ("fn f() -> u8 { let a = [(\"k\", 1)]; let m = HashMap::from(a); let x: u8 = m[\"k\"]; x }", ""),
+        ("fn f() -> u8 { let a = [3, 1]; let m = BTreeSet::from(a); let x: &u8 = m.first().unwrap(); *x }", ""),
+        ("fn f(b: Box<[String]>) -> usize { let mut v = Vec::new(); v.extend(b); v[0].len() }", ""),
+        ("fn f<T>(w: &[T]) -> Vec<&T> { let mut v = Vec::new(); v.extend(w); v }", ""),
+        ("fn f<T: Copy>(w: &[T]) -> Vec<T> { let mut v = Vec::new(); v.extend(w); v }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 5 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// `Extend::extend(&mut v, ..)`, `Vec::extend(..)` and a parameter's `C: Extend<T>` ask what the method asks, beside an
+/// `Extend` impl of the program's
+#[test]
+fn extend_by_a_path_and_by_a_bound() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::iter::Extend;\n\
+                 struct Bag(Vec<u8>);\n\
+                 impl Extend<u8> for Bag { fn extend<I: IntoIterator<Item = u8>>(&mut self, i: I) { for x in i { self.0.push(x); } } }\n\
+                 fn add<T, C: Extend<T>, I: IntoIterator<Item = T>>(mut c: C, i: I) -> C { c.extend(i); c }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(v: &mut Vec<u8>, b: &mut Bag) { Extend::extend(v, [1]); Extend::extend(b, [1]); b.extend(vec![1, 2]); }", ""),
+        ("fn f() -> Vec<u8> { let mut v = Vec::new(); Extend::extend(&mut v, [1]); v }", ""),
+        ("fn f(mut v: Vec<u8>) { Vec::extend(&mut v, [1]); Vec::<u8>::extend(&mut v, vec![1]); <Vec<u8> as Extend<u8>>::extend(&mut v, [1]); <Vec<_> as Extend<u8>>::extend(&mut v, [1]); }", ""),
+        ("fn f(mut v: Vec<u8>) { Vec::extend(&mut v, [\"a\"]); }", "(E0277)"),
+        ("fn f(mut v: Vec<u8>) { Extend::extend(&mut v, \"a\"); }", "(E0277)"),
+        ("fn f(mut v: Vec<usize>) { Extend::extend(&mut v, v.len()..5); }", "cannot use `v` because it was mutably borrowed"),
+        ("fn f(mut v: Vec<usize>) { v.extend(v.len()..5); }", ""),
+        ("fn f<'a>(v: &mut Vec<&'a str>, s: &'a String) { Extend::extend(v, [s.as_str()]); }", ""),
+        ("fn f() -> Bag { let mut b = add(Bag(vec![]), [1, 2]); <Bag as Extend<u8>>::extend(&mut b, vec![4]); b }", ""),
+        ("fn f() -> usize { let v = add(Vec::new(), [1u8]); let s = add(String::new(), [\"a\"]); v.len() + s.len() }", ""),
+        ("fn f<C: Extend<u8>>(c: &mut C) { c.extend([1]); c.extend(vec![2]); c.extend(Some(3)); }", ""),
+        ("fn f<C: Extend<u8>>(c: &mut C) { c.extend(\"ab\".bytes().map(|b| b + 1)); C::extend(c, [1]); Extend::extend(c, [1]); }", ""),
+        ("fn f<C: Extend<u8>>(c: &mut C) { c.extend([\"a\"]); }", "(E0271)"),
+        ("fn f<C: Extend<u8>>(c: &mut C) { c.extend(5); }", "(E0277)"),
+        ("fn f<T, C: Extend<T>>(c: &mut C, t: T) { c.extend([t]); }", ""),
+        ("fn f<T, U, C: Extend<T>>(c: &mut C, u: U) { c.extend([u]); }", "(E0271)"),
+        ("fn f(b: &mut Bag) { b.extend([\"a\"]); }", "(E0271)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// What `extend` puts in holds what the items hold, and not the collection that they came from
+#[test]
+fn extend_borrows_what_the_items_do() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::collections::*;\n\
+                 struct W<'a> { v: Vec<&'a str> }\n\
+                 #[derive(Clone, Copy)] struct P<'a> { k: &'a str, n: u8 }\n\
+                 fn text() -> String { String::from(\"a\") }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f() -> u8 { let mut m = HashMap::new(); m.extend([(\"k\", 2)]); { let a = [(\"j\", 1)]; m.extend(a); } m[\"k\"] }", ""),
+        ("fn f(s: &str) -> Vec<&str> { let mut v = Vec::new(); { let a = vec![s]; v.extend(a); let a = [s]; v.extend(&a); } v }", ""),
+        ("fn f(s: &str) -> Vec<&str> { let mut v = Vec::new(); let a = vec![P { k: s, n: 1 }]; v.extend(a.iter().map(|p| p.k)); v }", ""),
+        ("fn f(s: &str) -> HashMap<&str, u8> { let mut m = HashMap::new(); let a = vec![(s, 1)]; m.extend(a.iter().map(|(k, v)| (*k, *v))); m }", ""),
+        ("fn f(s: &str) -> HashMap<&str, u8> { let mut m = HashMap::new(); let a = BTreeMap::from([(s, 1)]); m.extend(&a); m }", ""),
+        ("fn f() -> usize { let mut v = Vec::new(); { let s = text(); v.extend([s.as_str()]); } v.len() }", "(E0597)"),
+        ("fn f() -> usize { let mut v: Vec<&str> = Vec::new(); { let s = text(); let a = [s.as_str()]; v.extend(&a); } v.len() }", "(E0597)"),
+        ("fn f() -> usize { let mut m = HashMap::new(); { let s = text(); let a = [(s.as_str(), 1)]; m.extend(a); } m.len() }", "(E0597)"),
+        ("fn f() -> usize { let mut v = Vec::new(); { let a = vec![text()]; v.extend(a.iter().map(|p| p.as_str())); } v.len() }", "(E0597)"),
+        ("fn f() -> usize { let mut w = W { v: Vec::new() }; w.v.push(&text()); w.v.len() }", "(E0716)"),
+        ("fn f() { let mut w = W { v: Vec::new() }; w.v.push(&text()); }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A type of the program's named like one of std's, an `Index` or an operator of its own, and an alias of an array are
+/// not std's
+#[test]
+fn impls_of_the_programs_beside_stds() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{any::Any, net, ops::*};\n\
+                 struct IpAddr;\n\
+                 struct Wrap<T>(T);\n\
+                 impl<T> Index<usize> for Wrap<T> { type Output = T; fn index(&self, _: usize) -> &T { &self.0 } }\n\
+                 #[derive(Clone, Copy)] struct S;\n\
+                 impl Mul<f32> for S { type Output = String; fn mul(self, o: f32) -> String { o.to_string() } }\n\
+                 impl Mul<S> for S { type Output = u8; fn mul(self, _: S) -> u8 { 1 } }\n\
+                 trait Num: Mul<f32> + Copy {} impl Num for S {}\n\
+                 struct Token(String); type Tokens = [Token; 1];\n\
+                 struct H<T: Any>(T);\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn v4<T: PartialEq<net::Ipv4Addr>>(_: T) {} fn f(_: IpAddr) { v4(net::IpAddr::V4(net::Ipv4Addr::LOCALHOST)); }", ""),
+        ("fn v4<T: PartialEq<net::Ipv4Addr>>(_: T) {} fn f(i: IpAddr) { v4(i); }", "the trait bound `IpAddr: PartialEq<"),
+        ("fn at<I: Index<usize, Output = u8>>(i: I) -> u8 { i[0] } fn f() -> u8 { at(Wrap(1)) + at([1, 2]) + at(vec![3]) }", ""),
+        ("fn text<T: Num>(t: T) -> usize where T::Output: AsRef<str> { 1 } fn f() -> usize { text(S) }", ""),
+        ("fn run<T: Num>(t: T) -> T::Output { t * 2.5 } fn f() -> String { run(S) }", ""),
+        ("fn f(a: Tokens) -> String { a.into_iter().next().unwrap().0 }", ""),
+        ("struct O<T> { x: H<T> }", "(E0310)"),
+        ("struct O<T: 'static> { x: H<T> }", ""),
+        ("fn f() -> [u8; 12] { (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12).into() }", ""),
+        ("fn f() -> [u8; 13] { (1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8).into() }", "no method named `into` found"),
+        ("fn f() -> (u8, u8) { <(u8, u8) as From<[u8; 2]>>::from([1, 2]) }", ""),
+        ("fn f() -> (u8, u8) { <(u8, u8) as From<[u16; 2]>>::from([1, 2]) }", "(E0277)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 12 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A closure of edition 2021 holds the field that it reads: one of an array that is `Copy` can be called again, and one
+/// of a number can be sent whatever is beside it
+#[test]
+fn what_a_closure_holds_of_a_field() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "use std::{rc::Rc, thread};\n\
+                 struct S { a: [u8; 2], b: String }\n\
+                 struct G<T> { value: T, n: usize }\n\
+                 struct R { rc: Rc<u8>, n: usize }\n\
+                 trait Touch { fn touch(&mut self); }\n\
+                 fn call<F: Fn() -> usize>(f: F) -> usize { f() + f() }\n\
+                 fn run<F: FnMut() + Send, K: Fn()>(_: F, _: K) {}\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(s: S) -> usize { let f = move || s.a.into_iter().count(); call(f) }", ""),
+        ("fn f(s: S) -> usize { let f = move || s.b.into_bytes().len(); call(f) }", "(E0525)"),
+        ("fn f<T>(s: G<T>) { thread::spawn(move || { let n = s.n; n }); }", ""),
+        ("fn f<T: 'static>(s: G<T>) { thread::spawn(move || { let v = s.value; }); }", "(E0277)"),
+        ("fn f(s: R) { thread::spawn(move || s.n + 1); }", ""),
+        ("fn f(s: R) { thread::spawn(move || *s.rc); }", "`Rc<u8>` cannot be sent between threads safely"),
+        ("fn f<T: Send + Touch>(mut x: T) { let g = || x.touch(); run(g, || {}); }", ""),
+        ("fn f<T: Touch>(mut x: T) { let g = || x.touch(); run(g, || {}); }", "(E0277)"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 9 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The adapters of a `&mut` of an iterator, of a boxed one and of a range too: what they give is made of the reference,
+/// which lives as long as its iterator does
+#[test]
+fn adapters_of_a_mut_of_an_iterator() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "type Bytes = Box<dyn Iterator<Item = u8>>;\n\
+                 fn open() -> Bytes { Box::new(1..9u8) }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(mut b: Bytes) -> Vec<u8> { let mut v: Vec<u8> = (&mut b).take(2).collect(); v.extend(b.by_ref().skip(1).step_by(2)); v.extend(b); v }", ""),
+        ("fn f(b: &mut Bytes) -> u8 { for x in b.by_ref().take(2) { if x > 1 { return x; } } b.next().unwrap() }", ""),
+        ("fn f(b: &mut Bytes) -> impl Iterator<Item = u16> + '_ { b.map(|x| x as u16) }", ""),
+        ("fn f(mut b: Bytes) -> usize { let n = { b.by_ref().take(2).count() }; n + b.count() }", ""),
+        ("fn f() -> usize { let mut a = 1..9u8; let r = &mut a; let n = r.take(2).count(); n + a.len() }", ""),
+        ("fn f(mut b: Bytes) { let c = b.by_ref().take(2); b.next(); c.count(); }", "cannot use `b` because it was mutably borrowed"),
+        ("fn f(mut b: Bytes) { let c = (&mut b).take(2); drop(b); c.count(); }", "cannot use `b` because it was mutably borrowed"),
+        ("fn f() -> usize { let c = { let mut b = open(); b.by_ref().take(2) }; c.count() }", "(E0597)"),
+        ("fn f() -> usize { let c = { let mut b = 1..9u8; (&mut b).take(2) }; c.count() }", "(E0597)"),
+        ("fn f(b: Bytes) -> usize { b.by_ref().take(2).count() }", "`b` is not declared as mutable"),
+        ("fn f(b: &mut Bytes) -> usize { b.count() }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 4 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}

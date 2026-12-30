@@ -24,6 +24,7 @@ pub mod regionck;
 pub mod clif;
 pub use crate::lit;
 mod adt_bounds;
+mod extend;
 pub use adt_bounds::adt_bound_unmet;
 mod p1_expr;
 mod p2_call;
@@ -7887,7 +7888,14 @@ impl Cx<'_> {
                             // (a method of a local that may hold references: `v.push(&f());`)
                             e @ Expr::MethodCall(r, ..) => {
                                 borrowck::direct_temps(self.prog, e, &mut self.bk.direct);
-                                let holds = || matches!(strip_paren(r), Expr::Path(None, p) if p.segs.len() == 1 && self.lookup(&p.segs[0].name).is_some_and(|(_, t)| borrowck::has_refs(self.prog, t, 0)));
+                                // (or of a field or an element of one: `w.v.push(&f());`)
+                                let holds = || {
+                                    let mut place = strip_paren(r);
+                                    while let Expr::Field(base, ..) | Expr::Index(base, ..) = place {
+                                        place = strip_paren(base);
+                                    }
+                                    matches!(place, Expr::Path(None, p) if p.segs.len() == 1 && self.lookup(&p.segs[0].name).is_some_and(|(_, t)| borrowck::has_refs(self.prog, t, 0)))
+                                };
                                 if self.bk.direct.len() > ext0 && !holds() {
                                     self.bk.direct.truncate(ext0);
                                 }
@@ -8588,6 +8596,13 @@ impl Cx<'_> {
             }
             Expr::MethodCall(recv, name, tf, args, _) => {
                 let mut t = self.peek(recv)?;
+                // (`b.clone()` of a box is a box)
+                if name == "clone" && args.is_empty() && let Ty::Box(_) | Ty::Ref(_, Ty::Box(_)) = t && self.prog.user_trait_methods("clone").is_empty() {
+                    return Some(match t {
+                        Ty::Ref(_, boxed) => *boxed,
+                        boxed => boxed,
+                    });
+                }
                 // (a raw pointer's `cast::<U>()` / `add(n)`: `x.cast::<u32>().read_unaligned()`)
                 if let Ty::Ptr(m, _) = t {
                     match (name.as_str(), tf.first()) {
@@ -9589,10 +9604,14 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
         bound.split_once('<').is_some_and(|(name, _)| name.trim().rsplit("::").next() == Some("Into"))
     });
     // (or an IntoIterator bound before edition 2021: `i.into_iter()` of an `i: I` that is an array is by value, that of
-    // an array itself is its slice's)
-    let iter_bound = || prog.edition_of_fn(root) < 2021 && prog.struct_index.contains_key("__ArrayIntoIter") && rs.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
-        bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next() == Some("IntoIterator")
-    });
+    // an array itself is its slice's; and before 2024 for a boxed slice)
+    let iter_bound = || {
+        let edition = prog.edition_of_fn(root);
+        (edition < 2021 && prog.struct_index.contains_key("__ArrayIntoIter") || edition < 2024 && prog.index.contains_key("__exr_box_slice_into_vec"))
+            && rs.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| {
+                bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next() == Some("IntoIterator")
+            })
+    };
     if !matches!(rs.ret, Ty::Assoc(_)) && !bound_receiver && !prog.gen_tracked() && !prog.clone_gen.contains(&root) && !rs.generics.iter().any(|(_, bs)| bs.iter().any(|b| crate::ast_summary::parse_fn_bound(b).is_some())) && !distinguish_bound_receivers && !assoc_receiver() && !user_bound() && !fmt_bound() && !into_bound() && !iter_bound() {
         return vec![];
     }

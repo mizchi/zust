@@ -56,8 +56,36 @@ fn twice<R>(f: impl Fn() -> R) -> R {
     f()
 }
 
+// a field of numbers is copied into the closure, whatever is beside it
+struct Mixed<T> {
+    a: [u8; 2],
+    n: usize,
+    rc: std::rc::Rc<u8>,
+    t: T,
+}
+fn sum_of(m: &Mixed<S>) -> impl Fn() -> u8 {
+    let a = m.a;
+    move || a.into_iter().sum::<u8>()
+}
+fn count_of<T>(m: Mixed<T>) -> usize {
+    let f = move || m.a.into_iter().count();
+    f() + f()
+}
+fn sent<T>(m: Mixed<T>) -> usize {
+    std::thread::spawn(move || {
+        let n = m.n;
+        n + 1
+    })
+    .join()
+    .unwrap()
+}
+
 fn main() {
     // a method of the box's value, and one of the box
+    let m = Mixed { a: [1, 2], n: 3, rc: std::rc::Rc::new(4), t: s(0) };
+    println!("sum {} {}", twice(sum_of(&m)), m.rc);
+    println!("count {}", count_of(m));
+    println!("sent {}", sent(Mixed { a: [1, 2], n: 3, rc: std::rc::Rc::new(4), t: s(0) }));
     let b = Box::new(s(1));
     println!("eat {}", once(|| b.eat()));
     let b = Box::new(s(2));
