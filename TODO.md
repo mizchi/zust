@@ -18,22 +18,22 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-31 03:35 UTC on `3d25b7e`: 688 of 887 crates build (90.6% of their downloads); 7260 errors in 184 packages.
+Survey of 2026-12-31 15:24 UTC on `8cabe56`: 689 of 887 crates build (90.6% of their downloads); 7254 errors in 184 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.7% | 12 |
+| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.6% | 13 |
 | 2 | unsupported expression in constant | none yet | 0.7% | 6 |
 | 3 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.5% | 3 |
 | 4 | type annotations needed for an empty array | none yet | 0.3% | 0 |
 | 5 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 5 |
 | 6 | `…` needs a turbofish: `…` | none yet | 0.3% | 0 |
 | 7 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.3% | 3 |
-| 8 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.2% | 0 |
-| 9 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.2% | 1 |
-| 10 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 1 |
-| 11 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.2% | 0 |
-| 12 | x86_64 intrinsics zustc lacks | none yet (closed [#666](https://github.com/mizchi/zust/issues/666)) | 0.2% | 2 |
+| 8 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.2% | 1 |
+| 9 | cannot use `…` because it was mutably borrowed (at N:N) | none yet | 0.2% | 1 |
+| 10 | cannot return a reference to a local variable: `…` is dropped when the function … | none yet | 0.2% | 0 |
+| 11 | x86_64 intrinsics zustc lacks | none yet (closed [#666](https://github.com/mizchi/zust/issues/666)) | 0.2% | 2 |
+| 12 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -43,7 +43,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 The next tier of the ratchet, the top 500: 13 crates to make build, 16 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): image, tar, p256, opentelemetry_sdk, clang-sys, prost-build, backtrace, camino, jni, twox-hash, proptest (+1), criterion (+1), addr2line (+1).
 
-No issue yet, the next to file: mismatched types (to sort by cause) (1.7%, closed #259); unsupported expression in constant (0.7%); methods zustc does not find (std methods the prelude lacks; … (0.5%, closed #256); type annotations needed for an empty array (0.3%); false E0277: a bound zustc does not see (0.3%, closed #261).
+No issue yet, the next to file: mismatched types (to sort by cause) (1.6%, closed #259); unsupported expression in constant (0.7%); methods zustc does not find (std methods the prelude lacks; … (0.5%, closed #256); type annotations needed for an empty array (0.3%); false E0277: a bound zustc does not see (0.3%, closed #261).
 
 <!-- /crate-priorities -->
 
