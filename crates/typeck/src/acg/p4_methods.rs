@@ -363,7 +363,7 @@ impl Cx<'_> {
                     }
                     None => {
                         let e: Expr = Expr::Lit("\"\"".to_string(), crate::parse::Pos::default());
-                        self.expr(&e, Some(sref))?.0.unwrap()
+                        self.lowered(e, Some(sref))?.0.unwrap()
                     }
                 };
                 return self.call_named(f, vec![Ty::Unit], &[(fat, st), (sep, sref)], SP).map(Some);
@@ -449,7 +449,7 @@ impl Cx<'_> {
                         stmts.push(Stmt::Expr(call, false));
                         Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
                     };
-                    return self.expr(&e, None).map(Some);
+                    return self.lowered(e, None).map(Some);
                 }
             }
             // A computed range is evaluated once and passed intact to
@@ -601,47 +601,42 @@ impl Cx<'_> {
                 if mutable {
                     self.bk_mut_rvalue(r, Some(Ty::Unit), false, expr_start(r));
                 }
-                let e: Expr = Expr::MethodCall(
+                let call = Expr::MethodCall(
                     Box::new(self.string_text(Expr::Paren(Box::new(r.clone())), mutable)),
                     mc_name.clone(),
                     mc_tf.clone(),
                     mc_args.clone(), crate::parse::Span::default()
                 );
+                let e: &Expr = self.keep_expr(call);
                 // (a call that named its trait keeps it on the str: `Debug::fmt(&msg, f)` of a String is str's Debug, not the
                 // `fmt` of whichever of Display / Debug is in scope (serde_yaml's error.rs, which imports both))
                 let named = self.explicit_trait.as_ref().filter(|(m, _)| *m == name).map(|(_, tr)| tr.clone());
                 if let Some(tr) = named {
-                    self.explicit_traits.insert(&e as *const Expr as usize, tr);
+                    self.explicit_traits.insert(e as *const Expr as usize, tr);
                 }
                 // (copy the type that type inference recorded for the original call onto the rebuilt node too: the T of `t.parse()`)
-                let mut keys: Vec<usize> = vec![];
                 if let Some(&t) = self.lets.get(&(mc as *const Expr as usize)) {
-                    self.lets.insert(&e as *const Expr as usize, t);
-                    keys.push(&e as *const Expr as usize);
-                    // (in our own syntax tree, the method call node is the expression itself)
+                    self.lets.insert(e as *const Expr as usize, t);
                 }
                 // Record the borrow type and the original receiver's type on the rebuilt nodes.
-                if let Expr::MethodCall(nm_recv, _, _, _, _) = &e {
+                if let Expr::MethodCall(nm_recv, _, _, _, _) = e {
                     let a = &**nm_recv as *const Expr as usize;
                     self.lets.insert(a, Ty::Ref(mutable, intern(Ty::Str)));
-                    keys.push(a);
                     if let Expr::MethodCall(inner_recv, _, _, _, _) = &**nm_recv {
                         let b = &**inner_recv as *const Expr as usize;
                         self.lets.insert(b, rt);
-                        keys.push(b);
                         if let Expr::Paren(pp) = &**inner_recv {
                             let c = &**pp as *const Expr as usize;
                             self.lets.insert(c, rt);
-                            keys.push(c);
                         }
                     }
                 }
-                let r = self.expr(&e, None).map(Some);
+                let r = self.expr(e, None).map(Some);
                 if let Ok(Some((_, Ty::Struct(sid)))) = &r
                     && name == "split"
                     && self.prog.structs[self.prog.base_of(*sid) as usize].name == "SplitChars"
                 {
-                    self.rg_alias_call(&e, mc);
+                    self.rg_alias_call(e, mc);
                 }
                 // (a result that holds references (`s.trim()`, `s.split(' ')`, `s.strip_prefix('a')`) holds the loan of
                 // `s.as_str()`: the call's own, for what its value holds directly (bk_direct: a format argument held
@@ -651,16 +646,11 @@ impl Cx<'_> {
                     && name != "parse"
                     && let Ok(Some((_, t))) = &r
                     && super::borrowck::has_refs(self.prog, *t, 0)
-                    && let Expr::MethodCall(nm_recv, _, _, _, _) = &e
+                    && let Expr::MethodCall(nm_recv, _, _, _, _) = e
                     && let Some(ln) = self.bk.loan_of.remove(&(&**nm_recv as *const Expr as usize))
                 {
                     self.bk.loan_of.entry(mc as *const Expr as usize).or_insert(ln);
                 }
-                // (e is thrown away here, so also remove the records for its address)
-                for k in keys {
-                    self.lets.remove(&k);
-                }
-                self.explicit_traits.remove(&(&e as *const Expr as usize));
                 return r;
             }
         }
@@ -2062,7 +2052,7 @@ impl Cx<'_> {
                 receiver_ty = Some(*target);
             }
             if !is_place_expr(&receiver) {
-                let (_, ty) = self.expr(&receiver, Some(t))?;
+                let (_, ty) = self.lowered(receiver, Some(t))?;
                 return Ok(Some((None, if ty == Ty::Never { Ty::Never } else { Ty::Unit })));
             }
             self.bk_acc(&receiver, borrowck::Acc::Modify);
@@ -2935,7 +2925,7 @@ impl Cx<'_> {
                 let hint = own_hint;
                 let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| {
                     let dst = hint?;
-                    self.result_of(dst, if t == Ty::Char { crate::types::char_to_int_error(dst)? } else { "TryFromIntError" })
+                    self.result_of(dst, crate::program::number_try_error(t, dst)?).or_else(|| self.result_of(dst, "TryFromIntError"))
                 }).or_else(|| {
                     // (our own syntax tree has no pos_key records, so use peek)
                     if self.in_fmt_args > 0 {
@@ -2950,10 +2940,28 @@ impl Cx<'_> {
                 let Some(&dt) = self.prog.structs[rs as usize].args.first() else {
                     return err(SP, "cannot infer the target type of `try_into`");
                 };
-                if !dt.is_int() {
+                // (`n.try_into()` of an `n: &u32`: std converts the number alone)
+                if let Expr::MethodCall(recv, ..) = mc && self.user_code && let Some(given @ Ty::Ref(..)) = self.peek(recv) {
+                    return err(SP, format!("the trait bound `{}: TryFrom<{}>` is not satisfied {}", self.prog.tn(dt), crate::traits::display_ty(self.prog, given), crate::traits::SOLVED_NO));
+                }
+                // (a code point into a char, as `char::try_from(n)`)
+                if dt == Ty::Char && matches!(t, Ty::U8 | Ty::U32) && self.prog.index.contains_key("__exr_char_try_from") {
+                    return self.call_named("__exr_char_try_from", vec![t], &[(a, t)], SP).map(Some);
+                }
+                // (`fn f(n: u32) -> Result<u64, TryFromIntError> { n.try_into() }`: a lossless one's error is Infallible)
+                if self.user_code && let [_, Ty::Struct(given)] = self.prog.structs[rs as usize].args[..]
+                    && let Some(name) = crate::program::number_try_error(t, dt)
+                    && let Some(&error) = self.prog.struct_index.get(name).filter(|&&error| error != given && self.prog.is_prelude_struct(error))
+                {
+                    return err(SP, format!("type mismatch resolving `<{} as TryFrom<{}>>::Error == {}`: expected `{}` {}", self.prog.tn(dt), self.prog.tn(t),
+                        self.prog.tn(Ty::Struct(given)), self.prog.tn(Ty::Struct(error)), crate::traits::SOLVED_NO.replace("E0277", "E0271")));
+                }
+                // (0 and 1 are a bool's; and a bool or a char is one of its own type)
+                let to_bool = dt == Ty::Bool && crate::program::number_try_error(t, dt).is_some();
+                if !dt.is_int() && !to_bool && dt != t {
                     return err(SP, "`try_into` is only supported between integer types");
                 }
-                let rs = if t == Ty::Char {
+                let rs = if t == Ty::Char && dt != t {
                     let Some(error) = crate::types::char_to_int_error(dt) else {
                         return err(SP, format!("cannot convert `char` to `{}` with `try_into`", self.prog.tn(dt)));
                     };
@@ -2973,7 +2981,9 @@ impl Cx<'_> {
                     self.b.ins().uextend(types::I128, a)
                 };
                 let z = self.int_const(Ty::I128, 0);
-                let lo_ok = if s && !dt.signed() {
+                let lo_ok = if dt == t {
+                    self.b.ins().iconst(types::I8, 1)
+                } else if s && !dt.signed() {
                     self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, w, z)
                 } else if s {
                     let lo = self.int_const(Ty::I128, self.prog.prim_assoc_const(dt, "MIN").unwrap());
@@ -2981,10 +2991,10 @@ impl Cx<'_> {
                 } else {
                     self.b.ins().iconst(types::I8, 1)
                 };
-                let hi_ok = if dt == Ty::U128 {
+                let hi_ok = if dt == Ty::U128 || dt == t {
                     self.b.ins().iconst(types::I8, 1)
                 } else {
-                    let hi = self.int_const(Ty::I128, self.prog.prim_assoc_const(dt, "MAX").unwrap());
+                    let hi = self.int_const(Ty::I128, if to_bool { 1 } else { self.prog.prim_assoc_const(dt, "MAX").unwrap() });
                     if t == Ty::U128 {
                         self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, w, hi)
                     } else {

@@ -511,6 +511,20 @@ pub fn __exr_result_as_deref<T: Deref, E>(result: &Result<T, E>) -> Result<&T::T
     }
 }
 
+pub fn __exr_option_as_deref_mut<T: DerefMut>(option: &mut Option<T>) -> Option<&mut T::Target> {
+    match option {
+        Some(value) => Some(DerefMut::deref_mut(value)),
+        None => None,
+    }
+}
+
+pub fn __exr_result_as_deref_mut<T: DerefMut, E>(result: &mut Result<T, E>) -> Result<&mut T::Target, &mut E> {
+    match result {
+        Ok(value) => Ok(DerefMut::deref_mut(value)),
+        Err(error) => Err(error),
+    }
+}
+
 // (`r.as_deref()` / `r.as_deref_mut()` of a Result: what its Ok value derefs to, the error by reference
 // (parking_lot_core's build script, `match env::var("..").as_deref() { Ok("1") => .. }`). An overload for each
 // kind of Ok value, as an Option's above)
@@ -32772,6 +32786,13 @@ impl Display for TryFromIntError {
             IntErrorKind::Zero => "number would be zero for non-zero type",
             _ => "out of range integral type conversion attempted",
         })
+    }
+}
+
+// (std's of `!`, a lossless conversion's error under `?`)
+impl From<Infallible> for TryFromIntError {
+    fn from(never: Infallible) -> TryFromIntError {
+        match never {}
     }
 }
 

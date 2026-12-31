@@ -72,6 +72,14 @@
     "docs_reports_2026-12-30-02-trait-check-346.ja": {
       "path": "docs/ja/reports/2026-12-30-02-trait-check-346.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-31-01-trait-check-347.en": {
+      "path": "docs/reports/2026-12-31-01-trait-check-347.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-31-01-trait-check-347.ja": {
+      "path": "docs/ja/reports/2026-12-31-01-trait-check-347.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -172,6 +180,17 @@
       },
       "target": {
         "source": "docs_reports_2026-12-30-02-trait-check-346.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-31-01-trait-check-347",
+      "topic": "The Japanese file docs/ja/reports/2026-12-31-01-trait-check-347.md is a faithful translation of docs/reports/2026-12-31-01-trait-check-347.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-31-01-trait-check-347.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-31-01-trait-check-347.ja"
       }
     }
   ]

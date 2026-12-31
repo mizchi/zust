@@ -142,7 +142,7 @@ impl Program {
         let written = !names.iter().any(|&name| crate::program::names_word(tr, name));
         match (n, given.as_slice()) {
             ("FromIterator" | "Extend" | "Sum" | "Product", &[item]) => {
-                self.std_item_impl_by(t, n, item, &|a, b| !self.apart(a, b, written)) == Some(false)
+                self.item_impl_by(t, n, item, &|a, b| !self.apart(a, b, written)) == Some(false)
             }
             _ => self.std_impl_lacks(t, n, &given, written),
         }
@@ -161,20 +161,58 @@ impl Program {
         })
     }
 
-    /// Whether std's type t implements `tr<item>` of a trait whose argument is an iterator's item: FromIterator, Extend,
-    /// Sum or Product. None for another trait or type, or when a program's impl may give it
+    /// Whether t implements `tr<item>` of a trait whose argument is an iterator's item: FromIterator, Extend, Sum or
+    /// Product. None for another trait, or where that is not certain
     pub fn std_item_impl(&self, t: Ty, tr: &str, item: Ty) -> Option<bool> {
-        self.std_item_impl_by(t, tr, item, &|a, b| self.same_type(a, b))
+        self.item_impl_by(t, tr, item, &|a, b| self.same_type(a, b))
     }
 
     /// std_item_impl by what `same(a, b)` says of t's element a and the item's b, which may leave open whether a literal
-    /// has one type or the other
-    fn std_item_impl_by(&self, t: Ty, tr: &str, item: Ty, same: &dyn Fn(Ty, Ty) -> bool) -> Option<bool> {
-        if !matches!(tr, "FromIterator" | "Extend" | "Sum" | "Product") || self.user_traits.contains(tr)
-            || self.impl_targs.get(tr).is_some_and(|v| v.iter().any(|(s, _, n)| self.match_ty(*s, t, &mut vec![None; *n])))
-        {
+    /// has one type or the other: by the program's impls for t, `impl FromIterator<u8> for Bag`, and by std's
+    fn item_impl_by(&self, t: Ty, tr: &str, item: Ty, same: &dyn Fn(Ty, Ty) -> bool) -> Option<bool> {
+        if !matches!(tr, "FromIterator" | "Extend" | "Sum" | "Product") || self.user_traits.contains(tr) {
             return None;
         }
+        let programs = matches!(t, Ty::Struct(sid) if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&item| item < self.prelude_from));
+        // (`impl Sum for D` is of `Sum<Self>`; only an impl with arguments is in impl_targs)
+        let mut own = programs && self.sums_itself(t, tr);
+        if own && !self.surely_apart(t, item) {
+            return same(t, item).then_some(true);
+        }
+        for (of, args, count) in self.impl_targs.get(tr).into_iter().flatten() {
+            let mut solved = vec![None; *count];
+            if !crate::traits::mtch(self, *of, t, &mut solved, false, 0) {
+                continue;
+            }
+            let &[asked] = args.as_slice() else { return None };
+            if crate::traits::mtch(self, asked, item, &mut solved, false, 0) {
+                return Some(true);
+            }
+            if !self.surely_apart(self.partial_subst(asked, &solved), item) {
+                return None;
+            }
+            own = true;
+        }
+        // (a type of the program's within a std one, `Option<N>` of `Option<u8>`s, that has no impl of the trait at all)
+        if programs {
+            return (own || !self.implements(t, tr)).then_some(false);
+        }
+        self.items_by_std(t, tr, item, same)
+    }
+
+    /// Whether a type of the program's has an impl of Sum or Product that writes no argument, `impl Sum for D`
+    fn sums_itself(&self, t: Ty, tr: &str) -> bool {
+        let (Ty::Struct(sid), Some(method)) = (t, match tr { "Sum" => Some("sum"), "Product" => Some("product"), _ => None }) else { return false };
+        let key = format!("{}::{method}", self.structs[self.base_of(sid) as usize].name);
+        self.method(sid, method).into_iter().chain(self.overloads.get(&key).into_iter().flatten().copied()).any(|f| {
+            let sig = &self.sigs[f as usize];
+            sig.impl_trait.as_deref().is_some_and(|of| !of.contains('<') && of.path_tail().unwrap_or(of) == tr)
+                && sig.self_ty.is_none_or(|of| crate::traits::mtch(self, of, t, &mut vec![None; sig.generics.len()], false, 0))
+        })
+    }
+
+    /// item_impl_by std's impls alone. None for a type that is not listed
+    fn items_by_std(&self, t: Ty, tr: &str, item: Ty, same: &dyn Fn(Ty, Ty) -> bool) -> Option<bool> {
         let of = |item: Ty| match item {
             Ty::Struct(s) if self.is_prelude_struct(s) => (crate::prelude::unrenamed(&self.structs[self.base_of(s) as usize].name), self.structs[s as usize].args.as_slice()),
             _ => ("", &[][..]),
@@ -192,8 +230,8 @@ impl Program {
             return match (t, of(t)) {
                 (t, _) if t.is_int() || t.is_float() => Some(by(t)),
                 (_, ("Duration" | "Wrapping" | "Saturating", _)) => Some(by(t)),
-                (_, ("Option", &[v])) => Some(matches!(of(item), ("Option", &[i]) if self.std_item_impl_by(v, tr, i, same) != Some(false))),
-                (_, ("Result", &[v, e])) => Some(matches!(of(item), ("Result", &[i, f]) if same(e, f) && self.std_item_impl_by(v, tr, i, same) != Some(false))),
+                (_, ("Option", &[v])) => Some(matches!(of(item), ("Option", &[i]) if self.item_impl_by(v, tr, i, same) != Some(false))),
+                (_, ("Result", &[v, e])) => Some(matches!(of(item), ("Result", &[i, f]) if same(e, f) && self.item_impl_by(v, tr, i, same) != Some(false))),
                 (_, ("String" | "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList", _)) => Some(false),
                 (Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::Ref(..), _) => Some(false),
                 _ => None,
@@ -216,9 +254,22 @@ impl Program {
                 Some(matches!(*pair, [a, b] if same(k, a) && same(v, b) || extend && copied(a, k) && copied(b, v))
                     && key.iter().all(|tr| self.std_bound_fails(k, tr, &|_| None).is_none()))
             }
-            (_, ("Option", &[v])) if !extend => Some(matches!(of(item), ("Option", &[i]) if self.std_item_impl_by(v, tr, i, same) != Some(false))),
+            (_, ("Option", &[v])) if !extend => Some(matches!(of(item), ("Option", &[i]) if self.item_impl_by(v, tr, i, same) != Some(false))),
             (_, ("Result", &[v, e])) if !extend => {
-                Some(matches!(of(item), ("Result", &[i, f]) if same(e, f) && self.std_item_impl_by(v, tr, i, same) != Some(false)))
+                Some(matches!(of(item), ("Result", &[i, f]) if same(e, f) && self.item_impl_by(v, tr, i, same) != Some(false)))
+            }
+            // (`impl<A: Default + Extend<X>, B: Default + Extend<Y>> FromIterator<(X, Y)> for (A, B)`)
+            (Ty::Struct(parts), _) if !extend && self.is_tuple(parts) => {
+                let parts = &self.structs[parts as usize].args;
+                let Ty::Struct(pair) = item else { return Some(false) };
+                let items = &self.structs[pair as usize].args;
+                Some(self.is_tuple(pair) && items.len() == parts.len() && parts.iter().zip(items).all(|(&part, &item)| self.item_impl_by(part, "Extend", item, same) != Some(false)))
+            }
+            (Ty::Struct(cow), (_, &[e, ..])) if !extend && self.is_prelude_cow_slice(self.base_of(cow)) => Some(same(e, item)),
+            // (a path of what is one: no number, bool or char)
+            (_, ("PathBuf", _)) => {
+                let item = match item { Ty::Ref(_, i) => *i, i => i };
+                (item.is_int() || item.is_float() || matches!(item, Ty::Bool | Ty::Char | Ty::Unit)).then_some(false)
             }
             (_, ("Rc" | "Arc", &[Ty::Slice(e)])) if !extend => Some(same(*e, item)),
             (Ty::Box(Ty::Slice(e)), _) if !extend => Some(same(**e, item)),

@@ -1,0 +1,47 @@
+4
+3
+9
+["own"] [Some([1, 2, 3])]
+true 4
+16
+6
+drop line 5
+drop line 4
+drop line 3
+6
+Some("text") text
+true 25 7
+44
+None Some("text")
+drop line 8
+drop line 7
+drop line 6
+9
+drop line 9
+6
+Some("text") text
+true 25 7
+44
+None Some("text")
+drop line 8
+drop line 7
+drop line 6
+49
+Some("lazy") 10
+64
+81
+["a", "b"]
+('\'', 39)
+Some(4) None "kept"
+7 3
+drop line 10
+deref_mut
+deref
+deref
+Some([1, 2]) 2
+deref_mut
+deref
+Ok([3, 4]) Err(5)
+257
+Some('A') true
+6

@@ -805,7 +805,24 @@ pub fn display_ty(p: &Program, t: Ty) -> String {
             _ => {}
         }
     }
-    display_name(&out)
+    let out = display_name(&out);
+    if out.contains("__Cow") { std_cow_names(&out) } else { out }
+}
+
+/// std's Cow by the name written, not the prelude's form of it: the whole name only, not `My__CowStr`
+#[cold]
+pub fn std_cow_names(text: &str) -> String {
+    let mut text = text.to_string();
+    for (form, written) in [("__CowStr", "Cow<str>"), ("__CowOsStr", "Cow<OsStr>"), ("__CowPath", "Cow<Path>")] {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let at: Vec<usize> = text.match_indices(form).map(|(i, _)| i)
+            .filter(|&i| !word(text[..i].chars().next_back()) && !word(text[i + form.len()..].chars().next()))
+            .collect();
+        for i in at.into_iter().rev() {
+            text.replace_range(i..i + form.len(), written);
+        }
+    }
+    text
 }
 
 pub use crate::lexer::unhoisted;

@@ -1,1 +1,1 @@
-4:16: mismatched types: expected `&[u8; 0]`, found `&[u8; 2]`
+4:16: mismatched types: expected `&[u8; 0]`, found `&[i32; 2]`

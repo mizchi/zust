@@ -1256,6 +1256,7 @@ impl<'p> Cx<'p> {
             keep_overload: std::cell::Cell::new(None),
             fn_value_bound: None,
             closure_hint: None,
+            tail_hint: None,
             cast_expected: None,
             closure_bound: None,
             closure_prelude: false,
@@ -2136,9 +2137,15 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             s.strip_prefix('`').and_then(|s| s.strip_suffix('`')).filter(|t| t.ends_with('#') && !t[..t.len() - 1].contains('`'))
         }
         let found = if let Some(r) = rest.strip_prefix("cannot apply unary operator `") {
-            let (op, t) = r.split_once("` to type ")?;
-            let t = named(t)?;
-            lacks(t, &[if op == "-" { "Neg" } else { "Not" }]).then(|| format!("cannot apply unary operator `{op}` to type `{t}` (E0600)"))
+            let (op, shown) = r.split_once("` to type ")?;
+            // (of a reference to one, `-x` of an `x: &T`, only a where clause on it would be)
+            let mut t = shown.trim_matches('`');
+            while let Some(of) = t.strip_prefix('&') {
+                t = of.strip_prefix("mut ").unwrap_or(of);
+            }
+            named(&format!("`{t}`"))?;
+            let missing = if shown.starts_with("`&") { placeholder(t).is_some() } else { lacks(t, &[if op == "-" { "Neg" } else { "Not" }]) };
+            missing.then(|| format!("cannot apply unary operator `{op}` to type {shown} (E0600)"))
         } else if let Some(t) = rest.strip_prefix("cannot index into a value of type ").and_then(named) {
             lacks(t, &["Index", "Deref"]).then(|| format!("cannot index into a value of type `{t}` (E0608)"))
         } else if let Some(t) = rest.strip_prefix("type ").and_then(|r| r.strip_suffix(" cannot be dereferenced")).and_then(named) {
@@ -3139,6 +3146,9 @@ pub struct Cx<'p> {
     /// `.map(P::from)`): of an overloaded fn passed by its path, the one they fit
     pub fn_value_bound: Option<(Vec<Ty>, Ty)>,
     pub closure_hint: Option<(Vec<Ty>, Option<Ty>)>,
+    /// closure_hint for the closure at this address only, the tail of a block that is an argument, `Rc::new({ let k = 1;
+    /// move || Some(Box::new(k)) })`: the block's statements may hold closures of their own
+    pub(crate) tail_hint: Option<(usize, Vec<Ty>, Ty)>,
     /// The type a raw pointer's `cast()` with no turbofish is expected to give (`Box::from_raw(p.cast())` where a
     /// `Box<[T; N]>` is returned), for when the type inference recorded none: taken by ptr_method
     pub cast_expected: Option<Ty>,
@@ -3383,18 +3393,7 @@ pub fn names_std_path(t: &crate::parse::Ty) -> bool {
     }
 }
 
-pub fn has_hole(prog: &Program, t: Ty) -> bool {
-    match t {
-        Ty::Param(i) => i == crate::program::HOLE,
-        Ty::Assoc(a) => has_hole(prog, a.base),
-        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => has_hole(prog, *i),
-        // (`_` は型パラメータなので、型パラメータの残らないインスタンス (symbolic でない) には無い: 辿らない)
-        Ty::Struct(sid) => prog.structs[sid as usize].symbolic && prog.structs[sid as usize].args.iter().any(|&a| has_hole(prog, a)),
-        // (`let f: fn(_) -> _ = foo;`: its parameters' and result's)
-        Ty::Fn(f) => f.params.iter().any(|&p| has_hole(prog, p)) || has_hole(prog, f.ret),
-        _ => false,
-    }
-}
+pub use crate::program::has_hole;
 
 /// Whether t is pat with each `_` of pat filled in: `fn((usize, &str)) -> &str` fits `fn(_) -> _`
 pub fn hole_fits(prog: &Program, pat: Ty, t: Ty) -> bool {
@@ -4535,6 +4534,14 @@ impl Cx<'_> {
         }
     }
 
+    /// The value of an expression made while lowering another. It is kept: the borrow checker's records are by an
+    /// expression's address, and one freed here would leave its own to whatever is made at its address later
+    /// (`m.extend([("a", 1)])` twice: the second's items held the first's array, "does not live long enough")
+    pub(crate) fn lowered(&mut self, e: Expr, expected: Option<Ty>) -> R<V> {
+        let e = self.keep_expr(e);
+        self.expr(e, expected)
+    }
+
     pub fn keep_expr(&mut self, e: Expr) -> &'static Expr {
         self.keep.push(Box::new(e));
         // SAFETY: keep の Box の中身は Cx が生きている間動かない
@@ -4547,6 +4554,12 @@ impl Cx<'_> {
     pub fn copy_lets(&mut self, from: &Expr, to: &Expr) {
         if let Some(&t) = self.lets.get(&(from as *const Expr as usize)) {
             self.lets.entry(to as *const Expr as usize).or_insert(t);
+        }
+        if let Some(t) = self.met(from) {
+            self.lets.entry(crate::ast_infer::met_key(to)).or_insert(t);
+        }
+        if let Some(&t) = self.lets.get(&crate::ast_infer::apart_key(from)) {
+            self.lets.entry(crate::ast_infer::apart_key(to)).or_insert(t);
         }
         match (from, to) {
             (Expr::Unary(_, a, _), Expr::Unary(_, b, _))

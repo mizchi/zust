@@ -327,7 +327,7 @@ impl Solver<'_> {
     }
 
     /// What the reference v holds the address of
-    fn referent(&mut self, v: u32) -> Option<u32> {
+    pub(super) fn referent(&mut self, v: u32) -> Option<u32> {
         match self.shape[v as usize]? {
             Shape::Ref(_, inner) => Some(inner),
             Shape::Known(Ty::Ref(_, inner)) => Some(self.known(*inner)),

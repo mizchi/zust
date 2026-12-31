@@ -7,7 +7,9 @@ use crate::types::{Ty, intern};
 pub type R<T> = Result<T, String>;
 
 mod bound_literals;
+pub mod branches;
 pub mod extend;
+pub mod told;
 
 const FUTURE_OUTPUT: &str = "#tr:Future:Output";
 
@@ -94,7 +96,7 @@ pub struct Solver<'p> {
     /// 接尾辞のない浮動小数点リテラルの型変数 (決まらなければ f64)
     pub float_lit: Vec<bool>,
     /// Explicit pointee holes, including the hidden type in `Box<impl Trait>`.
-    boxed_holes: Vec<u32>,
+    pub(crate) boxed_holes: Vec<u32>,
     pub scopes: Vec<Vec<(String, u32)>>,
     pub lets: Vec<(usize, u32)>,
     pub ret: u32,
@@ -132,6 +134,14 @@ pub struct Solver<'p> {
     pub(crate) deferred_opaque: Option<Box<Vec<DeferredOpaque>>>,
     /// Unifying with a type the program writes (a turbofish): it is the type, whatever the value's arguments say
     pub written: u32,
+    /// The results of calls with a closure and another argument, `fold(vec![], |v, x| ..)`: rustc takes the type that is
+    /// expected of the result for the argument's before the closure is looked at, so these take it as they did
+    /// (coerces_within)
+    pub(crate) told_results: Vec<u32>,
+    /// The type parameters of a call's receiver that its arguments told first (Solver::unify_open_argument)
+    pub(crate) told_params: Vec<Option<u32>>,
+    /// The types of branches, and the type each met, where such a call has the branch's value (Solver::note_told_branch)
+    pub(crate) told_branches: Vec<Option<(u32, u32)>>,
     /// 囲んでいるループ / ラベル付きブロック: (ラベル, 値の型, ブロックか, break があったか)
     pub brk: Vec<(Option<String>, u32, bool, bool)>,
     /// 後で解く関連型 (基になる型の変数, 名前, 結果の変数)
@@ -242,6 +252,9 @@ impl<'p> Solver<'p> {
             async_out_waits: vec![],
             deferred_opaque: None,
             written: 0,
+            told_results: vec![],
+            told_params: vec![],
+            told_branches: vec![],
             brk: vec![],
             assoc_later: vec![],
             active_projections: vec![],
@@ -832,7 +845,7 @@ impl<'p> Solver<'p> {
     }
 
     fn unify_roots(&mut self, a: u32, b: u32) {
-        if a == b {
+        if a == b || !self.told_params.is_empty() && self.takes_expected(a, b) {
             return;
         }
         match (self.shape[a as usize], self.shape[b as usize]) {
@@ -872,8 +885,12 @@ impl<'p> Solver<'p> {
                     }
                 };
                 match (is_dyn(self, x), is_dyn(self, y)) {
+                    // (a known type's reference keeps its type, `let r = &n; f(r); g(r)` with `fn f(_: &dyn Debug)`
+                    // and `fn g(_: &u8)`: the coercion is the use's)
                     (true, false) => {
-                        self.link(b, a);
+                        if !self.to_object(y, x) {
+                            self.link(b, a);
+                        }
                         // `&|x| ..` を `&dyn Fn(A) -> B` に: クロージャの引数・戻り値は決まる
                         if is_clo(self, y) {
                             self.unify(x, y);
@@ -882,7 +899,9 @@ impl<'p> Solver<'p> {
                         }
                     }
                     (false, true) => {
-                        self.link(a, b);
+                        if !self.to_object(x, y) {
+                            self.link(a, b);
+                        }
                         if is_clo(self, x) {
                             self.unify(x, y);
                         } else if let Some(bound) = bound_of(self, y) {
@@ -1010,7 +1029,7 @@ impl<'p> Solver<'p> {
                         }
                         // (`&mut T` を `&T` に渡すのも強制変換: つなぐと、`let x = &mut v; f(x);` (f が `&T` を取る) の
                         //  x が `&T` になり、後の `*x = ..` を `&` 越しの書き込みとしてしまう)
-                        if !coerce && ma == mb {
+                        if !coerce && ma == mb && !self.apart_within(x, y) {
                             self.link(a, b);
                         }
                         self.unify(x, y);
@@ -1081,7 +1100,9 @@ impl<'p> Solver<'p> {
                 self.unify(x, y);
             }
             (Some(Shape::Arr(x, n)), Some(Shape::Arr(y, m))) if n == m => {
-                self.link(a, b);
+                if !self.apart_within(x, y) {
+                    self.link(a, b);
+                }
                 self.unify(x, y);
             }
             // `[T; N]` can take the length of a concrete array whose unsuffixed numeric elements get their type from
@@ -1113,7 +1134,7 @@ impl<'p> Solver<'p> {
             | (Some(Shape::Bx(x)), Some(Shape::Bx(y)))
             | (Some(Shape::Ptr(_, x)), Some(Shape::Ptr(_, y))) => {
                 // (`Box<S<[T; N]>>` to `Box<S<[T]>>`: a coercion, not one type)
-                if !self.unsize_pair(x, y) {
+                if !self.unsize_pair(x, y) && !self.apart_within(x, y) {
                     self.link(a, b);
                 }
                 self.unify(x, y);
@@ -1134,7 +1155,7 @@ impl<'p> Solver<'p> {
                 }
                 // (`S<[T; N]>` passed as `S<[T]>` (a coercion, a struct with an unsized tail): not one type, only
                 // the arguments are unified (an array's element with the slice's))
-                if !self.unsize_pair(a, b) {
+                if !self.unsize_pair(a, b) && !self.structs_apart(a, b) {
                     self.link(a, b);
                 }
                 for (p, q) in self
@@ -1221,7 +1242,7 @@ impl<'p> Solver<'p> {
                         (b, a)
                     };
                 // (`&S<[T; N]>` を `&S<[T]>` に渡す (強制変換): 同じ型ではないので引数だけ単一化する)
-                if !Ty::Struct(i).is_dst_struct() {
+                if !Ty::Struct(i).is_dst_struct() && !self.structs_apart(adt_root, known_root) {
                     self.link(adt_root, known_root);
                 }
                 let dst = Ty::Struct(i).is_dst_struct();
@@ -4373,6 +4394,210 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// Whether the types within two types (what two references or boxes point to, the elements of two arrays) differ in
+    /// what a coercion would have to change, which none does within a type: a reference to be dereferenced
+    /// (deref_apart), or a value to be unsized or a closure made a fn pointer, in one direction or the other
+    /// (items_coerce)
+    fn apart_within(&mut self, x: u32, y: u32) -> bool {
+        self.written == 0 && !self.is_told_param(x) && !self.is_told_param(y) && self.parts_apart(x, y, 0)
+    }
+
+    /// deref_apart and items_coerce in both directions, in one walk of the two types
+    fn parts_apart(&mut self, x: u32, y: u32, depth: u32) -> bool {
+        let (p, q) = (self.find(x), self.find(y));
+        if p == q || depth > 8 || depth > 0 && (self.is_told_param(p) || self.is_told_param(q)) {
+            return false;
+        }
+        match (self.shape[p as usize], self.shape[q as usize]) {
+            (Some(Shape::Adt(a, s1, n)), Some(Shape::Adt(b, s2, m))) => {
+                a == b
+                    && !self.is_told_result(p)
+                    && !self.is_told_result(q)
+                    && (0..n.min(m)).any(|i| self.parts_apart(self.adt_args[(s1 + i) as usize], self.adt_args[(s2 + i) as usize], depth + 1))
+            }
+            // (types without parts: only a trait object is coerced to)
+            (from @ (None | Some(Shape::Known(_))), to @ (None | Some(Shape::Known(_))))
+                if ![from, to].iter().any(|shape| matches!(shape, Some(Shape::Known(Ty::Dyn(_))))) => false,
+            _ => self.deref_apart(p, q, depth) || self.items_coerce(p, q, depth) || self.items_coerce(q, p, depth),
+        }
+    }
+
+    /// apart_within of two instances of one struct. A cell's or a Pin's pointer does coerce to an object's or a slice's,
+    /// `RefCell<Box<u8>>` to `RefCell<Box<dyn Debug>>` (CoerceUnsized): one type, as nothing lowers that coercion
+    fn structs_apart(&mut self, a: u32, b: u32) -> bool {
+        self.apart_within(a, b) && !self.cells_coerce(a, b)
+    }
+
+    /// Whether two instances of a cell or a Pin hold a pointer that coerces to the other's
+    fn cells_coerce(&mut self, a: u32, b: u32) -> bool {
+        let root = self.find(a);
+        let Some(base) = self.adt_base_at(root) else { return false };
+        // (an async fn's body gives a value that coerces to the fn's result, `-> Box<dyn Debug> { Box::new("a") }`)
+        if self.prog.is_async_fut(base) {
+            return true;
+        }
+        if !self.prog.is_prelude_struct(base)
+            || !matches!(crate::prelude::unrenamed(&self.prog.structs[base as usize].name), "Cell" | "RefCell" | "UnsafeCell" | "Pin")
+        {
+            return false;
+        }
+        let (Some(&x), Some(&y)) = (self.adt_view(a, base).first(), self.adt_view(b, base).first()) else { return false };
+        let mut pointed = |v: u32| {
+            let root = self.find(v);
+            self.referent(root).or_else(|| self.pointee(root))
+        };
+        let (Some(x), Some(y)) = (pointed(x), pointed(y)) else { return false };
+        self.unsizes(x, y) || self.unsizes(y, x)
+    }
+
+    /// Whether a pointer to a value of from's type coerces to one to a to: an object's or a slice's
+    fn unsizes(&mut self, from: u32, to: u32) -> bool {
+        let (p, q) = (self.find(from), self.find(to));
+        self.to_object(p, q) || matches!((self.shape[p as usize], self.shape[q as usize]), (Some(Shape::Arr(..)), Some(Shape::Slc(_))))
+    }
+
+    /// Whether v is a known type's that is no trait object, nor a closure's, and object a trait object's
+    fn to_object(&mut self, v: u32, object: u32) -> bool {
+        let (v, object) = (self.find(v), self.find(object));
+        matches!(self.shape[object as usize], Some(Shape::Known(Ty::Dyn(_))))
+            && match self.shape[v as usize] {
+                None => self.number(v).is_some(),
+                Some(shape) => !matches!(shape, Shape::Known(Ty::Dyn(_) | Ty::Never) | Shape::Clo(..)),
+            }
+    }
+
+    /// Whether two instances of one struct differ in a reference that would have to be dereferenced, `Option<&&str>` and
+    /// `Option<&str>`, `(u8, &String)` and `(u8, &str)`: a reference alone coerces so, but one in a type does not. The
+    /// value keeps the type it was made with, and the mismatch is the use's
+    fn deref_apart(&mut self, p: u32, q: u32, depth: u32) -> bool {
+        let (p, q) = (self.find(p), self.find(q));
+        if p == q || depth > 8 || depth > 0 && (self.is_told_param(p) || self.is_told_param(q)) {
+            return false;
+        }
+        match (self.shape[p as usize], self.shape[q as usize]) {
+            (Some(Shape::Adt(a, s1, n)), Some(Shape::Adt(b, s2, m))) => {
+                a == b && !self.is_told_result(p) && !self.is_told_result(q) && (0..n.min(m)).any(|j| self.deref_apart(self.adt_args[(s1 + j) as usize], self.adt_args[(s2 + j) as usize], depth + 1))
+            }
+            (Some(Shape::Adt(..)), Some(Shape::Known(t))) => self.deref_apart_from(p, t, depth),
+            (Some(Shape::Known(t)), Some(Shape::Adt(..))) => self.deref_apart_from(q, t, depth),
+            (Some(Shape::Ref(unique, _)), Some(Shape::Ref(other, _))) => {
+                let ((x, n), (y, m)) = (self.behind_references(p), self.behind_references(q));
+                let (Some(from), Some(to)) = (self.shape[x as usize], self.shape[y as usize]) else { return false };
+                // (`Option<&mut T>` and `Option<&T>` too)
+                n != m || unique != other || self.derefs_to(from, to) || self.derefs_to(to, from) || self.deref_apart(x, y, depth + 1)
+            }
+            // (`Vec<&N>` and `Vec<N>`)
+            (Some(Shape::Ref(..)), Some(of)) => self.is_reference_to(p, of),
+            (Some(of), Some(Shape::Ref(..))) => self.is_reference_to(q, of),
+            _ => false,
+        }
+    }
+
+    /// Whether an iterator's item would have to be unsized, or a closure made a fn pointer, to be a collection's
+    /// element: `Box<u8>` and `Box<dyn Debug>`, `&[u8; 2]` and `&[u8]`. No impl of FromIterator or Extend coerces its
+    /// items, so what makes them keeps the type that it gives, and the mismatch is the call's. An item that nothing has
+    /// told yet (`Box::new(x) as _`) is the element's type
+    pub(super) fn items_coerce(&mut self, item: u32, element: u32, depth: u32) -> bool {
+        let (p, q) = (self.find(item), self.find(element));
+        if p == q || depth > 8 || depth > 0 && (self.is_told_param(p) || self.is_told_param(q)) {
+            return false;
+        }
+        let told = self.shape[p as usize].is_some() || self.number(p).is_some();
+        match (self.shape[p as usize], self.shape[q as usize]) {
+            (from, Some(Shape::Known(Ty::Dyn(_)))) => told && !matches!(from, Some(Shape::Known(Ty::Dyn(_) | Ty::Never))),
+            (Some(Shape::Arr(..)), Some(Shape::Slc(_))) => true,
+            (Some(Shape::Clo(..)), Some(Shape::Fnp(..) | Shape::Known(Ty::Fn(_)))) => true,
+            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) | (Some(Shape::Ref(_, x)), Some(Shape::Ref(_, y))) => self.items_coerce(x, y, depth + 1),
+            (Some(Shape::Adt(a, start, n)), Some(Shape::Adt(b, first, m))) => {
+                a == b && !self.is_told_result(p) && !self.is_told_result(q)
+                    && (0..n.min(m)).any(|i| self.items_coerce(self.adt_args[(start + i) as usize], self.adt_args[(first + i) as usize], depth + 1))
+            }
+            // (a known type that names nothing a value is coerced to: nothing to look for)
+            (Some(Shape::Adt(a, start, _)), Some(Shape::Known(t @ Ty::Struct(sid))))
+                if self.prog.base_of(sid) == a && self.names_coerced(t, 0) && !self.is_told_result(p) && !self.is_told_result(q) =>
+            {
+                let elements = self.adt_view(q, a);
+                (start..).zip(elements).any(|(i, element)| self.items_coerce(self.adt_args[i as usize], element, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a type names one that values are coerced to: a trait object, a slice or a fn pointer
+    fn names_coerced(&self, t: Ty, depth: u32) -> bool {
+        match t {
+            Ty::Dyn(_) | Ty::Slice(_) | Ty::Fn(_) => true,
+            Ty::Ref(_, t) | Ty::Box(t) => self.names_coerced(*t, depth),
+            Ty::Struct(sid) => depth < 8 && self.prog.structs[sid as usize].args.iter().any(|&t| self.names_coerced(t, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// The items of an iterator are a collection's elements
+    fn unify_items(&mut self, item: u32, element: u32) {
+        if !self.items_coerce(item, element, 0) {
+            self.unify(item, element);
+        }
+    }
+
+    /// Whether v is a reference to a value of the struct that of is, `&N` and `N`
+    fn is_reference_to(&mut self, v: u32, of: Shape) -> bool {
+        let base = |s: &Self, shape: Option<Shape>| match shape? {
+            Shape::Adt(base, ..) => Some(base),
+            Shape::Known(Ty::Struct(sid)) => Some(s.prog.base_of(sid)),
+            _ => None,
+        };
+        let (behind, _) = self.behind_references(v);
+        let of = base(self, Some(of));
+        of.is_some() && base(self, self.shape[behind as usize]) == of
+    }
+
+    /// deref_apart of a type that is known
+    fn deref_apart_from(&mut self, p: u32, t: Ty, depth: u32) -> bool {
+        let p = self.find(p);
+        if depth > 8 {
+            return false;
+        }
+        match (self.shape[p as usize], t) {
+            (Some(Shape::Adt(base, start, n)), Ty::Struct(sid)) if self.prog.base_of(sid) == base && !self.is_told_result(p) => {
+                let prog = self.prog;
+                prog.structs[sid as usize].args.iter().enumerate().take(n as usize)
+                    .any(|(j, &t)| self.deref_apart_from(self.adt_args[start as usize + j], t, depth + 1))
+            }
+            (Some(Shape::Ref(..)), Ty::Ref(..)) => {
+                let known = self.known(t);
+                self.deref_apart(p, known, depth)
+            }
+            (Some(Shape::Ref(..)), Ty::Struct(_)) => self.is_reference_to(p, Shape::Known(t)),
+            _ => false,
+        }
+    }
+
+    /// What is behind the references of v, and their number
+    fn behind_references(&mut self, v: u32) -> (u32, u32) {
+        let (mut v, mut n) = (self.find(v), 0);
+        while let Some(Shape::Ref(_, inner)) = self.shape[v as usize] && n < 16 {
+            v = self.find(inner);
+            n += 1;
+        }
+        (v, n)
+    }
+
+    /// Whether a reference to from coerces to one to to by a Deref impl of std's: a String's text, a Vec's or an array's
+    /// elements
+    fn derefs_to(&self, from: Shape, to: Shape) -> bool {
+        let base = match from {
+            Shape::Adt(base, ..) => Some(base),
+            Shape::Known(Ty::Struct(sid)) => Some(self.prog.base_of(sid)),
+            _ => None,
+        };
+        match to {
+            Shape::Known(Ty::Str) => base.is_some_and(|base| self.prog.is_prelude_struct(base) && self.prog.structs[base as usize].name == "String"),
+            Shape::Slc(_) => base.is_some_and(|base| self.is_vec(base)) || matches!(from, Shape::Arr(..)),
+            _ => false,
+        }
+    }
+
     /// x and y are a struct with an array tail and the same struct with a slice tail (`S<[T; N]>` and `S<[T]>`,
     /// in either order): what a reference or a box to one coerces to one to the other
     pub fn unsize_pair(&mut self, x: u32, y: u32) -> bool {
@@ -5680,6 +5905,26 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// The item from which a collection of v's type is collected, of a tuple of collections the tuple of theirs
+    fn element_by_type(&mut self, v: u32, depth: u32) -> Option<u32> {
+        let root = self.find(v);
+        let (base, args) = match self.shape[root as usize]? {
+            Shape::Bx(slice) => return self.slice_element_var(slice),
+            Shape::Known(Ty::Box(Ty::Slice(element))) => return Some(self.known(**element)),
+            Shape::Adt(base, start, len) => (base, self.adt_vars_of(start, len)),
+            Shape::Known(Ty::Struct(sid)) => {
+                let prog = self.prog;
+                (prog.base_of(sid), prog.structs[sid as usize].args.iter().map(|&a| self.known(a)).collect::<Vec<_>>())
+            }
+            _ => return None,
+        };
+        if self.prog.is_tuple(base) && depth < 4 {
+            let elements = args.into_iter().map(|part| self.element_by_type(part, depth + 1)).collect::<Option<Vec<_>>>()?;
+            return Some(self.adt(base, elements));
+        }
+        self.collected_element(base, &args)
+    }
+
     /// collect_into with the item's variable
     fn collect_item_into(&mut self, item: u32, r: u32) -> bool {
         let root = self.find(r);
@@ -5707,7 +5952,7 @@ impl<'p> Solver<'p> {
         match self.shape[root as usize] {
             Some(Shape::Bx(inner)) => {
                 if let Some(element) = self.slice_element_var(inner) {
-                    self.unify(item, element);
+                    self.unify_items(item, element);
                     return true;
                 }
                 // (`collect::<Box<_>>()`: std's FromIterator impls for a Box are `Box<[I]>`'s and `Box<str>`'s (of
@@ -5735,7 +5980,7 @@ impl<'p> Solver<'p> {
             }
             Some(Shape::Known(Ty::Box(Ty::Slice(el)))) => {
                 let element = self.known(**el);
-                self.unify(item, element);
+                self.unify_items(item, element);
                 return true;
             }
             _ => {}
@@ -5750,30 +5995,16 @@ impl<'p> Solver<'p> {
         };
         let name = self.prog.structs[b as usize].name.clone();
         if let Some(element) = self.collected_element(b, &vars) {
-            self.unify(item, element);
+            self.unify_items(item, element);
         } else if matches!(name.as_str(), "Option" | "Result") && !vars.is_empty() {
             // Option and Result wrap the element of the inner collection,
             // including a boxed slice collected by a fallible iterator.
-            let r0 = self.find(vars[0]);
-            let inner = match self.shape[r0 as usize] {
-                Some(Shape::Bx(slice)) => self.slice_element_var(slice),
-                Some(Shape::Known(Ty::Box(Ty::Slice(element)))) => Some(self.known(**element)),
-                Some(Shape::Adt(ib, st, l)) => {
-                    let args = self.adt_vars_of(st, l);
-                    self.collected_element(ib, &args)
-                }
-                Some(Shape::Known(Ty::Struct(s))) => {
-                    let args = self.prog.structs[s as usize].args.clone();
-                    let vars = args.into_iter().map(|a| self.known(a)).collect::<Vec<_>>();
-                    self.collected_element(self.prog.base_of(s), &vars)
-                }
-                _ => None,
-            };
+            let inner = self.element_by_type(vars[0], 0);
             let Some(t) = inner else { return false };
             let mut a = vec![t];
             a.extend(vars[1..].iter().copied());
             let it = self.adt(b, a);
-            self.unify(item, it);
+            self.unify_items(item, it);
         } else if self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
             // Leave unsupported standard collections to the remaining obligations.
             return !matches!(crate::prelude::unrenamed(&name), "Rc" | "Arc");

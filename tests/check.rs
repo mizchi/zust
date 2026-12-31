@@ -29838,3 +29838,366 @@ fn adapters_of_a_mut_of_an_iterator() {
         assert!(right, "{body} {errors:?}");
     }
 }
+
+/// What an adapter gives and what it is collected into: the items are the collection's as they are, for std's types and
+/// for a program's own by its impls
+#[test]
+fn items_of_what_is_collected() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::collections::*; use std::fmt::Debug; use std::iter::{FromIterator, Sum};\n\
+                 struct Bag(Vec<u8>); impl FromIterator<u8> for Bag { fn from_iter<I: IntoIterator<Item = u8>>(i: I) -> Bag { Bag(i.into_iter().collect()) } }\n\
+                 struct Total(u8); impl Sum<u8> for Total { fn sum<I: Iterator<Item = u8>>(i: I) -> Total { Total(i.sum()) } }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(v: Vec<u8>) -> Vec<u16> { v.iter().map(|x| *x as u16).collect() }", ""),
+        ("fn f(v: Vec<u8>) -> Vec<u16> { v.iter().map(|x| *x).collect() }", "(E0277)"),
+        ("fn f(v: Vec<String>) -> Vec<&'static str> { v.into_iter().map(|x| x).filter(|x| x.len() > 1).collect() }", "(E0277)"),
+        ("fn f(v: &[String]) -> Vec<&str> { v.iter().map(|x| x.as_str()).collect() }", ""),
+        ("fn f(v: &[String]) -> Vec<&str> { v.iter().collect() }", "(E0277)"),
+        ("fn f(v: &[u8]) -> Bag { v.iter().map(|x| x + 1).collect() }", ""),
+        ("fn f(v: &[u8]) -> Bag { v.iter().map(|x| x).collect() }", "(E0277)"),
+        ("fn f(v: &[u8]) -> Total { v.iter().map(|x| x + 1).sum() }", ""),
+        ("fn f(v: &[u8]) -> Total { v.iter().map(|x| x).sum() }", "(E0277)"),
+        ("fn f(v: Vec<u8>) -> Vec<Box<dyn Debug>> { v.into_iter().map(|x| Box::new(x)).collect() }", "(E0277)"),
+        ("fn f(v: Vec<u8>) -> Vec<Box<dyn Debug>> { v.into_iter().map(|x| Box::new(x) as _).collect() }", ""),
+        ("fn f(v: Vec<u8>) -> Vec<Box<dyn Debug>> { v.into_iter().map(|x| -> Box<dyn Debug> { Box::new(x) }).collect() }", ""),
+        ("fn f(v: Vec<(u8, u8)>) -> BTreeMap<u8, u16> { v.into_iter().map(|(a, b)| (a, b)).collect() }", "(E0277)"),
+        ("fn f(v: Vec<(u8, u8)>) -> HashMap<u8, u16> { v.into_iter().map(|(a, b)| (a, b as u16)).collect() }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A reference within a type is what it was made with: `Some(&s)` of a `s: &str` kept in a variable is no
+/// `Option<&str>`, while one written where an `Option<&str>` is expected is
+#[test]
+fn nothing_in_a_type_coerces() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::fmt::Debug; use std::rc::Rc; use std::cell::RefCell;\n\
+                 struct Own<'a>(&'a str);\n\
+                 type Object = Box<dyn Debug>;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(s: &str) { let y = Some(&s); let z: Option<&str> = y; }", "expected `Option<&str>`, found `Option<&&str>`"),
+        ("fn f(s: &str) { let z: Option<&str> = Some(&s); let y = Some(&s); let z: Option<&str> = y.copied(); }", ""),
+        ("fn f(s: &String) { let y = (1u8, s); let z: (u8, &str) = y; }", "expected `(u8, &str)`, found `(u8, &String)`"),
+        ("fn f(s: &String) { let z: (u8, &str) = if s.len() > 1 { (1, s) } else { (2, &s[..]) }; }", ""),
+        ("fn f(v: &[String]) -> Option<&str> { v.first() }", "expected `Option<&str>`, found `Option<&String>`"),
+        ("fn f(v: &[String]) -> Option<&str> { v.first().map(|s| s) }", "expected `Option<&str>`, found `Option<&String>`"),
+        ("fn f(v: &[String]) -> Option<&str> { v.first().map(|s| s.as_str()) }", ""),
+        ("fn f(o: &Own) { let y = Some(&o.0); let z: Option<&str> = y; }", "expected `Option<&str>`, found `Option<&&str>`"),
+        ("fn f(n: u8) { let y = Some(Box::new(n)); let z: Option<Object> = y; }", "expected `Option<Box<dyn Debug>>`, found `Option<Box<u8>>`"),
+        ("fn f(n: u8) { let y = Box::new(n); let z: Option<Object> = Some(y); }", ""),
+        ("fn f(n: u8) -> Option<Object> { Some(n).map(|n| Box::new(n)) }", "expected `Option<Box<dyn Debug>>`, found `Option<Box<u8>>`"),
+        ("fn f(n: Option<u8>) -> Object { n.map_or(Box::new(\"a\"), |n| Box::new(n)) }", ""),
+        ("fn f(v: Vec<u8>) -> Vec<Object> { v.into_iter().fold(vec![], |mut v, x| { v.push(Box::new(x)); v }) }", ""),
+        ("fn f(n: u8) { let mut y = vec![Box::new(n)]; let z: &mut Vec<Object> = &mut y; }", "expected `&mut Vec<Box<dyn Debug>>`, found `&mut Vec<Box<u8>>`"),
+        ("fn f(n: &[u8; 2]) { let y = [n]; let z: [&[u8]; 1] = y; }", "expected `[&[u8]; 1]`, found `[&[u8; 2]; 1]`"),
+        ("fn f(n: u8) { let y: Rc<RefCell<u8>> = Rc::new(RefCell::new(n)); let z: Rc<RefCell<dyn Debug>> = y; }", ""),
+        ("async fn f() -> Object { Box::new(\"a\") }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The branches of an if or a match, and the elements of an array or a `vec!`, that nothing expects a type of: each is
+/// coerced to the type of those before it, or those to its, once
+#[test]
+fn branches_meet_by_coercion() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::fmt::Debug; use std::rc::Rc; use std::ops::Deref; use std::pin::Pin;\n\
+                 trait Name: Debug { fn name(&self) -> u8 { 1 } }\n\
+                 #[derive(Debug, Clone, Copy)] struct N(u8); impl Name for N {} #[derive(Debug, Clone)] struct P(String); impl Name for P {}\n\
+                 struct Own(String); impl Deref for Own { type Target = String; fn deref(&self) -> &String { &self.0 } }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(c: bool, s: String, o: Own) -> usize { let a = if c { &s } else { \"b\" }; let b = if c { \"b\" } else { &o }; a.len() + b.len() }", ""),
+        ("fn f(c: u8, s: &&str, t: &String) -> usize { (match c { 0 => s, 1 => \"b\", _ => t }).len() }", ""),
+        ("fn f(v: &[&str]) { let a = [&v[0], \"z\", &v[0]]; let b = vec![v[0], &v[0], &&v[0]]; let c = if let Some(x) = v.first() { x } else { \"z\" }; }", ""),
+        ("fn f(v: Vec<u8>, a: [u8; 2], b: Box<[u8; 3]>) { let x = [&v, &a[..]]; let y = [&a[..], &v, &*b, &[]]; let z = if v.len() > 1 { &v } else { &a[..] }; }", ""),
+        ("fn f(c: bool, mut n: N, m: N, b: Box<N>) { let r = if c { &b } else { &m }; let s = [&mut n, &m]; }", ""),
+        ("fn f(mut n: N, m: N, d: &dyn Name) { let s = [&mut n, &m, d]; let t = [d, &m]; }", ""),
+        ("fn f(d: &dyn Debug, e: &dyn Name) { let s = [d, e]; let t = [e, d]; }", ""),
+        ("fn f(c: bool, d: Rc<dyn Name>, e: Rc<dyn Debug>) { let s = [d.clone(), e]; let t = if c { Rc::new(N(1)) } else { d }; }", ""),
+        ("fn f(c: bool, d: Pin<Box<dyn Name>>, e: Box<dyn Debug>) { let t = if c { Box::pin(N(1)) } else { d }; let u = vec![Box::new(P(String::new())), e]; }", ""),
+        ("fn f(d: Box<dyn Fn(u8) -> u8>, n: u8) -> u8 { let t = [Box::new(move |x| x + n), d]; t[0](1) }", ""),
+        ("fn f(c: bool, n: N, p: P) { let r = if c { &n } else { &p }; }", "expected `&N`, found `&P`"),
+        ("fn f(n: N, p: P, d: &dyn Debug) { let r = [&n, &p, d]; }", "expected `&N`, found `&P`"),
+        ("fn f(c: u8, n: N, p: P, d: &dyn Debug) { let r = if c == 0 { d } else if c == 1 { &n } else { &p }; }", "expected `&N`, found `&P`"),
+        ("fn f(c: u8, d: Box<dyn Debug>) { let r = match c { 0 => d, 1 => match c { 1 => Box::new(1u8), _ => Box::new(\"a\") }, _ => Box::new(1u8) }; }", "expected `Box<u8>`, found `Box<&str>`"),
+        ("fn f(c: u8, d: Box<dyn Debug>) -> Box<dyn Debug> { if c == 0 { d } else if c == 1 { Box::new(1u8) } else { Box::new(\"a\") } }", ""),
+        ("fn f(d: Box<dyn Debug>, e: Box<dyn Debug>) { let r = [Box::new(1u8), d, Box::new(\"a\")]; }", "expected `u8`, found `&str`"),
+        ("fn f(d: Box<dyn Debug>, e: Box<dyn Debug>) { let r = [d, Box::new(1u8), Box::new(\"a\")]; }", ""),
+        ("fn f(c: bool, d: &dyn Debug, n: N) { let r = if c { Some(d) } else { Some(&n) }; }", "expected `Option<&dyn Debug>`, found `Option<&N>`"),
+        ("fn f(d: &dyn Debug, n: N) { let g = |c: bool| if c { Some(d) } else { Some(&n) }; }", "expected `Option<&dyn Debug>`, found `Option<&N>`"),
+        ("fn f(c: bool, d: &dyn Debug, n: N) { let r: Option<&dyn Debug> = if c { Some(d) } else { Some(&n) }; let s = [Some(d), Some(&n)]; }", ""),
+        ("fn f(c: bool, m: &N, u: &mut N) -> u8 { let r = if c { u } else { m }; r.0 = 1; r.0 }", "cannot assign to `r.0`, which is behind a `&` reference"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 7 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// `Some(&["a"])` given for an `Option<&[T]>`: the constructor's argument takes what is expected of it and tells T, as
+/// the reference alone does; one kept in a variable is what it was made with
+#[test]
+fn arguments_within_a_type_tell_its_parameters() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::fmt::Display;\n\
+                 fn many<T: Display>(v: Option<&[T]>) -> usize { v.map_or(0, |v| v.len()) } fn any(v: Option<&[impl Display]>) -> usize { many(v) }\n\
+                 fn pair<T: Display>(v: Result<(&[T], u8), T>) -> usize { v.map_or(0, |v| v.0.len()) } fn boxed<T: Display>(v: Option<Box<[T]>>) -> usize { v.map_or(0, |v| v.len()) }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f() { many(Some(&[\"a\", \"b\"])); any(Some(&[\"a\", \"b\"])); many(Some(&vec![1, 2])); boxed(Some(Box::new([\"a\"]))); many(None::<&[u8]>); }", ""),
+        ("fn f(c: bool) { let a = [1u8, 2]; many(Some(&a)); many(if c { Some(&[\"a\"]) } else { None }); pair(Ok((&[\"a\"], 1))); pair(Ok((&vec![\"a\"], 1))); }", ""),
+        ("fn f() { let a = Some(&[\"a\", \"b\"]); many(a); }", "found `Option<&[&str; 2]>`"),
+        ("fn f() { let a = [\"a\", \"b\"]; let b = Some(&a); any(b); }", "found `Option<&[&str; 2]>`"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The items that an operator makes, by a where clause of the generic fn's: `T` of `for<'x> &'x T: Mul<Output = T>`; an
+/// operator that nothing gives is the only error; and sums into an `Option` or a `Result`, by the impls of what it holds
+#[test]
+fn items_of_operators_and_of_sums() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::iter::{Product, Sum}; use std::ops::*;\n\
+                 struct N; #[derive(Clone, Copy)] struct D(f64); impl Sum for D { fn sum<I: Iterator<Item = Self>>(i: I) -> D { D(i.map(|d| d.0).sum()) } }\n\
+                 impl<'a> Sum<&'a D> for D { fn sum<I: Iterator<Item = &'a D>>(i: I) -> D { D(i.map(|d| d.0).sum()) } }\n\
+                 #[derive(Clone, Copy)] struct G<T>(T); impl<T: Copy + Product> Product for G<T> { fn product<I: Iterator<Item = Self>>(i: I) -> Self { G(i.map(|d| d.0).product()) } }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f<T>(a: &[T]) -> Vec<T> where for<'x> &'x T: Mul<Output = T> { a.iter().map(|a| a * a).collect() }", ""),
+        ("fn f<T, U>(a: &[T]) -> Vec<U> where for<'x> &'x T: Neg<Output = U> { a.iter().map(|a| -a).collect() }", ""),
+        ("fn f<T: Sum<T>>(a: &[T], b: &[T]) -> T where for<'x> &'x T: Mul<&'x T, Output = T> { a.iter().zip(b).map(|(a, b)| a * b).sum() }", ""),
+        ("fn f<T>(a: &[T]) -> Vec<Vec<T>> where for<'x> &'x T: Mul<Output = T> { a.iter().map(|b| a.iter().map(|a| a * b).collect()).collect() }", ""),
+        ("fn f<T>(a: &[T]) -> Vec<&T> where for<'x> &'x T: Mul<Output = T> { a.iter().map(|a| a * a).collect() }", "elements of type `T` (E0277)"),
+        ("fn f<T: Copy + Mul<Output = U>, U>(a: &[T]) -> Vec<T> { a.iter().map(|&a| a * a).collect() }", "elements of type `U` (E0277)"),
+        ("fn f<T>(a: &[T]) -> Vec<T> { a.iter().map(|a| a * a).collect() }", "cannot multiply `&T` by `&T` (E0369)"),
+        ("fn f<T>(a: &[T]) -> Vec<T> { a.iter().map(|a| -a).collect() }", "cannot apply unary operator `-` to type `&T` (E0600)"),
+        ("fn f<T: Not>(a: &&T) { !a; }", "cannot apply unary operator `!` to type `&&T` (E0600)"),
+        ("fn f(a: &[N]) -> Vec<N> { a.iter().map(|a| a * a).collect() }", "operator"),
+        ("fn f(d: D) -> Option<D> { vec![Some(d), None].into_iter().sum() }", ""),
+        ("fn f(d: &[D]) -> Result<D, String> { d.iter().map(|d| if d.0 > 1.0 { Ok(d) } else { Err(String::new()) }).sum() }", ""),
+        ("fn f(d: D) -> D { [d, d].iter().sum::<D>(); vec![d, d].into_iter().sum() }", ""),
+        ("fn f(g: G<u8>) -> Option<G<u8>> { vec![Some(g), None].into_iter().product() }", ""),
+        ("fn f(g: &G<u8>) -> Option<G<u8>> { vec![Some(g), None].into_iter().product() }", "elements of type `&G<u8>`"),
+        ("fn f() -> Option<N> { vec![Some(N), None].into_iter().sum() }", "elements of type `N`"),
+        ("fn f() -> Result<u8, ()> { vec![Ok(1u8), Err(1u8)].into_iter().sum() }", "(E0277)"),
+        ("fn f(v: &[&str]) -> Result<f64, String> { v.iter().map(|s| s.parse::<f64>().map_err(|e| e.to_string())).sum() }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 7 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A method on a type parameter is the one of the impl its bound names, where the instance's type has several impls of the
+/// trait: what it gives is known to the type inference too
+#[test]
+fn methods_of_the_callers_bound() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::ops::{Bound, RangeBounds};\n\
+                 trait Conv<X> { fn conv(&self) -> X; fn both(&self, x: X) -> X; }\n\
+                 impl Conv<u64> for u8 { fn conv(&self) -> u64 { 1 } fn both(&self, x: u64) -> u64 { x } } impl Conv<bool> for u8 { fn conv(&self) -> bool { true } fn both(&self, x: bool) -> bool { x } }\n\
+                 fn main() { f(1u8); g(&1..=&2); }\n";
+    for (body, wrong) in [
+        ("fn f<T: Conv<bool>>(t: T) -> bool { let a = t.conv(); let b = t.both(a); b } fn g<R: RangeBounds<i64>>(r: R) -> Option<i64> { let v = match r.start_bound() { Bound::Included(i) => Some(*i), _ => None }; v }", ""),
+        ("fn f<T: Conv<u64>>(t: T) -> u64 { let a = t.conv(); let b = t.both(a + 1); b } fn g<R: RangeBounds<i64>>(r: R) -> Bound<i64> { let v = r.end_bound(); v.cloned() }", ""),
+        ("fn f<T>(t: T) -> bool where T: Conv<bool> { let a = t.conv(); a } fn g<R: RangeBounds<i64>>(r: R) -> Vec<i64> { let mut v = Vec::new(); if let Bound::Included(i) = r.start_bound() { v.push(*i); } v }", ""),
+        ("fn f<T: Conv<bool>>(t: T) -> u64 { let a = t.conv(); a } fn g<R: RangeBounds<i64>>(r: R) {}", "expected `u64`, found `bool`"),
+        ("fn f<T: Conv<bool>>(t: T) { let a: bool = t.both(1u64); } fn g<R: RangeBounds<i64>>(r: R) {}", "expected `bool`, found `u64`"),
+        ("fn f<T: Conv<u64>>(t: T) {} fn g<R: RangeBounds<i64>>(r: R) -> Option<i64> { let v = match r.start_bound() { Bound::Included(i) => Some(i), _ => None }; v }", "expected `Option<i64>`, found `Option<&i64>`"),
+        ("fn f<T: Conv<u64>>(t: T) {} fn g<R: RangeBounds<i64>>(r: R) -> Bound<i64> { let v = r.end_bound(); v }", "expected `Bound<i64>`, found `Bound<&i64>`"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// What is expected of a method call's result tells the parameters that its receiver leaves open, before its arguments
+/// do, and the arguments are coerced to it: `Bld::new().val(Box::new(1u8))` as a `Bld<Box<dyn Debug>>`. The receiver of
+/// another call, and a variable without a type, take what the arguments are
+#[test]
+fn expected_results_tell_a_methods_arguments() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::fmt::Debug; use std::rc::Rc; use std::collections::HashMap; use std::cell::Cell;\n\
+                 type Object = Box<dyn Debug>;\n\
+                 struct Bld<T> { v: Vec<T> } impl<T> Bld<T> { fn new() -> Self { Bld { v: vec![] } } fn val(mut self, t: T) -> Self { self.v.push(t); self } fn n(self, n: u8) -> Self { self } fn all<I: IntoIterator<Item = T>>(mut self, i: I) -> Self { self.v.extend(i); self } fn fin(self) -> Vec<T> { self.v } fn put(&mut self, t: T) -> Option<T> { None } fn of(self, f: fn() -> T) -> Self { self } fn by(self, f: impl Fn() -> T) -> Self { self } }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f() { let b: Bld<Object> = Bld::new().val(Box::new(1u8)); let c: Bld<Option<Object>> = Bld::new().n(1).val(Some(Box::new(1u8))); }", ""),
+        ("fn f(s: String) -> usize { let b: Bld<&str> = Bld::new().val(&s); let c: Bld<Option<&str>> = Bld::new().val(Some(&s)); b.v.len() + c.v.len() }", ""),
+        ("fn f(o: Option<Object>) -> Option<Object> { let a: Object = None.unwrap_or(Box::new(1u8)); None.or(Some(Box::new(\"a\"))).or(o) }", "expected `Option<Box<&str>>`, found `Option<Box<dyn Debug>>`"),
+        ("fn f(b: bool) -> Option<Object> { if b { return None.or(Some(Box::new(\"a\"))); } match b { true => None.or(Some(Box::new(1u8))), _ => None.xor(Some(Box::new(\"b\"))) } }", ""),
+        ("fn f(b: bool) -> Option<Object> { let m = if b { None.or(Some(Box::new(1u8))) } else { None.or(Some(Box::new(2u8))) }; m }", "expected `Option<Box<dyn Debug>>`, found `Option<Box<u8>>`"),
+        ("fn f() { let mut m = HashMap::new(); let o: Option<Object> = m.insert(1u8, Box::new(1u8)); m.insert(2, Box::new(\"a\")); let c = Cell::new(None); let d: Option<&dyn Debug> = c.replace(Some(&1u8)); }", ""),
+        ("fn f() { let mut m = HashMap::new(); m.insert(1u8, Box::new(1u8)); m.insert(2, Box::new(\"a\")); }", "expected `Box<u8>`, found `Box<&str>`"),
+        ("fn f() { let v: Vec<Bld<Object>> = vec![Bld::new().val(Box::new(1u8)), Bld::new().val(Box::new(\"a\"))]; let w: Rc<Bld<Object>> = Rc::new(Bld::new().val(Box::new(1u8))); }", ""),
+        ("fn f() { let b: Bld<Option<Object>> = Bld::new().val(Some(Box::new(1u8))).n(1); }", "expected `Bld<Option<Box<dyn Debug>>>`, found `Bld<Option<Box<u8>>>`"),
+        ("fn f() { let b: Vec<Option<Object>> = Bld::new().val(Some(Box::new(1u8))).fin(); }", "expected `Vec<Option<Box<dyn Debug>>>`, found `Vec<Option<Box<u8>>>`"),
+        ("fn f() { let b = Bld::new().val(Box::new(1u8)); let c: Bld<Object> = b; }", "expected `Bld<Box<dyn Debug>>`, found `Bld<Box<u8>>`"),
+        ("fn f(x: Option<Box<u8>>) { let b: Bld<Option<Object>> = Bld::new().val(x); }", "expected `Bld<Option<Box<dyn Debug>>>`, found `Bld<Option<Box<u8>>>`"),
+        ("fn f() { let b: Bld<Object> = Bld::new().all([Box::new(1u8)]); }", "expected `Bld<Box<dyn Debug>>`, found `Bld<Box<u8>>`"),
+        ("fn f() { let b: Bld<Option<Object>> = Bld::new().of(|| Some(Box::new(1u8))); }", ""),
+        ("fn f() { let b: Bld<Option<Object>> = Bld::new().by(|| Some(Box::new(1u8))); }", "expected `Bld<Option<Box<dyn Debug>>>`, found `Bld<Option<Box<u8>>>`"),
+        ("fn f(v: &[u8]) { let mut b = Bld::new(); let c: Option<&[u8]> = b.put(&[1, 2]); b.put(v); }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A closure given for a fn pointer (`LazyLock::new`, `thread_local!`), or in an `Rc` or an `Arc` expected as an object's,
+/// is coerced in its result to the pointer's or the object's; one given for an `impl Fn() -> T` is what tells `T`. The
+/// `_` of `as Arc<_>` is what the use after it expects
+#[test]
+fn closures_take_the_result_expected_of_them() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::cell::{LazyCell, RefCell}; use std::fmt::Debug; use std::rc::Rc; use std::sync::{Arc, LazyLock};\n\
+                 type Object = Option<Box<dyn Debug>>;\n\
+                 trait Hook { fn k(&self) -> u8; } struct Real; impl Hook for Real { fn k(&self) -> u8 { 1 } }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f() { let c: LazyCell<Object> = LazyCell::new(|| Some(Box::new(1u8))); } static L: LazyLock<Option<Box<dyn Debug + Send + Sync>>> = LazyLock::new(|| Some(Box::new(1u8)));", ""),
+        ("fn f() { let c = LazyCell::new(|| Some(Box::new(1u8))); let d: LazyCell<Object> = c; }", "expected `fn() -> Option<Box<dyn Debug>>`, found `fn() -> Option<Box<u8>>`"),
+        ("fn call<T>(g: fn() -> T) -> T { g() } fn f() -> Object { call(|| Some(Box::new(1u8))) }", ""),
+        ("fn call<T>(g: impl Fn() -> T) -> T { g() } fn f() -> Object { call(|| Some(Box::new(1u8))) }", "expected `Option<Box<dyn Debug>>`, found `Option<Box<u8>>`"),
+        ("fn f(n: u8) -> Rc<dyn Fn(u8) -> Object> { let g: Arc<dyn Fn() -> Object> = Arc::new(|| Some(Box::new(\"a\"))); Rc::new(move |x| Some(Box::new(x + n))) }", ""),
+        ("fn f() -> Rc<dyn Fn() -> Object> { Rc::new({ let k = 1u8; move || Some(Box::new(k)) }) }", ""),
+        ("fn f() -> Rc<dyn Fn() -> Object> { let g = || Some(Box::new(1u8)); Rc::new(g) }", "it returns `Option<Box<u8>>` (E0271)"),
+        ("thread_local! { static H: RefCell<Box<dyn Hook>> = RefCell::new(Box::new(Real)); static N: RefCell<Vec<&'static str>> = RefCell::new({ let v: Vec<&'static str> = vec![\"a\"]; v }); static C: char = '\\''; } fn f() -> u8 { H.with(|h| h.borrow().k()) }", ""),
+        ("fn f(n: u8) -> usize { let g: Arc<dyn Fn(&str) -> usize> = Arc::new(move |s: &str| s.len()) as Arc<_>; let b = Box::new(n) as Box<_>; let r: Rc<dyn Debug> = Rc::new(n) as Rc<_>; g(\"a\") + *b as usize }", ""),
+        ("fn f(n: u8) { let b = Box::new(n) as Box<_>; let c: Box<u16> = b; }", "unsupported cast `Box<u8>` as `Box<u16>`"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// `as_deref` and `as_deref_mut` through a program's own `Deref`, `TryInto::<U>::try_into(x)`, and `v.try_into()` of a
+/// closure's parameter that a `V: TryInto<U>` types
+#[test]
+fn conversions_of_a_programs_own_types_in_generic_places() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::ops::{Deref, DerefMut};\n\
+                 #[derive(Debug, Clone)] struct Own(Vec<u8>); impl Deref for Own { type Target = Vec<u8>; fn deref(&self) -> &Vec<u8> { &self.0 } } impl DerefMut for Own { fn deref_mut(&mut self) -> &mut Vec<u8> { &mut self.0 } }\n\
+                 struct Read(String); impl Deref for Read { type Target = str; fn deref(&self) -> &str { &self.0 } }\n\
+                 struct Value(String); struct Bad; impl TryFrom<&str> for Value { type Error = Bad; fn try_from(s: &str) -> Result<Value, Bad> { Ok(Value(s.into())) } } impl std::fmt::Debug for Bad { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(o: Option<Own>, d: &Vec<u8>) -> usize { o.as_deref().unwrap_or(d).len() + o.as_deref().map(Vec::as_slice).unwrap_or(&[]).len() }", ""),
+        ("fn f(mut o: Option<Own>, mut r: Result<Own, u8>) { if let Some(v) = o.as_deref_mut() { v.push(1); } r.as_deref_mut().unwrap().push(1); }", ""),
+        ("fn f(o: Option<Read>) -> Option<&'static str> { None } fn g(o: &Option<Read>) -> Option<&str> { o.as_deref() } fn h(o: &Option<Read>) -> usize { o.as_deref().map_or(0, str::len) }", ""),
+        ("fn f(o: &Option<Own>) -> Option<&[u8]> { o.as_deref() }", "expected `Option<&[u8]>`, found `Option<&Vec<u8>>`"),
+        ("fn f(c: &[u8]) -> u32 { u32::from_le_bytes(TryInto::<[u8; 4]>::try_into(c).unwrap()) } fn g(n: u32) -> Option<char> { TryInto::<char>::try_into(n).ok() } fn h(s: &str) -> Result<Value, Bad> { TryInto::<Value>::try_into(s) }", ""),
+        ("fn f(c: &[u8]) -> Option<u8> { let a = TryInto::<[u8; 4]>::try_into(c); let b: [u8; 3] = a.unwrap(); None }", "expected `[u8; 3]`, found `[u8; 4]`"),
+        ("fn f<V: TryInto<Value>>(v: Vec<V>) -> Vec<Value> where V::Error: std::fmt::Debug { v.into_iter().map(|v| v.try_into().expect(\"a value\")).collect() } fn g() { f(vec![\"a\"]); }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 7 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// A quote's literal before others: `'\'','{'` is two of them, not one that ends at the comma
+#[test]
+fn quotes_before_other_character_literals() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = "fn f(s: &str) -> Vec<char> { s.chars().filter(|c| !matches!(c, '\\''|'\"'|'\\\\'|' ')).collect() }\n\
+                  thread_local! { static Q: char = '\\''; static R: (u8, char) = (b'\\'', '\\''); }\n\
+                  fn main() { let a = ['\\'','{']; let b = ('\\'','}',1); let c = ['\\'','\"']; Q.with(|q| f(\"a\").contains(q)); }\n";
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// `try_into` and `try_from` between numbers, bools and chars: the error is `Infallible` where std's `From` never fails, by
+/// `T::Error` too, a code point's own into a char, and a reference is none of std's sources
+#[test]
+fn conversions_of_numbers_and_their_errors() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::char::CharTryFromError; use std::convert::Infallible; use std::error::Error; use std::num::TryFromIntError;\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(n: u32) -> Option<char> { let c: Result<char, _> = n.try_into(); c.ok() } fn g(n: u8) -> char { n.try_into().unwrap() } fn h(n: u32) -> Result<char, CharTryFromError> { n.try_into() }", ""),
+        ("fn f(n: u32) -> Result<u64, Infallible> { n.try_into() } fn g(n: u16) -> Result<usize, Infallible> { usize::try_from(n) } fn h(n: u8) -> Result<char, Infallible> { n.try_into() }", ""),
+        ("fn f(n: u32) -> Result<u64, TryFromIntError> { n.try_into() }", "type mismatch resolving `<u64 as TryFrom<u32>>::Error == TryFromIntError`"),
+        ("fn f(n: u32) -> Result<u64, TryFromIntError> { u64::try_from(n) }", "expected `Result<u64, TryFromIntError>`, found `Result<u64, Infallible>`"),
+        ("fn f(n: u32) -> Result<u64, TryFromIntError> { Ok(u64::try_from(n)?) } fn g(n: u32) -> Result<(u8, u64), Box<dyn Error>> { Ok((n.try_into()?, n.try_into()?)) }", ""),
+        ("fn f(n: &u32) -> u8 { n.try_into().unwrap() }", "the trait bound `u8: TryFrom<&u32>` is not satisfied"),
+        ("fn f(n: &[u32]) -> Vec<u8> { n.iter().map(|n| n.try_into().unwrap()).collect() }", "the trait bound `u8: TryFrom<&u32>` is not satisfied"),
+        ("fn f(n: &[u32]) -> Vec<u8> { n.iter().map(|&n| n.try_into().unwrap()).collect() } fn g(n: &u32) -> bool { (*n).try_into().unwrap_or(true) }", ""),
+        ("fn f(n: u32) -> Result<u8, String> { let r: Result<u8, _> = n.try_into(); r.map_err(|e| e.to_string()) } fn g(c: char) -> Result<u8, String> { let r: Result<u8, _> = c.try_into(); r.map_err(|e| e.to_string()) }", ""),
+        ("fn f<A, B: TryFrom<A>>(a: A) -> Result<B, B::Error> { a.try_into() } fn g() { f::<u8, char>(1); f::<char, u8>('a'); f::<u16, u32>(1); f::<u16, bool>(1); f::<i32, u8>(1); }", ""),
+        ("fn f(n: i32) -> char { n.try_into().unwrap() }", "`try_into` is only supported between integer types"),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 4 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// An element made by a fn named like the constructors of std's pointers, two references many steps apart, and a
+/// program's `impl TryInto<char>` called by its path
+#[test]
+fn constructors_references_and_conversions_of_the_programs_own() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::fmt::Debug;\n\
+                 struct Maker; impl Maker { fn new(_: ()) -> &'static str { \"x\" } fn pin(_: u8) -> Box<dyn Debug> { Box::new(1) } }\n\
+                 struct Local; impl TryInto<char> for Local { type Error = (); fn try_into(self) -> Result<char, ()> { Ok('L') } }\n\
+                 struct Q; impl TryInto<char> for &Q { type Error = u8; fn try_into(self) -> Result<char, u8> { Err(4) } }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(s: String) { let a = [&s, Maker::new(())]; let b = [Box::new(\"a\"), Maker::pin(3)]; }", ""),
+        ("fn f() { let b: Box<dyn Debug> = Box::new(1u8); let a = [Box::new(\"a\"), b, Box::new(1u8)]; }", "expected `&str`, found `u8`"),
+        ("fn f(c: bool, x: u8) -> u8 { let y = &&&&&&&&&&&&x; let z = if c { &x } else { y }; let w = if c { y } else { &&&&&&&&&&&&x }; *z }", ""),
+        ("fn f(c: bool, x: u16) { let y = &&&&&&&&&&&&x; let z = if c { &1u8 } else { y }; }", "found `&&&&&&&&&&&&u16`"),
+        ("fn f() -> Result<char, ()> { <Local as TryInto<char>>::try_into(Local) } fn g() -> bool { TryInto::<char>::try_into(&Q).is_err() }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 7 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The items of a closure whose operator is wrong have no type, which is no second error; those of one that returns
+/// something else have
+#[test]
+fn items_beside_a_wrong_operator() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#[derive(Clone, Copy)] struct N;\nfn main() {}\n";
+    for (body, errors) in [
+        ("fn f() -> Vec<u8> { [1].iter().map(|x| N * N).collect() }", 1),
+        ("fn f() -> Vec<u8> { [\")\"].iter().map(|x| /* ) ; */ { let y = N * N; y }).collect() }", 1),
+        ("fn f() -> Vec<u8> { [1].iter().map(|x| { if true { N * N } else { N * N } }).collect() }", 1),
+        ("fn f() -> u8 { [1].iter().map(|x| (N * N, 1)).sum() }", 1),
+        ("fn f() -> Vec<u8> { [1].iter().map(|x| { N * N; 'a' }).collect() }", 2),
+        ("fn f() -> Vec<u8> { [1].iter().map(|x| -> char { let y = N * N; 'a' }).collect() }", 2),
+        ("fn g() { N * N; } fn f() -> Vec<u8> { [\")\"].into_iter().collect() }", 2),
+    ] {
+        let found = check(&format!("{table}{body}\n"));
+        assert!(found.len() == errors, "{body} {found:?}");
+    }
+}

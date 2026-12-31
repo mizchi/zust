@@ -572,6 +572,10 @@ impl Cx<'_> {
         // (the `&str` / `&[T]` the type inference gave a match whose arms are of it and of a reference to its owner,
         // `Some(s) => s` with `s: &Arc<str>` beside `None => "none"`: what each arm is coerced to, the first one too)
         let arm_common = if expected.is_none() { self.branch_common(m) } else { None };
+        let inferred = self.is_plain_init(m);
+        if expected.is_none() || inferred {
+            self.branches_meet(m)?;
+        }
         // (the places a guard must not change, made at the first guard: see below)
         let mut guard_places: Option<Vec<(borrowck::BPlace, bool)>> = None;
         // 各 arm を上から順に試す (判定 → 束縛 → ガード → 本体)
@@ -869,7 +873,8 @@ impl Cx<'_> {
                 self.bk_discard(&arm.body);
             }
             let arm_temps = self.bk.stmt_temps.len();
-            let body = self.expr(&arm.body, result_ty.or(expected).or(arm_common));
+            let body = if expected.or(arm_common).is_none() || inferred && self.met(m).is_none() { self.same_within(&arm.body, result_ty) } else { Ok(()) };
+            let body = body.and_then(|()| self.expr(&arm.body, result_ty.or(expected).or(arm_common)));
             self.bk.stmt_block = stmt_block;
             let sources = self.bk_frame_end_quiet();
             let (v, t) = body?;
@@ -1075,6 +1080,10 @@ impl Cx<'_> {
         let mut result_ty: Option<Ty> = None;
         let mut param: Option<Value> = None;
         // (the `&str` / `&[T]` both branches are coerced to, as for a match's arms)
+        let inferred = self.is_plain_init(i);
+        if expected.is_none() || inferred {
+            self.branches_meet(i)?;
+        }
         let expected = expected.or_else(|| else_branch.as_ref().and_then(|_| self.branch_common(i)));
         let kv0 = self.known_var.clone();
         let value = if else_branch.is_some() && pat_binds_any(lpat) { self.bk_branches(i, expected) } else { None };
@@ -1157,6 +1166,9 @@ impl Cx<'_> {
         }
         let (ev, et) = match else_branch {
             Some(e) => {
+                if expected.is_none() || inferred && self.met(i).is_none() {
+                    self.same_within(e, result_ty)?;
+                }
                 if !(borrowck::hint_holed(&hint) && !borrowck::block_gives_no_type(then_branch, tt)) {
                     self.bk_give_hint(&hint);
                 }
