@@ -965,7 +965,100 @@ impl Cx<'_> {
         }
     }
 
+    /// `for x in b.into_iter()`, also under the adapters that keep the elements, with b a `Box`, or an array before edition
+    /// 2021: the loop over what rustc's lookup takes. A box of an iterator is one; that of a slice gives `&T` before
+    /// edition 2024, as an array (not its box) before 2021 does (`iter`); any other is gone through to its value (`(*b).into_iter()`),
+    /// and a value of which only the reference is an `IntoIterator` is borrowed. And `for x in b` with a box of an
+    /// iterator
+    fn loop_through_box(&mut self, f: &Expr) -> R<Option<&'static Expr>> {
+        let Expr::For(label, fpat, fexpr, fbody) = f else { return Ok(None) };
+        let mut chain: Vec<(&String, crate::parse::Span)> = vec![];
+        let mut base: &Expr = fexpr;
+        loop {
+            match base {
+                Expr::MethodCall(recv, name, _, args, sp) if args.is_empty()
+                    && matches!(name.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned" | "enumerate" | "rev") =>
+                {
+                    chain.push((name, *sp));
+                    base = recv;
+                }
+                Expr::Paren(inner) => base = inner,
+                _ => break,
+            }
+        }
+        let called = match chain.last() {
+            Some((name, _)) if *name == "into_iter" => true,
+            None => false,
+            _ => return Ok(None),
+        };
+        let Some(written) = self.peek(base).filter(|t| matches!(t, Ty::Box(_) | Ty::Array(..))) else { return Ok(None) };
+        let prog = self.prog;
+        let mut t = written;
+        let mut place = base.clone();
+        let mut name = "into_iter";
+        // (the type of each expression put around the receiver, the outermost last)
+        let mut around: Vec<Ty> = vec![];
+        while let Ty::Box(inner) = t && !matches!(inner, Ty::Slice(_) | Ty::Dyn(_) | Ty::Array(..)) {
+            let iterator = prog.implements(*inner, "Iterator");
+            if !called && !iterator {
+                return match inner {
+                    Ty::Struct(sid) if !prog.is_placeholder(*sid) && !prog.has_param(t) =>
+                        Err(self.at(expr_start(base), format!("`{}` is not an iterator (E0277)", prog.tn(*inner)))),
+                    _ => Ok(None),
+                };
+            }
+            place = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(place), Default::default())));
+            t = *inner;
+            around.push(t);
+        }
+        let by_bound = called && self.into_iter_by_bound(base, written);
+        match t {
+            Ty::Box(Ty::Slice(_)) if called && self.edition() < 2024 && !by_bound => name = "iter",
+            Ty::Array(..) if called && t == written && self.edition() < 2021 && self.user_code && !by_bound => name = "iter",
+            Ty::Struct(sid) if called && t != written && prog.std_method(sid, "into_iter").is_none() && prog.std_method(sid, "next").is_none()
+                && prog.trait_fn_for("IntoIterator", "into_iter", Ty::Ref(false, intern(t))).is_some() =>
+            {
+                place = Expr::Paren(Box::new(Expr::Ref(false, Box::new(place))));
+                around.push(Ty::Ref(false, intern(t)));
+            }
+            _ if t == written => return Ok(None),
+            _ => {}
+        }
+        let mut iterable = place;
+        for (k, (adapter, sp)) in chain.iter().rev().enumerate() {
+            let adapter = if k == 0 { name.to_string() } else { adapter.to_string() };
+            iterable = Expr::MethodCall(Box::new(iterable), adapter, vec![], vec![], *sp);
+        }
+        let made = self.keep_expr(Expr::For(label.clone(), fpat.clone(), Box::new(iterable), fbody.clone()));
+        let Expr::For(_, _, iterable, body) = made else { unreachable!() };
+        // (inference's types are by address: of the copies as of what was written)
+        let mut copy: &Expr = iterable;
+        for _ in 0..chain.len() {
+            let Expr::MethodCall(inner, ..) = copy else { break };
+            copy = inner;
+        }
+        for &t in around.iter().rev() {
+            for _ in 0..2 {
+                self.lets.insert(copy as *const Expr as usize, t);
+                let (Expr::Paren(inner) | Expr::Ref(_, inner) | Expr::Unary(_, inner, _)) = copy else { break };
+                copy = inner;
+            }
+        }
+        let (mut original, mut copied) = (vec![], vec![]);
+        expr_type_keys(base, &mut original);
+        expr_type_keys(copy, &mut copied);
+        block_type_keys(fbody, &mut original);
+        block_type_keys(body, &mut copied);
+        if original.len() == copied.len() {
+            copy_types(&mut self.lets, original, copied);
+        }
+        Ok(Some(made))
+    }
+
     pub(crate) fn for_(&mut self, f: &Expr) -> R<V> {
+        if let Some(through) = self.loop_through_box(f)? {
+            return self.for_(through);
+        }
         if let Expr::For(label, fpat, fexpr, fbody) = f {
             if let Some((base, rebuilt)) = self.for_temp_base(fexpr) {
                 let at = expr_start(fexpr);
@@ -1404,7 +1497,7 @@ impl Cx<'_> {
                 && match t {
                     Ty::Ref(mutable, inner) => self.prog.trait_fn_for("IntoIterator", "into_iter", t).is_none()
                         && !matches!(inner, Ty::Ref(..)) && !(mutable && self.prog.implements(*inner, "Iterator")),
-                    _ => !self.prog.implements(t, "IntoIterator") && !self.prog.implements(t, "Iterator"),
+                    _ => self.prog.trait_fn_for("IntoIterator", "into_iter", t).is_none() && !self.prog.implements(t, "Iterator"),
                 }
             {
                 let n = self.prog.tn(t).replace('#', "");
@@ -5404,6 +5497,127 @@ impl Cx<'_> {
         format!("{} {{{}}}", self.prog.tn(ptr), self.fn_item_shown(item))
     }
 
+    /// `X::from(x)` by `std_conversion`: `Arc::from(cow)`, `U::from(b)` with `U: From<Box<[u8]>>`. written: the type X
+    /// is, if it says one (`Arc` alone does not, and is what is expected)
+    pub(crate) fn path_from_as_std(&mut self, p: &Path, x: &Expr, source: Ty, written: Option<Ty>, expected: Option<Ty>) -> Option<R<V>> {
+        let boxed = matches!(source, Ty::Box(_));
+        let path = matches!(source, Ty::Struct(sid) if self.std_struct_name(sid) == "PathBuf");
+        if !boxed && !path && !self.may_convert_as_std(source) {
+            return None;
+        }
+        let owner = &p.segs[p.segs.len() - 2];
+        let target = match written.filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)) {
+            None if matches!(owner.name.as_str(), "Box" | "Rc" | "Arc" | "From") && owner.args.is_empty() => expected?,
+            target => target?,
+        };
+        if source == target {
+            return None;
+        }
+        // (`Arc::from(path)`: an `Arc<Path>`, as `path.into()`)
+        if path {
+            let shared = matches!(target, Ty::Struct(sid) if matches!(self.std_struct_name(sid), "Rc" | "Arc") && self.prog.structs[sid as usize].args.first() == Some(&Ty::Str));
+            let ne = shared.then(|| self.keep_expr(mcall(Expr::Paren(Box::new(x.clone())), "into", vec![])))?;
+            if let Expr::MethodCall(receiver, ..) = ne && let Expr::Paren(copy) = &**receiver {
+                self.copy_lets(x, copy);
+            }
+            return Some(self.expr(ne, Some(target)));
+        }
+        // (`NonZeroU16::from(n)` itself is by the prelude's impl)
+        let by_impl = matches!(source, Ty::Struct(sid) if self.std_struct_name(sid) == "NonZero") && owner.name != "From";
+        if self.is_rc_str_as_bytes(source, target) {
+            return Some(self.expr_with_fixed_type(x, source).map(|(value, _)| (value, target)));
+        }
+        if !by_impl && self.may_convert_as_std(source) && let Some(ne) = self.std_conversion(x, source, target) {
+            return Some(self.expr(ne, Some(target)));
+        }
+        // (an instance's `U::from(b)` with U an `Rc<u8>` and b a `Box<u8>`: of an Rc's impls, the one for b)
+        if boxed && let Ty::Struct(sid) = target && matches!(self.std_struct_name(sid), "Rc" | "Arc")
+            && let Some(id) = self.prog.std_method(sid, "from")
+        {
+            let id = self.from_for_source(sid, id, Some(source));
+            return Some(self.call_fn(id, None, &[x], None, Some(target), SP));
+        }
+        None
+    }
+
+    /// An `Rc<str>` or an `Arc<str>` into the `Rc<[u8]>` or `Arc<[u8]>` of its bytes: the same pointer, to the same
+    /// allocation with its counts
+    pub(crate) fn is_rc_str_as_bytes(&self, source: Ty, target: Ty) -> bool {
+        let (Ty::Struct(from), Ty::Struct(to)) = (source, target) else { return false };
+        let name = self.std_struct_name(from);
+        matches!(name, "Rc" | "Arc") && self.std_struct_name(to) == name
+            && self.prog.structs[from as usize].args.first() == Some(&Ty::Str)
+            && matches!(self.prog.structs[to as usize].args.first(), Some(Ty::Slice(Ty::U8)))
+    }
+
+    /// Whether `x.into()` / `X::from(x)` of an x of this type may be one of `std_conversion`'s
+    pub(crate) fn may_convert_as_std(&self, source: Ty) -> bool {
+        match source {
+            Ty::Box(inner) => *inner == Ty::Str,
+            Ty::Array(_, n) => (1..=12).contains(&n),
+            Ty::Struct(sid) => self.prog.is_tuple(sid) || matches!(self.std_struct_name(sid), "Cow" | "__CowStr" | "Rc" | "Arc" | "NonZero"),
+            _ => false,
+        }
+    }
+
+    /// `x.into()` / `X::from(x)` between two of std's types whose `From` impl the prelude does not write out, or leaves
+    /// out of a program that names no such impl: the same value by the types' own methods, `Arc::<str>::from(cow)` as
+    /// `cow.into_owned().into()`, or by their parts, `<[u8; 2]>::from(pair)` as `{ let (a, b) = pair; [a, b] }`
+    pub(crate) fn std_conversion(&mut self, x: &Expr, source: Ty, target: Ty) -> Option<&'static Expr> {
+        let args = |t: Ty| match t { Ty::Struct(sid) => self.prog.structs[sid as usize].args.as_slice(), _ => &[] };
+        let name = |t: Ty| match t { Ty::Struct(sid) => self.std_struct_name(sid), _ => "" };
+        // (what a Box, an Rc or an Arc of a str or of a slice holds)
+        let held = |t: Ty| match t {
+            Ty::Box(inner) => Some(*inner),
+            t if matches!(name(t), "Rc" | "Arc") => args(t).first().copied(),
+            _ => None,
+        }.filter(|t| matches!(t, Ty::Str | Ty::Slice(_)));
+        let tuple = |t: Ty| matches!(t, Ty::Struct(sid) if self.prog.is_tuple(sid));
+        let parts = |of: Ty, item: Ty, n: i64| tuple(of) && args(of).len() as i64 == n && args(of).iter().all(|&a| a == item);
+        // (`__exr_x`: the value converted)
+        let block = match (source, target) {
+            // (std has them for tuples of up to twelve)
+            (Ty::Array(item, n), _) if n <= 12 && parts(target, *item, n as i64) => Some((n as usize, true)),
+            (_, Ty::Array(item, n)) if n <= 12 && parts(source, *item, n as i64) => Some((n as usize, false)),
+            _ => None,
+        }.map(|(n, from_array)| {
+            let list = (0..n).map(|i| format!("__exr_x{i},")).collect::<String>();
+            if from_array { format!("{{ let [{list}] = __exr_x; ({list}) }}") } else { format!("{{ let ({list}) = __exr_x; [{list}] }}") }
+        }).or_else(|| match (name(source), name(target), args(source), args(target)) {
+            ("NonZero", "NonZero", [from], [to]) if from != to && crate::program::prim_from(*from, *to) =>
+                Some(format!("{{ unsafe {{ NonZero::new_unchecked(__exr_x.get() as {}) }} }}", self.prog.tn(*to))),
+            _ => None,
+        });
+        if let Some(block) = block {
+            let Ok(Expr::Block(label, is_unsafe, mut b)) = crate::parse::parse_expr(&block) else { return None };
+            b.stmts.insert(0, Stmt::Let(Pat::Ident(false, false, "__exr_x".into(), None), None, Some(Expr::Paren(Box::new(x.clone()))), None, Default::default()));
+            let ne = self.keep_expr(Expr::Block(label, is_unsafe, b));
+            if let Expr::Block(_, _, b) = ne && let Stmt::Let(_, _, Some(Expr::Paren(copy)), ..) = &b.stmts[0] {
+                self.lets.insert(crate::ast_infer::stmt_key(&b.stmts[0]), source);
+                self.copy_lets(x, copy);
+            }
+            return Some(ne);
+        }
+        let to = held(target)?;
+        let bytes = matches!(to, Ty::Slice(Ty::U8));
+        let steps: &[&str] = match source {
+            Ty::Box(Ty::Str) if matches!(target, Ty::Box(_)) && bytes => &["into_string", "into_bytes", "into_boxed_slice"],
+            t if name(t) == "__CowStr" && to == Ty::Str => &["into_owned", "into"],
+            t if name(t) == "Cow" && matches!(to, Ty::Slice(item) if args(t).first() == Some(item)) => &["into_owned", "into"],
+            _ => return None,
+        };
+        let ne = steps.iter().fold(Expr::Paren(Box::new(x.clone())), |e, m| mcall(e, m, vec![]));
+        let ne = self.keep_expr(ne);
+        let mut inner = ne;
+        while let Expr::MethodCall(receiver, ..) = inner {
+            inner = receiver;
+        }
+        if let Expr::Paren(copy) = inner {
+            self.copy_lets(x, copy);
+        }
+        Some(ne)
+    }
+
     /// `Vec::from(x)` as what std's `From` impl for x's type does: an array's elements moved in (`vec![..]` of a
     /// literal one), a copy of a `&[T]` / `&[T; N]` (`x.to_vec()`), the bytes of a `&str` or a String, or a Vec itself
     #[cold]
@@ -5482,6 +5696,9 @@ impl Cx<'_> {
             Ty::Box(Ty::Slice(_)) => m(x, "into_vec"),
             // (std's `From<Cow<'_, [T]>> for Vec<T>`: the owned items, cloned when borrowed (serde's borrow_cow_bytes))
             t if named(t, "Cow") => m(x, "into_owned"),
+            // (std's `From<BinaryHeap<T>>`, its items in the heap's order, and `From<CString>`, its bytes without the nul)
+            Ty::Struct(sid) if self.std_struct_name(sid) == "BinaryHeap" => m(x, "into_vec"),
+            Ty::Struct(sid) if self.std_struct_name(sid) == "CString" => m(x, "into_bytes"),
             _ => return Ok(None),
         };
         Ok(Some(self.keep_expr(ne)))
@@ -6737,6 +6954,20 @@ impl Cx<'_> {
                 np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.fn_value(ne, id, _expected);
+            }
+            // (`Vec::default` alone: of the arguments that the inference, or the fn type expected here, gives)
+            let told = |t: Option<Ty>| t.and_then(|t| match t {
+                Ty::Fn(f) if f.params.is_empty() && !self.prog.has_param(f.ret) && !has_hole(self.prog, f.ret) => Some((f, f.ret)),
+                _ => None,
+            });
+            if let Some((f, ret)) = told(self.lets.get(&(e as *const Expr as usize)).copied()).or_else(|| told(_expected))
+                && let Ty::Struct(sid) = ret
+                && self.prog.structs[self.prog.base_of(sid) as usize].name == segs[segs.len() - 2]
+                && self.prog.implements(ret, "Default")
+                && let Some(&id) = self.prog.index.get("__exr_default")
+            {
+                let ne: &Expr = self.keep_expr(path_expr("__exr_default"));
+                return self.fn_value(ne, id, Some(Ty::Fn(f)));
             }
         }
         // `crate::...::NAME` (const / static) by its last segment

@@ -200,7 +200,7 @@ pub fn __core_replace<T>(dest: &mut T, src: T) -> T {
         old
     }
 }
-pub fn __core_take<T>(dest: &mut T) -> T {
+pub fn __core_take<T: Default>(dest: &mut T) -> T {
     __core_replace(dest, __exr_default::<T>())
 }
 // `ptr::from_ref(r)` / `ptr::from_mut(r)`: the reference as a raw pointer
@@ -574,7 +574,7 @@ impl<T> Option<T> {
     pub fn into_iter(self) -> OptIter<T> {
         OptIter { v: self }
     }
-    pub fn unwrap_or_default(self) -> T {
+    pub fn unwrap_or_default(self) -> T where T: Default {
         match self {
             Some(x) => x,
             None => __exr_default::<T>(),
@@ -951,7 +951,7 @@ impl<T, E> Result<T, E> {
     pub fn into_iter(self) -> OptIter<T> {
         OptIter { v: self.ok() }
     }
-    pub fn unwrap_or_default(self) -> T {
+    pub fn unwrap_or_default(self) -> T where T: Default {
         match self {
             Ok(x) => x,
             Err(_) => __exr_default::<T>(),
@@ -3120,6 +3120,23 @@ fn __exr_slice_clone_from<T: Clone>(d: &mut [T], s: &[T]) {
     }
 }
 
+fn __exr_slice_repeat<T: Copy>(s: &[T], n: usize) -> Vec<T> {
+    if s.len() != 0 && n > usize::MAX / s.len() {
+        panic!("capacity overflow");
+    }
+    let mut v: Vec<T> = Vec::with_capacity(s.len() * n);
+    let mut i = 0;
+    while i < n {
+        let mut k = 0;
+        while k < s.len() {
+            v.push(s[k]);
+            k += 1;
+        }
+        i += 1;
+    }
+    v
+}
+
 fn __exr_slice_is_sorted<T: PartialOrd>(s: &[T]) -> bool {
     let mut i = 1;
     while i < s.len() {
@@ -4672,13 +4689,13 @@ pub trait Iterator {
     fn chain<U: Iterator<Item = Self::Item>>(self, other: U) -> Chain<Self, U> {
         Chain { a: self, b: other, first: true }
     }
-    fn copied<T>(self) -> Copied<Self, T>
+    fn copied<T: Copy>(self) -> Copied<Self, T>
     where
         Self: Iterator<Item = &T>,
     {
         Copied { iter: self }
     }
-    fn cloned<T>(self) -> Cloned<Self, T>
+    fn cloned<T: Clone>(self) -> Cloned<Self, T>
     where
         Self: Iterator<Item = &T>,
     {
@@ -4925,7 +4942,9 @@ pub trait Iterator {
         }
     }
     // 2 つの列が同じ要素を同じ順に持つか
-    fn eq<I: Iterator>(self, other: I) -> bool {
+    fn eq<I: Iterator>(self, other: I) -> bool
+    where Self::Item: PartialEq<I::Item>,
+    {
         let mut a = self;
         let mut b = other;
         loop {
@@ -4942,7 +4961,9 @@ pub trait Iterator {
     }
     // (`a.to_lowercase().ne(b.to_lowercase())` (nom): the negation of eq)
     // (Iterator's eq by its path: Self's own `PartialEq::eq(&self)` would be taken otherwise, typed-path's components)
-    fn ne<I: Iterator>(self, other: I) -> bool {
+    fn ne<I: Iterator>(self, other: I) -> bool
+    where Self::Item: PartialEq<I::Item>,
+    {
         !Iterator::eq(self, other)
     }
     // (std's lexicographic lt / le / gt / ge of two sequences: by partial_cmp, false where it is None)
@@ -5027,7 +5048,7 @@ pub trait Iterator {
         true
     }
     // 終わったら最初から (元のイテレータを複製しておく)
-    fn cycle(self) -> Cycle<Self> {
+    fn cycle(self) -> Cycle<Self> where Self: Clone {
         Cycle { orig: __exr_clone(&self), cur: self }
     }
     // (前から全部見て、最後に当たった位置)
@@ -7530,20 +7551,6 @@ impl<T> IntoIter<T> {
 
     pub fn len(&self) -> usize {
         self.v.len - self.i
-    }
-    // (std's `impl<T: Clone> Clone for vec::IntoIter<T>`: the elements not taken yet, cloned into a Vec of their own;
-    // an inherent method, as the prelude's other Clones are the code generator's)
-    pub fn clone(&self) -> IntoIter<T>
-    where
-        T: Clone,
-    {
-        let mut v: Vec<T> = Vec::new();
-        let mut k = self.i;
-        while k < self.v.len {
-            v.push(unsafe { <T as Clone>::clone(&*self.v.ptr.add(k)) });
-            k += 1;
-        }
-        IntoIter { v, i: 0 }
     }
     pub fn next_back(&mut self) -> Option<T> {
         if self.i < self.v.len {
@@ -10997,7 +11004,6 @@ impl<R: Read> Read for BufReader<R> {
 
 // std::io::Error: OS のエラー (errno) か、種類とメッセージ (code < 0: InvalidData など)
 // (os: whether code is an errno, apart from the kinds' codes: `from_raw_os_error(0)` and `(-1)` are OS errors too (#256))
-#[derive(PartialEq, Eq)]
 pub struct IoError {
     code: i32,
     os: bool,
@@ -20132,7 +20138,7 @@ impl<T> Drop for JoinHandle<T> {
     }
 }
 
-pub fn __core_spawn<T, F: FnOnce() -> T>(f: F) -> JoinHandle<T> {
+pub fn __core_spawn<T: 'static, F: FnOnce() -> T + 'static>(f: F) -> JoinHandle<T> {
     match __exr_spawn(f, None, 2097152) {
         Ok(h) => h,
         Err(r) => panic!("failed to spawn thread: Os {{ code: {}, kind: WouldBlock, message: \"Resource temporarily unavailable\" }}", r),
@@ -20223,7 +20229,7 @@ impl Builder {
     pub fn stack_size(self, size: usize) -> Builder {
         Builder { __b_name: self.__b_name, __b_stack: size }
     }
-    pub fn spawn<T, F: FnOnce() -> T>(self, f: F) -> Result<JoinHandle<T>, IoError> {
+    pub fn spawn<T: 'static, F: FnOnce() -> T + 'static>(self, f: F) -> Result<JoinHandle<T>, IoError> {
         match __exr_spawn(f, self.__b_name, self.__b_stack) {
             Ok(h) => Ok(h),
             Err(r) => Err(IoError::from_raw_os_error(r)),
@@ -22721,7 +22727,7 @@ impl<T> RefCell<T> {
         let v = f(g.deref_mut());
         __core_replace(g.deref_mut(), v)
     }
-    pub fn take(&self) -> T {
+    pub fn take(&self) -> T where T: Default {
         let mut g = self.borrow_mut();
         __core_replace(g.deref_mut(), __exr_default::<T>())
     }
@@ -23733,7 +23739,7 @@ impl<T> Cell<T> {
     pub fn new(v: T) -> Cell<T> {
         Cell { val: v }
     }
-    pub fn get(&self) -> T {
+    pub fn get(&self) -> T where T: Copy {
         unsafe { (&self.val as *const T).read() }
     }
     pub fn set(&self, v: T) {
@@ -23754,7 +23760,7 @@ impl<T> Cell<T> {
     pub fn into_inner(self) -> T {
         self.val
     }
-    pub fn take(&self) -> T {
+    pub fn take(&self) -> T where T: Default {
         self.replace(__exr_default::<T>())
     }
     pub fn get_mut(&mut self) -> &mut T {
@@ -28209,7 +28215,7 @@ impl<'a, K, V> Entry<'a, K, V> {
             }
         }
     }
-    pub fn or_default(self) -> &'a mut V {
+    pub fn or_default(self) -> &'a mut V where V: Default {
         match self {
             Entry::Occupied(e) => {
                 let m = e.map;
@@ -29135,7 +29141,7 @@ impl<'a, K, V> __BtE<'a, K, V> {
             }
         }
     }
-    pub fn or_default(self) -> &'a mut V {
+    pub fn or_default(self) -> &'a mut V where V: Default {
         match self {
             __BtE::Occupied(e) => {
                 let m = e.map;
@@ -39411,7 +39417,7 @@ impl<T: Default> Default for LazyLock<T> {
 }
 
 impl<T> Option<T> {
-    pub fn map_or_default<U, F: FnOnce(T) -> U>(self, f: F) -> U {
+    pub fn map_or_default<U: Default, F: FnOnce(T) -> U>(self, f: F) -> U {
         match self {
             Some(x) => f(x),
             None => __exr_default::<U>(),
@@ -39447,7 +39453,7 @@ impl<T, E> Result<T, E> {
             Err(e) => e,
         }
     }
-    pub fn map_or_default<U, F: FnOnce(T) -> U>(self, f: F) -> U {
+    pub fn map_or_default<U: Default, F: FnOnce(T) -> U>(self, f: F) -> U {
         match self {
             Ok(x) => f(x),
             Err(_) => __exr_default::<U>(),
@@ -43578,6 +43584,28 @@ impl<T: PartialEq<U>, U> PartialEq<Vec<U>> for Cow<[T]> {
 impl<T: PartialEq> PartialEq for Cow<[T]> {
     fn eq(&self, other: &Cow<[T]>) -> bool {
         __cow_slice_eq_items(__cow_slice_of(self), __cow_slice_of(other))
+    }
+}
+// (and their order, hash and default: those of the slice, an empty one)
+impl<T: Eq> Eq for Cow<[T]> {}
+impl<T: PartialOrd> PartialOrd for Cow<[T]> {
+    fn partial_cmp(&self, other: &Cow<[T]>) -> Option<Ordering> {
+        __cow_slice_of(self).partial_cmp(__cow_slice_of(other))
+    }
+}
+impl<T: Ord> Ord for Cow<[T]> {
+    fn cmp(&self, other: &Cow<[T]>) -> Ordering {
+        __cow_slice_of(self).cmp(__cow_slice_of(other))
+    }
+}
+impl<T: Hash> Hash for Cow<[T]> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        __cow_slice_of(self).hash(state)
+    }
+}
+impl<T> Default for Cow<[T]> {
+    fn default() -> Self {
+        Cow::Owned(Vec::new())
     }
 }
 impl<T> __FromIter for Cow<[T]> {

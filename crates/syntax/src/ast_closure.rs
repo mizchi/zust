@@ -1111,13 +1111,17 @@ pub fn moves_capture_by(c: &Expr, caps: &[String], by: MovesBy) -> bool {
 /// a direct field, or by moving the contents of a Box. The caller supplies the
 /// type information needed to distinguish moves from reads. The summary's `moved` leaves syntactic moves out where the closure also assigns a
 /// capture (a `Copy` value so used is read, and the closure holds it by `&mut`); a value that is not `Copy` is
-/// moved there too (`|| { core.n += 1; *slot = Some(core); }`)
+/// moved there too (`|| { core.n += 1; *slot = Some(core); }`). splits: the closure captures places, not whole variables
+/// (from edition 2021). A `for` loop over a field then takes the field alone, which is no reason to hold the variable
+/// by value where one capture cannot be the field (`for x in s.v { n += s.k; }`)
+#[allow(clippy::too_many_arguments)]
 pub fn gives_away(
     c: &Expr,
     n: &str,
     moves_by_name: bool,
     moves_on_await: bool,
     moves_box_contents: bool,
+    splits: bool,
     pattern_moves: MovesBy,
     by_value: &dyn Fn(Option<&str>, Option<&str>) -> bool,
     update_moves: &dyn Fn(Option<&str>, &[(String, Expr)]) -> bool,
@@ -1130,6 +1134,8 @@ pub fn gives_away(
         moves_box_contents && matches!(unparen(expr), Expr::Unary(op, inner, _)
             if op == "*" && is_cap(unparen(inner), names))
     };
+    // (the `s.v.into_iter()` of a `for` loop)
+    let looped = std::cell::Cell::new(std::ptr::null::<Expr>());
     moves_by_name && moves_capture_by(c, &caps, pattern_moves)
         || moves_capture_places(c, &caps, &|e, names, pat| {
             if names.is_empty() {
@@ -1153,9 +1159,16 @@ pub fn gives_away(
                 Expr::MethodCall(recv, m, _, args, _) => {
                     args.iter().any(named_or_boxed)
                         || named_or_boxed(recv) && by_value(None, Some(m))
-                        || direct_capture_field(recv, names).is_some_and(|(_, field, _)| by_value(Some(field), Some(m)))
+                        || !(m == "into_iter" && std::ptr::eq(looped.get(), unparen(e)))
+                            && capture_field_path(recv, names).is_some_and(|(_, path, _)| by_value(Some(&path), Some(m)))
                 }
-                Expr::For(_, _, iterable, _) => named_or_boxed(iterable),
+                Expr::For(_, _, iterable, _) => {
+                    if splits {
+                        looped.set(unparen(iterable));
+                    }
+                    named_or_boxed(iterable)
+                        || !splits && capture_field_path(iterable, names).is_some_and(|(_, path, _)| by_value(Some(&path), None))
+                }
                 _ => false,
             }
         })
@@ -1238,6 +1251,8 @@ fn captured_field_uses<'n>(
         let args = args.iter().filter_map(|arg| capture_field_path(arg, names)).filter(|(_, path, _)| moves(path, None));
         return receiver.into_iter().chain(args).map(|(name, path, _)| (name, path)).collect();
     }
+    // (a `for` loop takes what it iterates over by value)
+    let expr = if let Expr::For(_, _, iterable, _) = expr { iterable } else { expr };
     capture_field_path(expr, names)
         .filter(|(_, path, _)| pat.is_none_or(binds_by_value) && moves(path, None))
         .map(|(name, path, _)| (name, path))
@@ -1405,8 +1420,9 @@ fn project_pattern(body: &mut Expr, index: usize) {
 
 /// Field paths (`a` of `s.a`, `a.b` of uses `s.a.b` alone) that account for every use of their respective
 /// bindings, the longest that all of a binding's uses share, and could be used by value. The caller decides
-/// which uses move the field.
-pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<(u64, String)> {
+/// which uses move the field. nested: whether the closure is written in another one, which holds the variable by
+/// reference where a `for` loop alone takes the field (gives_away): it is not split for that loop then
+pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String], nested: &dyn Fn() -> bool) -> Vec<(u64, String)> {
     let Expr::Closure(by_move, params, _, body, _) = closure else { return Vec::new() };
     if captures.is_empty() {
         return Vec::new();
@@ -1445,10 +1461,19 @@ pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<
             let i = indexes[name.as_str()];
             !excluded[i] && candidates[i].is_some()
         });
+        // (the `s.v.into_iter()` of a `for` loop)
+        let looped = std::cell::Cell::new(std::ptr::null::<Expr>());
         moves_capture_places(closure, &names, &|expr, names, pat| {
+            if let Expr::For(_, _, iterable, _) = expr
+                && matches!(unparen(iterable), Expr::MethodCall(_, m, _, _, _) if m == "into_iter")
+            {
+                looped.set(unparen(iterable));
+            }
             for (name, field) in captured_field_uses(expr, names, pat, &|_, _| true) {
                 let i = indexes[name];
-                if candidates[i].as_deref().is_some_and(|selected| within_field_path(&field, selected)) {
+                if candidates[i].as_deref().is_some_and(|selected| within_field_path(&field, selected))
+                    && !((matches!(expr, Expr::For(..)) || std::ptr::eq(looped.get(), unparen(expr))) && nested())
+                {
                     moved[i].set(true);
                 }
             }
@@ -1470,6 +1495,13 @@ pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<
         }
         Some((i as u64, field))
     }).collect()
+}
+
+/// Whether the closure written at pos is in e
+pub(crate) fn holds_closure_at(e: &Expr, pos: Pos) -> bool {
+    let mut found = matches!(e, Expr::Closure(.., p) if *p == pos);
+    each_child(e, &mut |c| found = found || holds_closure_at(c, pos));
+    found
 }
 
 /// The selected captures in a lifted body are locals of the field's type.
@@ -2626,6 +2658,149 @@ pub fn mutates_capture(c: &Expr, n: &str) -> bool {
     !binds_name(body, n, 0) && mutates_in(body, &[n.to_string()])
 }
 
+/// Whether every use the closure body makes of the captured variable n is surely a shared one: it is not assigned to nor
+/// borrowed mutably, called, moved (`copy`: its type is Copy, so a use by value moves nothing), or the receiver of a
+/// method, but for one of its own that `reads` tells to take `&self`, nor in a nested closure, and its name is not bound
+/// again
+pub fn only_shares_capture(c: &Expr, n: &str, copy: bool, reads: &dyn Fn(&str) -> bool) -> bool {
+    fn names(e: &Expr, n: &str) -> bool {
+        matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n)
+    }
+    fn changes(e: &Expr, n: &str, copy: bool, reads: &dyn Fn(&str) -> bool) -> bool {
+        // (the variable where it is used as a place)
+        let mut place = None;
+        match e {
+            Expr::Closure(..) => return free_vars(e).iter().any(|v| v == n),
+            Expr::MethodCall(x, m, _, _, _) if names(x, n) && reads(m) => place = Some(&**x),
+            Expr::MethodCall(x, ..) | Expr::Call(x, _) if assign_base(x).is_some_and(|b| b == n) => return true,
+            Expr::Ref(_, x) | Expr::Index(x, _, _) if names(x, n) => place = Some(&**x),
+            _ if !copy && names(e, n) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        each_child(e, &mut |c| found = found || !place.is_some_and(|x| std::ptr::eq(x, c)) && changes(c, n, copy, reads));
+        found
+    }
+    let Expr::Closure(_, _, _, body, _) = c else { return false };
+    !binds_name(body, n, 0) && !mutates_in(body, &[n.to_string()]) && !changes(body, n, copy, reads)
+}
+
+/// Whether every use the closure body makes of the captured variable n is of the whole of it, as an argument of a call,
+/// `f(n)` or `f(&n)`: a use of its fields, or a pattern it is matched with, may capture a part of it alone
+pub fn captures_whole(c: &Expr, n: &str) -> bool {
+    fn count(e: &Expr, n: &str, total: &mut u32, whole: &mut u32) {
+        let is_n = |x: &Expr| matches!(x, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n);
+        let args: &[Expr] = match e {
+            Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _) => args,
+            _ => &[],
+        };
+        *whole += args.iter().filter(|a| is_n(a) || matches!(a, Expr::Ref(_, x) if is_n(x))).count() as u32;
+        *total += u32::from(is_n(e));
+        each_child(e, &mut |c| count(c, n, total, whole));
+    }
+    let Expr::Closure(_, _, _, body, _) = c else { return false };
+    let (mut total, mut whole) = (0, 0);
+    count(body, n, &mut total, &mut whole);
+    total > 0 && total == whole && !binds_name(body, n, 0)
+}
+
+/// What a closure's body uses of a variable that it captures
+pub enum Captured {
+    Whole,
+    /// These fields of it alone, each by its names from the variable (`v.a.b`: a, b)
+    Parts(Vec<Vec<String>>),
+    Unknown,
+}
+
+/// What the closure body uses of the captured variable n: a field of it, by its name (`n.a`, `n.a.len()`) or in a pattern
+/// (`let S { a, .. } = n`), is a part; any other use is of the whole of it
+#[cold]
+#[inline(never)]
+pub fn captured_parts(c: &Expr, n: &str) -> Captured {
+    /// The names of the fields from n to e, where e is a field of it or n itself
+    fn place(e: &Expr, n: &str) -> Option<Vec<String>> {
+        match e {
+            Expr::Paren(x) => place(x, n),
+            Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n => Some(vec![]),
+            Expr::Field(x, name, _) => {
+                let mut names = place(x, n)?;
+                names.push(name.clone());
+                Some(names)
+            }
+            _ => None,
+        }
+    }
+    fn bound(p: &Pat, at: &[String], parts: &mut Vec<Vec<String>>) {
+        let mut inner = |name: String, p: &Pat| {
+            let mut names = at.to_vec();
+            names.push(name);
+            bound(p, &names, parts);
+        };
+        match p {
+            Pat::Wild | Pat::Rest => {}
+            Pat::Struct(_, fields, _) => fields.iter().for_each(|(name, p)| inner(name.clone(), p)),
+            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) if !ps.iter().any(|p| matches!(p, Pat::Rest)) => {
+                ps.iter().enumerate().for_each(|(i, p)| inner(i.to_string(), p));
+            }
+            _ => parts.push(at.to_vec()),
+        }
+    }
+    fn block(b: &Block, n: &str, parts: &mut Vec<Vec<String>>) -> bool {
+        b.stmts.iter().all(|s| match s {
+            Stmt::Let(p, _, init, els, ..) => {
+                let init = init.as_ref().is_none_or(|init| match place(init, n) {
+                    Some(names) => {
+                        bound(p, &names, parts);
+                        true
+                    }
+                    None => uses(init, n, parts),
+                });
+                init && els.as_ref().is_none_or(|b| block(b, n, parts))
+            }
+            Stmt::Expr(e, _) => uses(e, n, parts),
+            Stmt::Item(_) => true,
+        })
+    }
+    /// Whether every use in e is told
+    fn uses(e: &Expr, n: &str, parts: &mut Vec<Vec<String>>) -> bool {
+        if let Some(names) = place(e, n) {
+            parts.push(names);
+            return true;
+        }
+        match e {
+            Expr::Macro(p, g, at) => {
+                if !g.text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == n) {
+                    return true;
+                }
+                let listed = p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "print" | "println" | "eprint" | "eprintln" | "format" | "write"
+                    | "writeln" | "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq" | "debug_assert_ne" | "panic" | "vec"));
+                listed && macro_args_in(g, at.at).is_some_and(|args| args.iter().all(|a| {
+                    // (`"{n}"` borrows the whole of it)
+                    if matches!(a, Expr::Lit(text, _) if text.contains(&format!("{{{n}"))) {
+                        parts.push(vec![]);
+                    }
+                    let a = if let Expr::Assign(_, value, _) = a { value } else { a };
+                    uses(a, n, parts)
+                }))
+            }
+            Expr::Block(_, _, b) | Expr::Loop(_, b) | Expr::Const(b) => block(b, n, parts),
+            Expr::If(c, t, e) => uses(c, n, parts) && block(t, n, parts) && e.as_deref().is_none_or(|e| uses(e, n, parts)),
+            Expr::While(_, c, b) | Expr::For(_, _, c, b) => uses(c, n, parts) && block(b, n, parts),
+            _ => {
+                let mut told = true;
+                each_child(e, &mut |x| told = told && uses(x, n, parts));
+                told
+            }
+        }
+    }
+    let Expr::Closure(_, _, _, body, _) = c else { return Captured::Unknown };
+    let mut parts = vec![];
+    if binds_name(body, n, 0) || !uses(body, n, &mut parts) {
+        return Captured::Unknown;
+    }
+    if parts.iter().any(Vec::is_empty) { Captured::Whole } else { Captured::Parts(parts) }
+}
+
 /// Whether the closure body assigns to a captured variable (`r = ..` / `n += 1` / `v.x = ..`)
 pub fn assigns_capture(c: &Expr, caps: &[String]) -> bool {
     let Expr::Closure(_, _, _, body, _) = c else { return false };
@@ -3318,7 +3493,7 @@ fn identifies_direct_field_capture_candidates() {
         ("move |state| state.first", None),
     ] {
         let closure = crate::parse::parse_expr(source).unwrap();
-        let captures = owning_field_captures(&closure, &["state".into()]);
+        let captures = owning_field_captures(&closure, &["state".into()], &|| false);
         assert_eq!(captures.first().map(|(_, field)| field.as_str()), expected, "{source}");
     }
     let method_call = crate::parse::parse_expr("|| state.endpoint.read()").unwrap();
@@ -3327,7 +3502,7 @@ fn identifies_direct_field_capture_candidates() {
 
     let closure = crate::parse::parse_expr("|| (take(state.endpoint), other, pair.right)").unwrap();
     let captures = ["state".to_owned(), "other".to_owned(), "pair".to_owned()];
-    assert_eq!(owning_field_captures(&closure, &captures), [(0, "endpoint".to_owned()), (2, "right".to_owned())]);
+    assert_eq!(owning_field_captures(&closure, &captures, &|| false), [(0, "endpoint".to_owned()), (2, "right".to_owned())]);
 }
 
 /// x86's unsigned `div` by inline assembly, num-bigint's div_wide: `asm!("div {0:r}", in(reg) d, inout("dx") hi =>

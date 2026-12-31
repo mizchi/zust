@@ -1,0 +1,6 @@
+true
+[] true
+None true
+(1, None) true
+Go(3) true true
+1 {Ok(1), Ok(2)}

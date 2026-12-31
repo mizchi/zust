@@ -546,20 +546,14 @@ fn bindings_only(bp: &Path) -> bool {
     bp.segs.len() == 1 && bp.segs[0].fn_args.is_none() && bp.segs[0].args.iter().all(|a| matches!(a, crate::parse::GArg::Bind(..)))
 }
 
-/// Bounds relating an input to an output type, on the parameter or in
-/// its where clause. Preserve associated type equalities as well as callable bounds.
+/// The bounds of the parameters, on the parameter or in its where clause, that adt_bounds does not keep as written: one
+/// with arguments (`AsRef<str>`, `Iterator<Item = U>`, `Fn(u8) -> R`, which relate an input to an output type), or with
+/// a path (`fmt::Display`), without its module's
 fn adt_signature_bounds(g: &Generics) -> Vec<(String, String)> {
     let signature = |b: &Bound| {
         let Bound::Trait(false, bp) = b else { return None };
         let seg = bp.segs.last()?;
-        let callable = seg.fn_args.is_some() && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce");
-        if seg.name == "AsRef" && bp.segs.len() == 1
-            && matches!(seg.args.as_slice(), [crate::parse::GArg::Ty(PTy::Path(None, ty))]
-                if ty.segs.len() == 1 && ty.segs[0].name == "str")
-        {
-            return Some("AsRef<str>".into());
-        }
-        (callable || !seg.args.is_empty() && bindings_only(bp)).then(|| seg.text.clone())
+        (seg.fn_args.is_some() || !seg.args.is_empty()).then(|| seg.text.clone()).or_else(|| (bp.segs.len() > 1).then(|| seg.name.clone()))
     };
     let mut v = Vec::new();
     for p in &g.params {
@@ -1581,7 +1575,12 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
 fn other_preds(g: &Generics, self_ty: Option<&TySyn>, params: &[&str]) -> Vec<(TySyn, String, Vec<String>)> {
     let mut out = vec![];
     for (t, bs) in &g.preds {
+        // (of an impl's `Self`, `where Self: Clone`, as its type written out. Where that is a parameter,
+        // collect_generics_for_owner has it among the parameter's bounds)
+        let of_self = !matches!(self_ty, None | Some(TySyn::Named(_)))
+            && matches!(t, PTy::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].name == "Self" && p.segs[0].args.is_empty());
         let tr = match t {
+            _ if of_self => String::new(),
             // (a parameter's, `Self`'s and a lifetime's are not; a concrete type's are, `where S: Bar`)
             PTy::Path(None, p)
                 if !p.global
@@ -1596,7 +1595,10 @@ fn other_preds(g: &Generics, self_ty: Option<&TySyn>, params: &[&str]) -> Vec<(T
             PTy::Path(Some(_), p) => p.segs.len().checked_sub(2).map(|i| p.segs[i].name.clone()).unwrap_or_default(),
             _ => String::new(),
         };
-        let (Ok(ts), Ok(names)) = (tysyn(t, self_ty), bound_names(bs)) else { continue };
+        let (Ok(ts), Ok(mut names)) = (tysyn(t, self_ty), bound_names(bs)) else { continue };
+        if of_self {
+            names.retain(|b| b != "Sized");
+        }
         if !names.is_empty() {
             out.push((ts, tr, names));
         }
@@ -5359,7 +5361,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             .remove(pos)
             .ok_or_else(|| format!("internal: no capture scope for closure at {pos:?}"))?;
         let owning_fields: Vec<_> = if ast_closure::wild_fake_reads() {
-            ast_closure::owning_field_captures(c, &caps)
+            ast_closure::owning_field_captures(c, &caps, &|| cs[..k].iter().any(|outer| ast_closure::holds_closure_at(outer, *pos)))
         } else {
             Vec::new()
         };

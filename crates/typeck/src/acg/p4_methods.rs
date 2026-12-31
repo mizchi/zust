@@ -223,6 +223,8 @@ impl Cx<'_> {
             "as_rchunks" => Some(("__exr_slice_as_rchunks", false)),
             "as_rchunks_mut" => Some(("__exr_slice_as_rchunks_mut", true)),
             "to_vec" => Some(("__exr_slice_to_vec", false)),
+            // (`[T]::repeat`; a str's is its own)
+            "repeat" if mc_args.len() == 1 && self.slice_recv(mc_recv) => Some(("__exr_slice_repeat", false)),
             "copy_from_slice" => Some(("__exr_slice_copy_from", true)),
             "clone_from_slice" => Some(("__exr_slice_clone_from", true)),
             "split_at" => Some(("__exr_slice_split_at", false)),

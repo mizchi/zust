@@ -44,7 +44,9 @@ impl Rd<'_> {
         Some(s)
     }
     pub fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
+        let byte = *self.d.get(self.pos)?;
+        self.pos += 1;
+        Some(byte)
     }
     pub fn u16(&mut self) -> Option<u16> {
         let b = self.take(2)?;

@@ -611,6 +611,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std's `impl From<u8> for ExitCode`: only for a program that converts or bounds by From / Into)
         ["impl", "From", "u8", "for", "ExitCode"] => Some("__exit_code_from"),
         ["impl", "T", "PartialEq", "U", "U", "PartialEq", .., "for", "Cow", "T"] | ["impl", "T", "PartialEq", "PartialEq", "for", "Cow", "T"] => Some("__cow_slice_eq"),
+        ["impl", "T", tr, .., "for", "Cow", "T"] if matches!(*tr, "Eq" | "PartialOrd" | "Ord" | "Hash") => Some("__cow_slice_ord"),
+        ["impl", "T", "Default", "for", "Cow", "T"] => Some("__cow_slice_default"),
         ["impl", "T", "__FromIter", "for", "Cow", "T"] => Some("__cow_slice_from_iter"),
         ["impl", "T", tr, .., "for", "__CowSized", "T"] if matches!(*tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") => Some("__cow_sized_cmp"),
         ["impl", "T", "AsRef", "T", "for", "__CowSized", "T"] => Some("__cow_sized_asref"),

@@ -566,8 +566,17 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     pub(crate) fn unmet_item_bound(&self, id: u32, sig: &FnSig, args: &[Ty]) -> Option<String> {
-        let (t, traits): (Ty, &[&str]) = match self.prog.names[id as usize].path_tail()? {
-            "max" | "min" | "cmp" => (self.prog.assoc_of(*args.first()?, "Item")?, &["Ord"]),
+        match self.prog.names[id as usize].path_tail()? {
+            "max" | "min" | "cmp" => self.first_lacking(self.prog.assoc_of(*args.first()?, "Item")?, &["Ord"]),
+            // (`it.sum::<i32>()` of items that no Sum of an i32's is over)
+            method @ ("sum" | "product") => {
+                let s = *args.get(sig.generics.iter().position(|(g, _)| g == "S")?)?;
+                self.unmet_item_goal(s, if method == "sum" { "Sum" } else { "Product" }, self.prog.assoc_of(*args.first()?, "Item")?)
+            }
+            "unzip" => {
+                let at = |g: &str| sig.generics.iter().position(|(n, _)| n == g).and_then(|i| args.get(i)).copied();
+                [("X", "A"), ("Y", "B")].iter().find_map(|(of, item)| self.unmet_item_goal(at(of)?, "Extend", at(item)?))
+            }
             "collect" => {
                 let c = *args.get(sig.generics.iter().position(|(g, _)| g == "C")?)?;
                 let Ty::Struct(sid) = c else { return None };
@@ -575,17 +584,65 @@ impl Cx<'_> {
                 if !self.prog.is_prelude_struct(base) {
                     return None;
                 }
-                let traits: &[&str] = match self.prog.structs[base as usize].name.as_str() {
-                    "HashMap" | "HashSet" => &["Eq", "Hash"],
-                    "BTreeMap" | "BTreeSet" | "BinaryHeap" => &["Ord"],
-                    _ => return None,
-                };
-                (*self.prog.structs[sid as usize].args.first()?, traits)
+                // (a String, or an Option or a Result of a collection, by the items)
+                if matches!(self.prog.structs[base as usize].name.as_str(), "String" | "Option" | "Result") {
+                    return self.unmet_item_goal(c, "FromIterator", self.prog.assoc_of(*args.first()?, "Item")?);
+                }
+                self.unmet_keys(c)
             }
+            _ => None,
+        }
+    }
+
+    /// The bound on the keys of a set, a map or a heap (of std's, c) that they surely do not meet
+    fn unmet_keys(&self, c: Ty) -> Option<String> {
+        let Ty::Struct(sid) = c else { return None };
+        let traits: &[&str] = match self.std_struct_name(sid) {
+            "HashMap" | "HashSet" => &["Eq", "Hash"],
+            "BTreeMap" | "BTreeSet" | "BinaryHeap" => &["Ord"],
             _ => return None,
         };
+        self.first_lacking(*self.prog.structs[sid as usize].args.first()?, traits)
+    }
+
+    fn first_lacking(&self, t: Ty, traits: &[&str]) -> Option<String> {
         let (tr, part) = traits.iter().find_map(|tr| self.key_lacking(t, tr, 0).map(|p| (tr, p)))?;
         Some(format!("the trait bound `{}: {tr}` is not satisfied {}", crate::traits::display_ty(self.prog, part), crate::traits::SOLVED_NO))
+    }
+
+    /// `t: tr<item>` that no impl gives, `i32: Sum<N>`, `String: FromIterator<N>`, as the error of the Iterator's method
+    /// that asks it
+    #[cold]
+    pub(crate) fn unmet_item_goal(&self, t: Ty, tr: &str, item: Ty) -> Option<String> {
+        let prog = self.prog;
+        if prog.user_traits.contains(tr) {
+            return None;
+        }
+        let bound = format!("{tr}<__Item>");
+        let message = if prog.names_placeholder(t, 0) || prog.names_placeholder(item, 0) {
+            prog.tdb.caller_lacks(prog, t, &bound, "", None, &["__Item"], &[item])?
+        } else {
+            let failed = prog.std_bound_fails(t, &bound, &|_| Some(item))?;
+            format!("the trait bound `{}: {}` is not satisfied {}", crate::traits::display_ty(prog, t), crate::traits::bound_text(&failed), crate::traits::SOLVED_NO)
+        };
+        // (rustc's words, about what an Option or a Result is made of: `Option<String>` of `Option<u8>`s)
+        let (mut whole, mut part) = (t, item);
+        while let (Ty::Struct(a), Ty::Struct(b)) = (whole, part) {
+            let same = matches!(self.std_struct_name(a), "Option" | "Result") && prog.base_of(a) == prog.base_of(b);
+            match (prog.structs[a as usize].args.as_slice(), prog.structs[b as usize].args.as_slice()) {
+                ([a, x @ ..], [b, y @ ..]) if same && x == y => (whole, part) = (*a, *b),
+                _ => break,
+            }
+        }
+        let shown = |t: Ty| crate::traits::display_ty(prog, t);
+        Some(match tr {
+            "Sum" => format!("a value of type `{}` cannot be made by summing an iterator over elements of type `{}` {}", shown(whole), shown(part), crate::traits::SOLVED_NO),
+            "Product" => format!("a value of type `{}` cannot be made by multiplying all elements of type `{}` from an iterator {}", shown(whole), shown(part), crate::traits::SOLVED_NO),
+            "FromIterator" => self.unmet_keys(whole).unwrap_or_else(|| {
+                format!("a value of type `{}` cannot be built from an iterator over elements of type `{}` {}", shown(whole), shown(part), crate::traits::SOLVED_NO)
+            }),
+            _ => message,
+        })
     }
 
     /// A struct of the program's (behind references) with a Deref impl and no impl of tr (Ord / PartialOrd), nor a
@@ -2278,7 +2335,10 @@ impl Cx<'_> {
     fn eq_at_inner(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
         let one = |this: &mut Self| this.b.ins().iconst(types::I8, 1);
         match t {
-            Ty::Unit => Ok(one(self)),
+            // (a `!` in a variant no value has, `None::<!>`)
+            Ty::Unit | Ty::Never => Ok(one(self)),
+            // (what `where Self: PartialEq` compares in the fn's own body, whatever the fields' types are)
+            Ty::Struct(_) if self.user_code && self.prog.given_by_clause(t, "PartialEq") => Ok(one(self)),
             // (a fat raw pointer: its data word and its metadata word)
             t if t.is_fat() && matches!(t, Ty::Ptr(..)) => {
                 let (pa, pb) = (self.load_pointer_word(a, 0), self.load_pointer_word(b, 0));
@@ -2932,7 +2992,7 @@ impl Cx<'_> {
                 return Err(self.at(at, format!("mismatched types: expected `()`, found `{t}`")));
             }
         }
-        let (tv, tt) = self.coerce_first_branch(tv, tt, result_ty, expected);
+        let (tv, tt) = self.coerce_first_branch(e, tv, tt, result_ty, expected);
         self.finish_arm(tv, tt, merge, &mut result_ty, &mut param, SP)?;
         let kv_then = self.branch_facts(kv0.clone(), tt);
 
@@ -3010,9 +3070,11 @@ impl Cx<'_> {
 
     /// A first branch's value, coerced to the reference expected of the match / if where it derefs to it: `Owned(s) =>
     /// s` with `s: &Box<String>` in a fn returning `&str` (target-lexicon's CustomVendor::as_str). The branches after
-    /// are coerced to the type it gives, in finish_arm
-    pub(crate) fn coerce_first_branch(&mut self, v: Option<Value>, t: Ty, result_ty: Option<Ty>, expected: Option<Ty>) -> (Option<Value>, Ty) {
-        match (result_ty, expected) {
+    /// are coerced to the type it gives, in finish_arm. A reference to a box, to the one to its value that inference gave
+    /// e, the match / if, where another branch is one (`if let E::F(next) = e { next } else { e }`)
+    pub(crate) fn coerce_first_branch(&mut self, e: &Expr, v: Option<Value>, t: Ty, result_ty: Option<Ty>, expected: Option<Ty>) -> (Option<Value>, Ty) {
+        let joined = || matches!(t, Ty::Ref(_, Ty::Box(_))).then(|| self.lets.get(&(e as *const Expr as usize)).copied()).flatten();
+        match (result_ty, expected.or_else(joined)) {
             (None, Some(want @ Ty::Ref(..))) if t != want && self.deref_coerces_to(t, want) => self.deref_coerce(v, t, want),
             _ => (v, t),
         }
@@ -3413,16 +3475,13 @@ impl Cx<'_> {
                     // reports it (methods/bad-wf-when-selecting-method))
                     if self.user_code && self.inline_depth == 0 {
                         let p = self.prog;
-                        for (k, tr) in p.adt_trait_bounds.get(&p.base_of(base)).into_iter().flatten() {
-                            let Some(Some(a)) = sol.get(*k).copied() else { continue };
-                            if self.unmet_param_bound(a, tr) {
-                                let message = self.unmet_adt_message(a, tr.trim());
-                                let at = vals.iter().find(|(fi, ..)| gen_fields.get(*fi).is_some_and(|f| names_param(p, f.1, *k as u32, 0)));
-                                return match at {
-                                    Some(&(.., at)) => Err(self.at(at, message)),
-                                    None => err(span, message),
-                                };
-                            }
+                        let args: Vec<Ty> = sol.iter().enumerate().map(|(i, t)| t.unwrap_or(Ty::Param(i as u8))).collect();
+                        if let Some(unmet) = self.unmet_bound_of(p.base_of(base), &args) {
+                            let at = vals.iter().find(|(fi, ..)| gen_fields.get(*fi).is_some_and(|f| names_param(p, f.1, unmet.param, 0)));
+                            return match at {
+                                Some(&(.., at)) => Err(self.at(at, unmet.message)),
+                                None => err(span, unmet.message),
+                            };
                         }
                     }
                     let n = &self.prog.structs[base as usize].name;
@@ -3454,14 +3513,10 @@ impl Cx<'_> {
             // of `C { value: &mut n }`. Not a union's, which rustc reports at its path, as struct_lit's check of the
             // Copy parameters does (`U { a: Rc::new(0u32) }` of a `union U<T: Copy>`))
             if (self.prog.unions.is_empty() || !self.prog.unions.contains(&self.prog.structs[self.prog.base_of(inst) as usize].name))
-                && let Some((x, tr)) = self.unmet_adt_bound(t, 0)
+                && let Some(unmet) = self.unmet_adt_bound(t, 0)
             {
-                let message = self.unmet_adt_message(x, &tr);
-                let p = self.prog;
-                let k = p.adt_trait_bounds.get(&p.base_of(inst)).into_iter().flatten()
-                    .find(|(k, b)| b.trim() == tr && p.structs[inst as usize].args.get(*k) == Some(&x))
-                    .map(|(k, _)| *k as u32);
-                let at = k.and_then(|k| args.iter().find(|(fi, _)| gen_fields.get(*fi).is_some_and(|f| names_param(p, f.1, k, 0))));
+                let (p, message) = (self.prog, unmet.message);
+                let at = args.iter().find(|(fi, _)| unmet.base == p.base_of(inst) && gen_fields.get(*fi).is_some_and(|f| names_param(p, f.1, unmet.param, 0)));
                 return match at {
                     Some((_, e)) => Err(self.at(expr_start(e), message)),
                     None => err(span, message),

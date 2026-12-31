@@ -19,7 +19,8 @@ fn collecting_boxed_objects_keeps_explicit_item_lifetimes() {
             src.replace("Part<'_>", "Part<'_> + Send"),
         ] {
             let err = zustc::session::build(&invalid, &binary, opt, None).unwrap_err();
-            assert!(err.contains("mismatched types") || err.contains("lifetime may not live long enough"), "{err}");
+            let expected = ["mismatched types", "lifetime may not live long enough", "cannot be built from an iterator"];
+            assert!(expected.iter().any(|text| err.contains(text)), "{err}");
         }
     }
     std::fs::remove_dir_all(dir).unwrap();

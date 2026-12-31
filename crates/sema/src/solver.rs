@@ -6,6 +6,9 @@ use crate::types::{Ty, intern};
 
 pub type R<T> = Result<T, String>;
 
+mod bound_literals;
+pub mod extend;
+
 const FUTURE_OUTPUT: &str = "#tr:Future:Output";
 
 thread_local! {
@@ -153,6 +156,13 @@ pub struct Solver<'p> {
     pub probing_closures: crate::fxhash::FxSet<u32>,
     /// 後でもう一度見る関連型の境界 (呼び先, 型パラメータの型変数)
     pub late: Vec<(u32, Vec<Option<u32>>, bool)>,
+    /// The bounds of std's traits whose type or argument the call did not tell (wait_for_std_bounds)
+    std_bounds: Vec<(u32, &'static str, u32)>,
+    /// The `extend`s of std's collections whose items or elements the call did not tell: the element's variable (a map's two)
+    /// and the argument's or the item's (retry_extends)
+    pub(crate) extends: Vec<(Vec<u32>, extend::Items)>,
+    /// The fn whose body this is, or that of a closure in it
+    pub root: Option<u32>,
     /// a call's callee and its generics' type variables, whose trait bounds may pick the one impl that fits a type not
     /// known yet (finish_bound_hints)
     pub bound_hints: Vec<(u32, Vec<Option<u32>>)>,
@@ -243,6 +253,9 @@ impl<'p> Solver<'p> {
             clo_info: Default::default(),
             probing_closures: Default::default(),
             late: vec![],
+            std_bounds: vec![],
+            extends: vec![],
+            root: None,
             bound_hints: vec![],
             dyn_hints: vec![],
             dyn_args: vec![],
@@ -1790,6 +1803,66 @@ impl<'p> Solver<'p> {
         Some(self.known_g(iter, &mut vars))
     }
 
+    /// The item of std's `IntoIterator` for the value v: a collection, an Option, a Result or an array, or a reference
+    /// to one, whose elements may not be told yet (`sum(&[1, 2])`, `sum(Some(1))` of `I: IntoIterator<Item = u8>`)
+    fn into_iter_item(&mut self, v: u32) -> Option<u32> {
+        let prog = self.prog;
+        if prog.user_traits.contains("IntoIterator") {
+            return None;
+        }
+        let root = self.find(v);
+        let (by_ref, root) = match self.shape[root as usize]? {
+            Shape::Known(t) => {
+                let item = prog.std_into_iter_assoc(t, "Item")?;
+                return Some(self.known(item));
+            }
+            Shape::Ref(mutable, inner) => (Some(mutable), self.find(inner)),
+            // (std's `IntoIterator for Box<[T; N]>` and `for Box<[T]>`)
+            Shape::Bx(inner) => {
+                let inner = self.find(inner);
+                return match self.shape[inner as usize]? {
+                    Shape::Arr(element, _) | Shape::Slc(element) => Some(element),
+                    Shape::Known(Ty::Array(element, _) | Ty::Slice(element)) => Some(self.known(*element)),
+                    _ => None,
+                };
+            }
+            _ => (None, root),
+        };
+        let given = |s: &mut Self, shared: bool, v: u32| match by_ref {
+            Some(mutable) => s.with(Shape::Ref(mutable && !shared, v)),
+            None => v,
+        };
+        // (std's `IntoIterator for &Box<[T]>` and for `&mut Box<[T]>`)
+        let root = match self.shape[root as usize]? {
+            Shape::Bx(inner) if by_ref.is_some() => {
+                let inner = self.find(inner);
+                matches!(self.shape[inner as usize]?, Shape::Slc(_) | Shape::Known(Ty::Slice(_))).then_some(inner)?
+            }
+            _ => root,
+        };
+        match self.shape[root as usize]? {
+            Shape::Arr(element, _) => Some(given(self, false, element)),
+            Shape::Slc(element) if by_ref.is_some() => Some(given(self, false, element)),
+            Shape::Known(t) if let Some(mutable) = by_ref => {
+                let item = prog.std_into_iter_assoc(Ty::Ref(mutable, intern(t)), "Item")?;
+                Some(self.known(item))
+            }
+            Shape::Adt(base, first, count) if prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.std_items_from) => {
+                let vars = self.adt_vars_of(first, count);
+                match crate::prelude::unrenamed(&prog.structs[base as usize].name) {
+                    "Option" | "Result" | "Vec" | "VecDeque" | "LinkedList" => Some(given(self, false, *vars.first()?)),
+                    "HashSet" | "BTreeSet" | "BinaryHeap" if by_ref != Some(true) => Some(given(self, true, *vars.first()?)),
+                    "HashMap" | "BTreeMap" => {
+                        let (key, value) = (given(self, true, *vars.first()?), given(self, false, *vars.get(1)?));
+                        Some(self.adt(prog.tuple_base(2), vec![key, value]))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// 型変数 v の関連型 name の型変数 (`Range<?T>` の Item → ?T、`Filter<I, P>` の Item → I の Item)
     pub fn assoc_var(&mut self, v: u32, name: &str) -> Option<u32> {
         self.assoc_var_at(v, name, 0)
@@ -2193,60 +2266,6 @@ impl<'p> Solver<'p> {
         vars[component as usize]
     }
 
-    /// The output of the standard iterator's `map` adapter, even before its type is known.
-    pub fn map_item(&mut self, adapter: u32) -> Option<u32> {
-        let root = self.find(adapter);
-        let Some(Shape::Adt(base, ..)) = self.shape[root as usize] else { return None };
-        (crate::prelude::unrenamed(&self.prog.structs[base as usize].name) == "Map"
-            && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
-            .then(|| self.assoc_var(adapter, "Item")).flatten()
-    }
-
-    /// A known `extend` element also constrains a `map` callback's output.
-    pub fn extend_map_item(&mut self, item: u32, element: u32) {
-        let Some(ty) = self.resolve(element) else { return };
-        let root = self.find(item);
-        let item = match self.shape[root as usize] {
-            Some(Shape::Ref(false, inner)) if !matches!(ty, Ty::Ref(..)) => inner,
-            _ => item,
-        };
-        if !self.known_in_full(item, 0) {
-            self.unify(item, element);
-        }
-    }
-
-    /// `v.extend(arg)` with v's element known (ev): where the argument's items (an iterator's Item, a collection's,
-    /// an array's or a `&[..]`'s elements, also by reference: std's `Extend<&T>`) still have a literal's type in
-    /// them, that is the element's there. Nothing else is learned here: an item of another kind is the call's to
-    /// check.
-    pub fn extend_literal_items(&mut self, av: u32, ev: u32) {
-        let Some(et) = self.resolve(ev) else { return };
-        let r = self.find(av) as usize;
-        let elems_of = |s: &mut Self, r: usize| match s.shape[r] {
-            Some(Shape::Arr(el, _)) | Some(Shape::Slc(el)) => Some(el),
-            Some(Shape::Adt(b, st, l)) if s.is_vec(b) || s.prog.structs[b as usize].name == "Option" => s.adt_vars_of(st, l).first().copied(),
-            _ => None,
-        };
-        let item = match self.shape[r] {
-            Some(Shape::Ref(_, i)) => {
-                let i = self.find(i) as usize;
-                elems_of(self, i)
-            }
-            Some(Shape::Adt(..)) => elems_of(self, r).or_else(|| self.assoc_var(av, "Item")),
-            Some(Shape::Arr(..)) => elems_of(self, r),
-            _ => None,
-        };
-        let Some(item) = item else { return };
-        let mut item = self.find(item);
-        // (items by reference, `a.iter()` of an array of literals: the element is what they point to)
-        if let Some(Shape::Ref(_, i)) = self.shape[item as usize]
-            && !matches!(et, Ty::Ref(..))
-        {
-            item = self.find(i);
-        }
-        self.literals_as(item, et, 0);
-    }
-
     /// The literals' types in v, where v has the shape of the known type t: the types t has there (`(?int, ?int)`
     /// as `(u8, u16)`). A part of another shape is left as it is.
     fn literals_as(&mut self, v: u32, t: Ty, depth: u32) {
@@ -2325,7 +2344,7 @@ impl<'p> Solver<'p> {
                     Some((tr, rest.strip_prefix('[')?.strip_suffix(']')?.trim()))
                 }) && !self.prog.user_traits.contains(tr)
                     && let Some(Ok(item)) = crate::ast_summary::ty_of_text(x, None).map(|ts| self.prog.resolve_param_bound(&ts, generics, &names))
-                    && (item.is_int() || item.is_float())
+                    && !self.prog.has_param(item)
                 {
                     let mut r = self.find(v);
                     for _ in 0..4 {
@@ -2338,7 +2357,13 @@ impl<'p> Solver<'p> {
                         _ => None,
                     };
                     if let Some(element) = element {
-                        self.literals_as(element, item, 0);
+                        let root = self.find(element) as usize;
+                        if self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root] {
+                            let item = self.known(item);
+                            self.unify(element, item);
+                        } else {
+                            self.literals_as(element, item, 0);
+                        }
                     }
                     continue;
                 }
@@ -2435,7 +2460,7 @@ impl<'p> Solver<'p> {
                 // R: Deref<Target = T> instead of an argument of Self.
                 if b.contains("Target") && b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("Deref"))
                     && !self.prog.user_traits.contains("Deref")
-                    && let Some(target) = self.builtin_deref_var(v)
+                    && let Some(target) = self.builtin_deref_var(v).or_else(|| self.pointee(v))
                 {
                     for (name, syn) in crate::ast_summary::assoc_bindings(b) {
                         if name == "Target" && let Ok(want) = self.prog.resolve_param_bound(&syn, generics, &names) {
@@ -2443,6 +2468,11 @@ impl<'p> Solver<'p> {
                             self.unify(w, target);
                         }
                     }
+                    continue;
+                }
+                if b.contains("Output") && matches!(crate::traits::trait_name(b), "Index" | "IndexMut")
+                    && self.indexed_by_std_bound(v, b, generics, pv)
+                {
                     continue;
                 }
                 let tuple_trait = if b.contains("Item") || future {
@@ -2489,16 +2519,7 @@ impl<'p> Solver<'p> {
                         self.assoc_var(v, &an)
                     } {
                         Some(a) => Some(a),
-                        None if into_iter_item => {
-                            let r = self.find(v);
-                            let by_value = match self.shape[r as usize] {
-                                Some(Shape::Arr(..)) => true,
-                                Some(Shape::Adt(bs, _, 1)) => self.is_vec(bs),
-                                Some(Shape::Known(Ty::Struct(sid))) => self.is_vec(self.prog.base_of(sid)),
-                                _ => false,
-                            };
-                            if by_value { self.elem_of(v) } else { None }
-                        }
+                        None if into_iter_item => self.into_iter_item(v),
                         None => None,
                     };
                     if let Some(actual) = actual {
@@ -2904,6 +2925,9 @@ impl<'p> Solver<'p> {
     #[inline]
     pub fn int_lit_by_preds(&mut self, id: u32, pv: &[Option<u32>]) {
         let prog = self.prog;
+        if let Some(preds) = prog.fn_preds.get(&id) {
+            self.literals_by_std_preds(&prog.sigs[id as usize].generics, pv, preds);
+        }
         let any = *prog.ref_preds.get_or_init(|| prog.fn_preds.values().flatten().any(|p| matches!(p.0, crate::types::TySyn::Ref(..))));
         if any {
             self.int_lit_by_ref_preds(id, pv);
@@ -2940,6 +2964,9 @@ impl<'p> Solver<'p> {
                 continue;
             }
             let Some(v) = pv.get(g).copied().flatten() else { continue };
+            if bounds.iter().any(|b| b.ends_with('>')) {
+                self.literals_by_std_bounds(generics, pv, v, bounds);
+            }
             let root = self.find(v);
             // (or a reference to one, `load(&0)` with `fn load<T: LoadQuery<'a>>` and `impl<'a> LoadQuery<'a> for &'a u8`
             // only: the integer type whose reference implements them (borrowck/implementation-not-general-enough-ice-133252))
@@ -3329,9 +3356,9 @@ impl<'p> Solver<'p> {
                         let (_, field) = fields.next().unwrap();
                         let field_call = cd.captures[i] == "self" && receiver_call.is_some_and(|(receiver, _)| receiver == field);
                         if (!field_call || consumes_receiver)
-                            && let Some(projected) = self.prog.closure_capture_field(closure, &cd.captures[i], t, field, explicit_move || consumes_receiver && field_call, edition)
+                            && let Some((projected, marker, _)) = self.prog.closure_capture_place(closure, &cd.captures[i], t, field, explicit_move || consumes_receiver && field_call, edition)
                         {
-                            markers.push(Ty::Bool);
+                            markers.push(marker);
                             args.push(projected);
                             continue;
                         }
@@ -3516,8 +3543,29 @@ impl<'p> Solver<'p> {
             if !self.prog.adt_trait_bounds.is_empty() {
                 self.int_lit_by_adt_bounds(base, &vars);
             }
+            // (and what the bounds with arguments give, as those of a fn's parameters at its call: `C(|x| x + 1)` of
+            // `struct C<F: Fn(u8) -> u8>(F)`, `W(vec![1])` of `struct W<I: IntoIterator<Item = u8>>(I)`)
+            if !self.prog.adt_signature_bounds.is_empty() {
+                self.unify_adt_bounds(base, &vars);
+            }
             self.adt(base, vars)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unify_adt_bounds(&mut self, base: u32, vars: &[u32]) {
+        let prog = self.prog;
+        let Some(bounds) = prog.adt_signature_bounds.get(&base) else { return };
+        let mut generics: Vec<(String, Vec<String>)> = prog.structs[base as usize].generics.iter().map(|name| (name.clone(), vec![])).collect();
+        for (k, bound) in bounds {
+            if let Some(parameter) = generics.get_mut(*k) {
+                parameter.1.push(bound.clone());
+            }
+        }
+        let mut arguments = vars.iter().map(|&v| Some(v)).collect();
+        self.unify_fn_bounds(&generics, None, &mut arguments);
+        self.unify_assoc_bounds(&generics, &mut arguments);
     }
 
     #[cold]
@@ -3947,6 +3995,9 @@ impl<'p> Solver<'p> {
             self.queue_collect(iter, result, true);
         }
         let general = gs.iter().any(|g| g.1.iter().any(|b| (b.contains("Item") || is_future_bound(b)) && b.contains('=')));
+        if gs.iter().any(|g| g.1.iter().any(|b| b.ends_with('>'))) {
+            self.wait_for_std_bounds(gs, &mut pv);
+        }
         if general || self.prog.has_future_output_equalities()
             && gs.iter().any(|g| g.1.iter().any(|b| self.is_future_projection_bound(b)))
         {
@@ -4204,7 +4255,7 @@ impl<'p> Solver<'p> {
 
     /// x and y have shapes that are certainly different types (a scalar and another scalar or a compound type, two
     /// different structs): what a coercion may join (`&Foo<u8>` and `&Foo<(u16, u32)>`, both to `&Foo<dyn Tr>`)
-    fn clash(&mut self, x: u32, y: u32) -> bool {
+    pub fn clash(&mut self, x: u32, y: u32) -> bool {
         let (x, y) = (self.find(x), self.find(y));
         if self.tail_clash(x, y, 0) {
             return true;
@@ -5485,6 +5536,9 @@ impl<'p> Solver<'p> {
             let prog = self.prog;
             self.unify_assoc_bounds_for(&prog.sigs[id as usize].generics, &mut pv, future_projections_only);
         }
+        if !self.std_bounds.is_empty() {
+            self.finish_std_bounds();
+        }
     }
 
     pub fn finish_assocs(&mut self) {
@@ -5574,7 +5628,8 @@ impl<'p> Solver<'p> {
     fn never_copy_std(&self, base: u32) -> bool {
         !self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
             && matches!(crate::prelude::unrenamed(&self.prog.structs[base as usize].name),
-                "String" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Rc" | "Arc" | "PathBuf" | "OsString")
+                "String" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Rc" | "Arc" | "PathBuf" | "OsString"
+                    | "BinaryHeap" | "LinkedList")
     }
 
     /// The `collect`s whose iterator's item and result's type are known now (a `let` with `Vec<_>` written): their

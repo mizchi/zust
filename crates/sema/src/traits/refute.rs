@@ -166,7 +166,9 @@ pub(super) fn owner_of(p: &Program, t: Ty, owner: &mut Option<u32>, depth: u32) 
                 let Some((f, _)) = p.structs[root as usize].placeholder_of else { return false };
                 return *owner.get_or_insert(f) == f;
             }
-            d.args.iter().all(|&a| owner_of(p, a, owner, depth + 1))
+            // (a closure's captures and result may be `()`)
+            let closure = p.is_closure(p.base_of(sid));
+            d.args.iter().all(|&a| closure && matches!(a, Ty::Unit | Ty::Never) || owner_of(p, a, owner, depth + 1))
         }
         // (`!` and `()`: a type inference did not find)
         Ty::Param(_) | Ty::Assoc(_) | Ty::Never | Ty::Unit => false,
@@ -272,6 +274,106 @@ impl TraitDb {
     }
 }
 
+/// std's traits of comparison, and Hash
+pub(crate) const COMPARES: [&str; 5] = ["PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
+
+/// What std's generic types ask of their parameters for each trait of STD_EXACT, in its order (Copy, Clone, Debug,
+/// Display, Default, PartialEq, Eq, PartialOrd, Ord, Hash): `x` no impl, `=` the same trait, `c` Copy, `b` both, `+`
+/// nothing. (A HashMap's and a HashSet's are known_std_lacks')
+const ASKS: &[(&str, &str)] = &[
+    ("Option", "===x+====="),
+    ("Result", "===xx====="),
+    ("Vec", "x==x+====="),
+    ("VecDeque", "x==x+====="),
+    ("LinkedList", "x==x+====="),
+    ("BTreeSet", "x==x+====="),
+    ("BTreeMap", "x==x+====="),
+    ("BinaryHeap", "x==x+xxxxx"),
+    ("Reverse", "===x======"),
+    ("Wrapping", "=========="),
+    ("Saturating", "=========="),
+    ("Poll", "===xx====="),
+    ("ControlFlow", "===xx==xx="),
+    ("Bound", "===xx==xx="),
+    ("Rc", "x+========"),
+    ("Arc", "x+========"),
+    ("__RcWeak", "x++x+xxxxx"),
+    ("__ArcWeak", "x++x+xxxxx"),
+    ("Cell", "xcbx=bbbbx"),
+    ("RefCell", "x==x=====x"),
+    ("OnceCell", "x==x+==xxx"),
+    ("UnsafeCell", "xx+x=xxxxx"),
+    ("Ref", "xx==xxxxxx"),
+    ("RefMut", "xx==xxxxxx"),
+    ("Mutex", "xx=x=xxxxx"),
+    ("RwLock", "xx=x=xxxxx"),
+    ("OnceLock", "x==x+==xxx"),
+    ("MutexGuard", "xx==xxxxxx"),
+    ("RwLockReadGuard", "xx==xxxxxx"),
+    ("RwLockWriteGuard", "xx==xxxxxx"),
+    ("PoisonError", "xx++xxxxxx"),
+    ("TryLockError", "xx++xxxxxx"),
+    ("Range", "x==x===xx="),
+    ("RangeInclusive", "x==xx==xx="),
+    ("RangeFrom", "x==xx==xx="),
+    ("RangeTo", "===xx==xx="),
+    ("RangeToInclusive", "===xx==xx="),
+    ("ManuallyDrop", "===x======"),
+    ("MaybeUninit", "=c+xxxxxxx"),
+    ("Pin", "=========="),
+    ("PhantomData", "+++x++++++"),
+    ("AssertUnwindSafe", "xx=x=xxxxx"),
+    ("Discriminant", "+++xx++xx+"),
+    ("NonNull", "+++xx+++++"),
+    ("AtomicPtr", "xx+x+xxxxx"),
+    ("IntoIter", "x==x+xxxxx"),
+    ("Iter", "x+=x+xxxxx"),
+    ("IterMut", "xx=x+xxxxx"),
+    ("Cursor", "x==x===xxx"),
+    ("BufReader", "xx=xxxxxxx"),
+    ("__Rcvr__", "xx+xxxxxxx"),
+    ("__Sndr", "x++xxxxxxx"),
+    ("__SyncSndr", "x++xxxxxxx"),
+    ("SendError", "==++x==xxx"),
+    ("JoinHandle", "xx+xxxxxxx"),
+];
+
+/// What of a generic type of std's decides whether it is Send or Sync
+pub(super) enum AutoParts {
+    /// It is not, whatever its arguments are
+    Never,
+    /// Its arguments, each asked Send (false) or Sync (true)
+    Args(&'static [bool]),
+    /// Its fields: an iterator adapter's iterator and closure, not the item types among its arguments
+    Fields,
+}
+
+/// The rule of std's impls of Send (or `sync`) for the types that auto_step does not know, None for one not known here
+pub(super) fn std_auto_parts(name: &str, sync: bool) -> Option<AutoParts> {
+    use AutoParts::{Args, Fields, Never};
+    Some(match crate::prelude::unrenamed(name) {
+        "Ref" | "RefMut" | "NonNull" => Never,
+        "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" => if sync { Args(&[true]) } else { Never },
+        "UnsafeCell" | "__Rcvr__" => if sync { Never } else { Args(&[false]) },
+        "RwLock" | "OnceLock" => if sync { Args(&[false, true]) } else { Args(&[false]) },
+        "__Sndr" | "__SyncSndr" => Args(&[false]),
+        // (they hold a `&[T]`)
+        "Iter" | "Chunks" | "ChunksExact" | "Windows" => Args(&[true]),
+        "IntoIter" | "IterMut" | "ChunksMut" | "LinkedList" | "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive"
+        | "Wrapping" | "Saturating" | "Reverse" | "ManuallyDrop" | "MaybeUninit" | "Pin" | "Poll" | "ControlFlow" | "Bound"
+        | "AssertUnwindSafe" | "Cursor" | "BufReader" | "BufWriter" => if sync { Args(&[true]) } else { Args(&[false]) },
+        "Map" | "Filter" | "FilterMap" | "Enumerate" | "Zip" | "Chain" | "Rev" | "Skip" | "Take" | "StepBy" | "SkipWhile" | "TakeWhile"
+        | "MapWhile" | "Scan" | "Inspect" | "Fuse" | "Cloned" | "Copied" | "Cycle" => Fields,
+        _ => return None,
+    })
+}
+
+/// What std's impl of tr for its generic type `name` asks of the type's parameters (a mark of ASKS)
+pub(crate) fn std_impl_asks(name: &str, tr: &str) -> Option<u8> {
+    let (_, asks) = ASKS.iter().find(|row| row.0 == name)?;
+    STD_EXACT.iter().position(|&x| x == tr).map(|i| asks.as_bytes()[i])
+}
+
 impl<'a> Cx<'a> {
     /// A goal of a refutation (Search::caller) that a where clause of the caller may give, or an associated type's
     /// whose bounds are not all known
@@ -338,19 +440,22 @@ impl<'a> Cx<'a> {
             let (source, target) = if tr == "From" { (other, t) } else { (t, other) };
             return source != target && self.no_conversion(caller, source, target) && self.lacking(t, tr);
         }
-        if matches!(tr, "Extend" | "FromIterator") {
-            return matches!(args, Some(&[item]) if self.no_items(fuel, t, item, tr)) && (self.search.leaf.is_some() || self.lacking(t, tr));
+        if matches!(tr, "Extend" | "FromIterator" | "Sum" | "Product") {
+            return matches!(args, Some(&[item]) if self.no_items(fuel, t, item, tr));
         }
         // (`PartialEq<U>` of another type: open)
-        if args.is_some_and(|args| !matches!(args, []) && args != [t]) && !matches!(tr, "AsRef" | "AsMut" | "Sum" | "Product")
+        // (but std compares a T only where T has the trait for some type, and the program no type with another)
+        let p = self.p;
+        // (a type parameter has a trait only by its bounds, whatever the arguments)
+        if !p.is_placeholder_ty(t) && args.is_some_and(|args| !matches!(args, []) && args != [t]) && !matches!(tr, "AsRef" | "AsMut")
+            && !(matches!(tr, "PartialEq" | "PartialOrd") && !p.compares_with_others())
             && crate::program::op_trait_bit(tr) == 0
         {
             return false;
         }
-        let p = self.p;
         if p.is_placeholder_ty(t) {
             let also = match tr {
-                "Borrow" | "BorrowMut" | "Any" | "TryFrom" | "TryInto" | "Sized" | "Unpin" | "UnwindSafe" | "RefUnwindSafe" => return false,
+                "Borrow" | "BorrowMut" | "Any" | "TryFrom" | "TryInto" | "Sized" | "UnwindSafe" | "RefUnwindSafe" => return false,
                 "ToString" => "Display",
                 "ToOwned" => "Clone",
                 "IntoIterator" => "Iterator",
@@ -361,6 +466,9 @@ impl<'a> Cx<'a> {
         }
         if !p.names_placeholder(t, 0) {
             return false;
+        }
+        if tr == "ToString" && matches!(t, Ty::Array(..) | Ty::Slice(_)) {
+            return self.lacking(t, "Display");
         }
         let exact = STD_EXACT.contains(&tr) && tr != "Display";
         let callable = matches!(tr, "Fn" | "FnMut" | "FnOnce");
@@ -406,7 +514,7 @@ impl<'a> Cx<'a> {
                     return false;
                 }
                 if p.is_tuple(sid) {
-                    return if never { self.lacking(t, tr) } else { exact && d.args.len() <= 12 && d.args.iter().any(|&a| self.std_lacks(next, a, tr, None)) };
+                    return if never || tr == "ToString" { self.lacking(t, tr) } else { exact && d.args.len() <= 12 && d.args.iter().any(|&a| self.std_lacks(next, a, tr, None)) };
                 }
                 let name = prelude_struct_name(p, sid);
                 if name.is_empty() {
@@ -418,89 +526,91 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Whether t is not extended with, nor made of, items of a type: `Vec<F>: Extend<A>`, `HashMap<F, u8>:
-    /// FromIterator<(F, u8)>` of an F that is no Hash
+    /// Whether t is not extended with, nor made of, nor a sum of items of a type: `Vec<F>: Extend<A>`, `i32: Sum<F>`,
+    /// `HashMap<F, u8>: FromIterator<(F, u8)>` of an F that is no Hash
     fn no_items(&mut self, fuel: u32, t: Ty, item: Ty, tr: &str) -> bool {
         let p = self.p;
         if p.is_placeholder_ty(t) {
-            return self.param_lacks(t, tr);
+            return self.param_lacks(t, tr) && self.lacking(t, tr);
+        }
+        if p.mentions_assoc(t) || p.mentions_assoc(item) {
+            return false;
+        }
+        match p.std_item_impl(t, tr, item) {
+            Some(true) => {}
+            Some(false) => return self.lacking(t, &format!("{tr}<{}>", p.tn(item))),
+            None => return false,
         }
         let Ty::Struct(sid) = t else { return false };
-        let name = crate::prelude::unrenamed(prelude_struct_name(p, sid));
-        // (`Extend<&T>` of a Copy T; an item of a reference: open)
-        if p.is_placeholder_ty(item) && (name == "String" || matches!(name, "Vec" | "VecDeque" | "LinkedList" | "BTreeSet" | "HashSet" | "BinaryHeap")
-            && p.structs[sid as usize].args.first().is_some_and(|&own| own != item && !p.mentions_assoc(own)))
-        {
-            return true;
+        let Some(&first) = p.structs[sid as usize].args.first() else { return false };
+        match (crate::prelude::unrenamed(prelude_struct_name(p, sid)), item) {
+            // (an Option of a collection, from Options of its items)
+            ("Option" | "Result", Ty::Struct(item)) => {
+                p.structs[item as usize].args.first().is_some_and(|&item| self.no_items(fuel - 1, first, item, tr))
+            }
+            ("HashMap" | "HashSet", _) => self.std_lacks(fuel - 1, first, "Eq", None) || self.std_lacks(fuel - 1, first, "Hash", None),
+            ("BTreeMap" | "BTreeSet" | "BinaryHeap", _) => self.std_lacks(fuel - 1, first, "Ord", None),
+            _ => false,
         }
-        let Some(&key) = p.structs[sid as usize].args.first() else { return false };
-        match name {
-            "HashMap" | "HashSet" => self.std_lacks(fuel - 1, key, "Eq", None) || self.std_lacks(fuel - 1, key, "Hash", None),
-            "BTreeMap" | "BTreeSet" | "BinaryHeap" => self.std_lacks(fuel - 1, key, "Ord", None),
+    }
+
+    /// std_lacks of an instance of a type of ASKS
+    fn asked_lacks(&mut self, fuel: u32, t: Ty, name: &str, args: &[Ty], tr: &str) -> bool {
+        let any = |cx: &mut Self, tr: &str| args.iter().any(|&a| cx.std_lacks(fuel, a, tr, None));
+        // (a Pin is compared and hashed by what its pointer points at, whatever the pointer)
+        if name == "Pin" && COMPARES.contains(&tr) && let &[pointer @ Ty::Struct(_)] = args {
+            return match self.p.own_deref_target(pointer) {
+                Some(target) => self.std_lacks(fuel, target, tr, None),
+                None => !self.p.is_placeholder_ty(pointer) && any(self, tr),
+            };
+        }
+        if let Some(asks) = std_impl_asks(name, tr) {
+            return match asks {
+                b'x' => self.lacking(t, tr),
+                b'=' => any(self, tr),
+                b'c' => any(self, "Copy"),
+                b'b' => any(self, "Copy") || any(self, tr),
+                _ => false,
+            };
+        }
+        let items = matches!(name, "Option" | "Result" | "Vec" | "VecDeque" | "LinkedList" | "BTreeSet" | "BTreeMap" | "BinaryHeap");
+        let iterates = matches!(name, "IntoIter" | "Iter" | "IterMut");
+        match tr {
+            "ToString" => self.std_lacks(fuel, t, "Display", None),
+            "Error" if name == "Arc" => any(self, tr),
+            "Error" => !matches!(name, "SendError" | "PoisonError" | "TryLockError") && self.lacking(t, tr),
+            "Future" | "Fn" | "FnMut" | "FnOnce" if matches!(name, "Pin" | "AssertUnwindSafe") => any(self, tr),
+            "Future" | "Fn" | "FnMut" | "FnOnce" => self.lacking(t, tr),
+            "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator" | "FusedIterator" | "IntoIterator" => {
+                // (a range counts by its parameter's Step, which no bound of a stable program gives)
+                let steps = name.starts_with("Range") && !matches!(args, [a] if self.p.is_placeholder_ty(*a));
+                !(iterates || steps || tr == "IntoIterator" && (items || name == "__Rcvr__")) && self.lacking(t, tr)
+            }
             _ => false,
         }
     }
 
     /// std_lacks of an instance of a generic struct or enum of std's
     fn known_std_lacks(&mut self, fuel: u32, t: Ty, name: &str, args: &[Ty], tr: &str, exact: bool, never: bool) -> bool {
-        let list = matches!(name, "Vec" | "VecDeque" | "LinkedList" | "BTreeSet");
-        let map = matches!(name, "HashMap" | "HashSet" | "BTreeMap");
-        let value = matches!(name, "Option" | "Result" | "Reverse" | "Wrapping" | "Poll");
-        let cell = matches!(name, "Cell" | "RefCell" | "Mutex" | "RwLock");
-        let shared = matches!(name, "Rc" | "Arc");
-        if !(list || map || value || cell || shared || matches!(name, "PhantomData" | "BinaryHeap")) {
-            return false;
+        if !matches!(name, "HashMap" | "HashSet") {
+            return ASKS.iter().any(|row| row.0 == name) && self.asked_lacks(fuel, t, name, args, tr);
         }
-        let parts = match name {
-            "Result" | "HashMap" | "BTreeMap" => 2,
-            _ => 1,
-        };
-        let any = |cx: &mut Self, tr: &str| args.iter().take(parts).any(|&a| cx.std_lacks(fuel, a, tr, None));
         if never {
-            return match (name, tr) {
-                ("Rc" | "Arc" | "Wrapping", "Display") | ("Arc", "Error") => any(self, tr),
-                ("Rc", "Error") | ("Poll", _) => false,
-                _ => self.lacking(t, tr),
-            };
+            return self.lacking(t, tr);
         }
         if tr == "ToString" {
             return self.std_lacks(fuel, t, "Display", None);
         }
-        if tr == "IntoIterator" {
-            return (cell || shared || name == "PhantomData") && self.lacking(t, tr);
-        }
-        if !exact || name == "PhantomData" {
-            return false;
-        }
-        match tr {
-            "Copy" => if value { any(self, tr) } else { self.lacking(t, tr) },
-            "Clone" => match name {
-                "Rc" | "Arc" => false,
-                "Mutex" | "RwLock" => self.lacking(t, tr),
-                "Cell" => any(self, "Copy"),
-                _ => any(self, tr),
-            },
-            "Default" => match name {
-                "Result" | "Poll" => self.lacking(t, tr),
-                "BinaryHeap" => any(self, "Ord"),
-                "Reverse" | "Wrapping" => any(self, tr),
-                _ => (cell || shared) && any(self, tr),
-            },
-            "Debug" => match name {
-                "Cell" => any(self, "Copy") || any(self, tr),
-                _ => any(self, tr),
-            },
-            _ => match name {
-                "BinaryHeap" | "Mutex" | "RwLock" => self.lacking(t, tr),
-                "HashMap" | "HashSet" if matches!(tr, "PartialEq" | "Eq") => {
-                    let key = args.first().is_some_and(|&k| self.std_lacks(fuel, k, "Eq", None) || self.std_lacks(fuel, k, "Hash", None));
-                    key || name == "HashMap" && args.get(1).is_some_and(|&v| self.std_lacks(fuel, v, tr, None))
-                }
-                "HashMap" | "HashSet" => self.lacking(t, tr),
-                "Cell" | "RefCell" if tr == "Hash" => self.lacking(t, tr),
-                "Cell" => any(self, "Copy") || any(self, tr),
-                _ => any(self, tr),
-            },
+        let parts = if name == "HashMap" { 2 } else { 1 };
+        let any = |cx: &mut Self, tr: &str| args.iter().take(parts).any(|&a| cx.std_lacks(fuel, a, tr, None));
+        exact && match tr {
+            "Clone" | "Debug" => any(self, tr),
+            "Default" => false,
+            "PartialEq" | "Eq" => {
+                let key = args.first().is_some_and(|&k| self.std_lacks(fuel, k, "Eq", None) || self.std_lacks(fuel, k, "Hash", None));
+                key || name == "HashMap" && args.get(1).is_some_and(|&v| self.std_lacks(fuel, v, tr, None))
+            }
+            _ => self.lacking(t, tr),
         }
     }
 
@@ -548,6 +658,40 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Whether the closure sid surely lacks Send (or `sync`) by one of its captures (`lacks`: whether a type does). What
+    /// its body does with a variable is not read here: one held by reference may be a `&` or a `&mut`, one of a Copy type
+    /// may be held by reference, and only a part of it may be captured, all of which must lack the trait then
+    #[cold]
+    pub(super) fn captures_lack(&self, sid: u32, sync: bool, lacks: &mut dyn FnMut(Ty, bool) -> bool) -> bool {
+        let p = self.p;
+        let Some(closure) = p.closure_of_struct.get(&p.base_of(sid)).and_then(|name| p.closures.get(name)) else { return false };
+        let either: &[bool] = if sync { &[true] } else { &[true, false] };
+        let d = &p.structs[sid as usize];
+        d.fields.iter().enumerate().any(|(i, field)| {
+            let (ty, kinds) = match (field.1, p.ref_capture(sid, i)) {
+                (Ty::Ptr(_, inner), Some(false)) => (*inner, either),
+                (Ty::Ptr(_, inner), Some(true)) => (*inner, &[sync][..]),
+                (ty, _) if closure.projected_field(&d.args, i).is_some() => (ty, either),
+                (ty, _) if closure.by_move || p.surely_moves(ty) => (ty, &[sync][..]),
+                (ty, _) => (ty, either),
+            };
+            kinds.iter().all(|&sync| lacks(ty, sync) && self.parts_lack(ty, sync, lacks, 0))
+        })
+    }
+
+    /// Whether each place of a value of type ty that a closure may capture alone lacks Send (or `sync`)
+    fn parts_lack(&self, ty: Ty, sync: bool, lacks: &mut dyn FnMut(Ty, bool) -> bool, depth: u32) -> bool {
+        match ty {
+            _ if depth > 16 => false,
+            Ty::Ref(mutable, inner) => self.parts_lack(*inner, sync || !mutable, lacks, depth + 1),
+            Ty::Box(inner) => self.parts_lack(*inner, sync, lacks, depth + 1),
+            Ty::Struct(sid) if self.p.has_places(ty) => {
+                self.p.structs[sid as usize].fields.iter().all(|f| lacks(f.1, sync) && self.parts_lack(f.1, sync, lacks, depth + 1))
+            }
+            _ => true,
+        }
+    }
+
     /// No associated type of t's whose bounds are not all known
     fn auto_known(&self, t: Ty, depth: u32) -> bool {
         if depth > 24 || self.db.user_assoc_placeholder(self.p, t) {
@@ -560,7 +704,11 @@ impl<'a> Cx<'a> {
                 if d.placeholder.is_some() {
                     return !self.param_open(t, "Send") && !self.param_open(t, "Sync");
                 }
-                !self.p.is_closure(self.p.base_of(sid)) && !self.p.is_async_fut(sid) && d.args.iter().all(|&a| self.auto_known(a, depth + 1))
+                // (a closure by what it captures)
+                if let Some(closure) = self.p.closure_of_struct.get(&self.p.base_of(sid)).and_then(|name| self.p.closures.get(name)) {
+                    return closure.captures.len() == d.fields.len() && d.fields.iter().all(|f| self.auto_known(f.1, depth + 1));
+                }
+                !self.p.is_async_fut(sid) && d.args.iter().all(|&a| self.auto_known(a, depth + 1))
             }
             Ty::Dyn(_) => false,
             _ => true,

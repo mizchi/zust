@@ -1,0 +1,52 @@
+stream: value
+drop 16
+stream: value
+drop 17
+each: value
+drop 20
+each: value
+drop 21
+each: value
+drop 22
+each: value
+drop 23
+every: 10
+extended: value
+drop 24
+extended: value
+drop 25
+extended: value
+drop 26
+drop 19
+first: value
+drop 18
+array: value
+drop 1
+array: value
+drop 2
+boxed slice: value
+drop 3
+boxed slice: value
+drop 4
+boxed array: value
+drop 5
+boxed array: value
+drop 6
+boxed vec: value
+drop 7
+boxed vec: value
+drop 8
+twice boxed vec: value
+drop 9
+boxed bag: value
+drop 10
+boxed shared: reference
+boxed iterator: value
+drop 12
+drop 13
+boxed dyn: value
+drop 14
+boxed option: value
+drop 15
+end
+drop 11

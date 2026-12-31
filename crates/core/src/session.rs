@@ -6484,7 +6484,7 @@ impl Session {
         // `struct Hoge<K> { s: S<K> }` with `struct S<T: Tr>`)
         // (only when one of them has a bounded parameter)
         // (or a trait of the program's with a bounded parameter: `trait Getter<T: Clone2>`)
-        if !bounds_checked && sums[..user.min(sums.len())].iter().any(|s| !s.adt_bounds.is_empty() || (s.trait_decl.is_some() && s.trait_generics.iter().any(|g| !g.0.starts_with('#') && g.0 != "Self" && !g.1.is_empty()))) {
+        if !bounds_checked && sums[..user.min(sums.len())].iter().any(|s| !(s.adt_bounds.is_empty() && s.adt_signature_bounds.is_empty()) || (s.trait_decl.is_some() && s.trait_generics.iter().any(|g| !g.0.starts_with('#') && g.0 != "Self" && !g.1.is_empty()))) {
             if let Some(e) = wf_error(&prog, &sums, &src, &items, user, &ext_items) {
                 return Err(e);
             }
@@ -7538,6 +7538,12 @@ impl Session {
                             return Err(format!("{}:1: {} (E0277)", line(), crate::traits::not_held(&tn, bound.as_deref().unwrap_or(b))));
                         }
                         _ => {}
+                    }
+                    // (std's traits, `type Out: Display`, of a definition that names no parameter)
+                    if !prog.user_traits.contains(b.split('<').next().unwrap_or(b).trim())
+                        && let Some(failed) = prog.std_bound_fails(v, b, &|given| prog.resolve_g(given, names).ok().map(|t| prog.subst(t, args)))
+                    {
+                        return Err(format!("{}:1: {} (E0277)", line(), crate::traits::not_held(&crate::traits::display_ty(&prog, v), &failed)));
                     }
                 }
             }
@@ -41419,6 +41425,32 @@ fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: 
     None
 }
 
+/// What a type needs to be well-formed: the type a parameter is given, its bound, and the instance whose arguments the
+/// bound's own may name (`T: Tr<U>`)
+type Need = (Ty, String, Option<u32>);
+
+/// Whether a type parameter with the bounds bs, in an item that names these words, may have std's trait tr by one of std's
+/// impls for any type: `T: Display` gives ToString, `String: From<T>` gives `T: Into<String>`, and any T is its own `From<T>`
+/// outlives_static: whether the parameter may outlive 'static, which std's `impl<T: 'static + ?Sized> Any for T` asks
+fn std_blanket_gives(prog: &Program, tr: &str, bound: &str, owner: Option<u32>, bs: &[String], names: &dyn Fn(&str) -> bool, outlives_static: bool) -> bool {
+    let by: &[&str] = match tr {
+        "ToString" => &["Display"],
+        "ToOwned" => &["Clone"],
+        "IntoIterator" => &["Iterator"],
+        "IntoFuture" => &["Future"],
+        "Into" => &["From"],
+        "TryFrom" | "TryInto" => &["TryFrom", "From", "Into"],
+        "From" => &[],
+        "Borrow" | "BorrowMut" => return true,
+        "Any" => return outlives_static,
+        _ => return false,
+    };
+    // (an argument that may be the parameter itself)
+    let own_argument = matches!(tr, "From" | "Into" | "TryFrom" | "TryInto")
+        && owner.is_none_or(|sid| prog.structs[prog.base_of(sid) as usize].generics.iter().any(|g| bound.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == g)));
+    own_argument || by.iter().any(|t| names(t)) || !by.is_empty() && bs.iter().any(|b| prog.bound_implies(b, by, true, 0))
+}
+
 /// Well-formedness of the program's struct fields and impl headers: a type that names a struct of the program's whose
 /// parameter is bounded (`struct S<T: Tr>`) needs the bound of what it gives the parameter (E0277). A parameter of
 /// the enclosing item holds it when its own bounds give it, or when the item names the trait anywhere (a where clause
@@ -41430,7 +41462,8 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     let user_sm = |ii: usize| ii < user;
     let mine = |ii: usize| !ext.get(ii).copied().unwrap_or(false);
     // (the bounded parameters of the program's structs named in t, with what t gives them)
-    fn needs(prog: &Program, sums: &[Summary], user: usize, t: Ty, out: &mut Vec<(Ty, String)>, depth: u32) {
+    // (and the instance whose arguments the bound's own may name, `T: Tr<U>`)
+    fn needs(prog: &Program, sums: &[Summary], user: usize, t: Ty, out: &mut Vec<Need>, depth: u32) {
         if depth > 16 {
             return;
         }
@@ -41441,7 +41474,11 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                     if let Some(sm) = prog.struct_item.get(b as usize).map(|&bi| bi as usize).filter(|&bi| bi < user).and_then(|bi| sums.get(bi)) {
                         for (pn, trs) in &sm.adt_bounds {
                             let Some(&a) = sm.adt_generics.iter().position(|g| g == pn).and_then(|k| sd.args.get(k)) else { continue };
-                            out.extend(trs.iter().filter(|tr| !tr.starts_with(crate::types::CONST_GENERIC)).map(|tr| (a, tr.clone())));
+                            out.extend(trs.iter().filter(|tr| !tr.starts_with(crate::types::CONST_GENERIC)).map(|tr| (a, tr.clone(), Some(s))));
+                        }
+                        for (pn, tr) in &sm.adt_signature_bounds {
+                            let Some(&a) = sm.adt_generics.iter().position(|g| g == pn).and_then(|k| sd.args.get(k)) else { continue };
+                            out.push((a, tr.clone(), Some(s)));
                         }
                     }
                     for &a in &sd.args {
@@ -41578,7 +41615,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                 bounded_traits.push((name, &sm.trait_generics));
             }
         }
-        if ii < user && !sm.adt_bounds.is_empty()
+        if ii < user && !(sm.adt_bounds.is_empty() && sm.adt_signature_bounds.is_empty())
             && let Some(name) = sm.structs.first().map(|x| &x.0).or_else(|| sm.enums.first().map(|x| &x.0))
         {
             bounded_names.push(name.as_str());
@@ -41588,8 +41625,11 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // keeps prelude traits out of the checks on impls, defaults and supertraits.
     let user_trait = |tr: &str| declarations.get(tr).filter(|&&ii| ii < user).map(|&ii| &sums[ii]);
     // (the first need that fails, with the enclosing item's parameters (names, bounds) and its text)
-    let failing = |ns: &[(Ty, String)], gens: &[String], bounds: &dyn Fn(&str) -> Vec<String>, text: &str| -> Option<String> {
-        for (a, tr) in ns {
+    let failing = |ns: &[Need], gens: &[String], bounds: &dyn Fn(&str) -> Vec<String>, text: &str| -> Option<String> {
+        for (a, bound, owner) in ns {
+            let tr = &crate::traits::trait_name(bound).to_string();
+            let args = owner.map_or(&[][..], |s| prog.structs[s as usize].args.as_slice());
+            let bare = !bound.contains(['<', '(']);
             match *a {
                 Ty::Param(i) => {
                     let Some(n) = gens.get(i as usize) else { continue };
@@ -41601,6 +41641,11 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                         sized()
                     } else {
                         bs.iter().any(|b| b == tr || prog.bound_implies(b, &[tr.as_str()], true, 0)) || word(text, tr)
+                            || user_trait(tr).is_none() && std_blanket_gives(prog, tr, bound, *owner, &bs, &|w| word(text, w),
+                                // (a trait of the program's may have it as its supertrait)
+                                text.contains("'static") || bs.iter().any(|b| user_trait(crate::traits::trait_name(b)).is_some()))
+                            // (an impl for any type, `impl<T> Tr<u8> for T`: not judged)
+                            || !bare && prog.tdb.clauses.get(tr.as_str()).is_some_and(|clauses| clauses.iter().any(|c| !matches!(c.self_ty, Some(t) if !matches!(t, Ty::Param(_)))))
                             || (prog.tdb.clauses.contains_key(tr) && blanket_proves(prog, sums, tr, &bs, sized(), 0))
                             || associated_blanket_proves(prog, sums, tr, *a, &bs, gens, &|ty| {
                                 matches!(ty, Ty::Assoc(_)) || matches!(ty, Ty::Param(k) if gens.get(k as usize).is_none_or(|name| {
@@ -41616,9 +41661,12 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                         } else {
                             n.clone()
                         };
+                        if tr == "Any" && user_trait(tr).is_none() {
+                            return Some(format!("the parameter type `{n}` may not live long enough (E0310)"));
+                        }
                         // (std's messages of the auto traits: "`F` cannot be sent between threads safely")
-                        if matches!(tr.as_str(), "Send" | "Sync") {
-                            return Some(format!("{} (E0277)", crate::traits::not_held(&n, tr)));
+                        if matches!(tr.as_str(), "Send" | "Sync") || !bare {
+                            return Some(format!("{} (E0277)", crate::traits::not_held(&n, bound)));
                         }
                         return Some(format!("the trait bound `{n}: {tr}` is not satisfied (E0277)"));
                     }
@@ -41626,11 +41674,13 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                 a if !prog.has_param(a) => {
                     let declaration = declarations.get(tr.as_str());
                     let own = declaration.is_some_and(|&ii| ii < user);
-                    // (std's marker traits by what the type is made of: `Box<MustBeCopy<String>>`, `AS<Cell<u8>>` of a
-                    // `struct AS<T: Sync>`)
-                    if !own && matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin") && crate::acg::marker_surely_lacks(prog, a, tr) {
-                        let n = prog.tn(a).replace("__u_", "");
-                        return Some(format!("{} (E0277)", crate::traits::not_held(&n, tr)));
+                    if (!own || !bare)
+                        && let Some(message) = crate::acg::adt_bound_unmet(prog, owner.map(|s| prog.base_of(s)), args, a, bound)
+                    {
+                        return Some(message);
+                    }
+                    if !bare {
+                        continue;
                     }
                     let judged = a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit) || matches!(a, Ty::Struct(x) if prog.structs[x as usize].base.is_none() && prog.structs[x as usize].generics.is_empty());
                     let prelude = !own && judged && declaration.is_some();
@@ -41657,7 +41707,10 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
         let (Some(it), Some(sm)) = (items.get(ii), sums.get(ii)) else { continue };
         let fields: Vec<&[(String, Ty, u32)]> = if sd.is_enum { sd.variants.iter().map(|v| v.fields.as_slice()).collect() } else { vec![sd.fields.as_slice()] };
         let text = std::cell::OnceCell::new();
-        let bounds = |n: &str| sm.adt_bounds.iter().find(|(p, _)| p == n).map(|(_, b)| b.clone()).unwrap_or_default();
+        let bounds = |n: &str| {
+            let plain = sm.adt_bounds.iter().filter(|(p, _)| p == n).flat_map(|(_, b)| b);
+            plain.chain(sm.adt_signature_bounds.iter().filter(|(p, _)| p == n).map(|(_, b)| b)).cloned().collect::<Vec<_>>()
+        };
         for (vi, fs) in fields.iter().enumerate() {
             for (fi, (_, ft, _)) in fs.iter().enumerate() {
                 let mut ns = vec![];
@@ -41678,13 +41731,22 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                 // itself)
                 let decl = &text[*declaration..];
                 if decl.split(['{', '(', ';']).next().and_then(|h| h.split("where").next()).is_some_and(|h| h.contains('<')) {
-                    ns.retain(|(a, tr)| !(matches!(*a, Ty::Struct(x) if prog.base_of(x) == sid) && word(decl, tr)));
+                    ns.retain(|(a, tr, _)| !(matches!(*a, Ty::Struct(x) if prog.base_of(x) == sid) && word(decl, crate::traits::trait_name(tr))));
                 }
                 if let Some(m) = failing(&ns, &sm.adt_generics, &bounds, &text[*declaration..]) {
                     let (l, c) = field_pos(text, sd.is_enum, vi, fi).unwrap_or((0, 0));
                     return Some(format!("{}:{}: {m}", it.line + l, c + 1));
                 }
             }
+        }
+    }
+    // (the types of its constants and statics)
+    for c in prog.consts.iter().filter(|c| matches!(c.ty, Ty::Struct(_) | Ty::Ref(..) | Ty::Array(..)) && user_sm(c.item as usize) && mine(c.item as usize) && !prog.has_param(c.ty)) {
+        let mut ns = vec![];
+        needs(prog, sums, user, c.ty, &mut ns, 0);
+        if let Some(m) = failing(&ns, &[], &|_| vec![], "") {
+            let line = crate::parse::extern_static(&c.expr).map_or(0, |x| x.0.saturating_sub(1));
+            return Some(format!("{}:1: {m}", items.get(c.item as usize)?.line + line));
         }
     }
     // (the self types of the program's impls)
@@ -41709,7 +41771,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             needs(prog, sums, user, a, &mut ns, 0);
             // (only when the arguments line up with the trait's parameters)
             if tparams.len() == sm.impl_trait_args.len() {
-                ns.extend(tparams[k].1.iter().filter(|b| !b.starts_with(crate::types::CONST_GENERIC) && !b.contains('<')).map(|b| (a, b.clone())));
+                ns.extend(tparams[k].1.iter().filter(|b| !b.starts_with(crate::types::CONST_GENERIC) && !b.contains('<')).map(|b| (a, b.clone(), None)));
             }
         }
         if ns.is_empty() {
@@ -41861,7 +41923,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
                                             let Some(index) = gn.iter().position(|name| *name == param.name) else { continue };
                                             let obligations: Vec<_> = required.iter().filter(|bound| {
                                                 bound.as_str() != "Sized" && bound.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                                            }).map(|bound| (Ty::Param(index as u8), bound.clone())).collect();
+                                            }).map(|bound| (Ty::Param(index as u8), bound.clone(), None)).collect();
                                             if let Some(message) = failing(&obligations, &gens, &bounds, head) {
                                                 let line = item.line + (path.pos.line as usize).max(1) - 1;
                                                 return Some(format!("{line}:{}: {message}", path.pos.col + 1));
@@ -41894,7 +41956,12 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             if ns.is_empty() {
                 continue;
             }
-            if let Some(m) = failing(&ns, &gens, &bounds, head) {
+            // (and the where clauses of the trait a member is of)
+            let given = match item.kind {
+                ItemKind::TraitMember(owner) => format!("{head}\n{}", blank_comments(src.get(items[owner as usize].start..items[owner as usize].end).unwrap_or(""))),
+                _ => head.to_string(),
+            };
+            if let Some(m) = failing(&ns, &gens, &bounds, &given) {
                 return Some(format!("{}:1: {m}", item.line));
             }
         }
@@ -41906,7 +41973,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
     // declaration puts on its parameters (`trait Base<T>: Super<T>` of `trait Super<T: Copy>`). Only the program's
     // traits and the marker traits are judged: a default of std's types (`S: BuildHasher = RandomState`) has impls
     // the prelude may leave out)
-    let judged = |ns: &mut Vec<(Ty, String)>| ns.retain(|(_, tr)| user_trait(tr).is_some() || matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin"));
+    let judged = |ns: &mut Vec<Need>| ns.retain(|(_, tr, _)| user_trait(tr).is_some() || matches!(tr.as_str(), "Copy" | "Send" | "Sync" | "Unpin"));
     let plain = |b: &&String| !b.starts_with(crate::types::CONST_GENERIC) && !b.contains(['<', '(', '\'', '?', '=']);
     for (ii, sm) in sums.iter().enumerate().take(user.min(items.len())) {
         let is_trait = sm.trait_decl.is_some();
@@ -41950,7 +42017,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             }
             let mut ns = vec![];
             needs(prog, sums, user, dt, &mut ns, 0);
-            ns.extend(bs.iter().filter(plain).map(|b| (dt, b.clone())));
+            ns.extend(bs.iter().filter(plain).map(|b| (dt, b.clone(), None)));
             judged(&mut ns);
             let gens: Vec<String> = params.iter().map(|s| s.to_string()).collect();
             if let Some(m) = failing(&ns, &gens, &bounds, &text[decl_at..]) {
@@ -41971,7 +42038,7 @@ fn wf_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], user
             for (a, (_, required)) in args.iter().zip(&tparams) {
                 let Ok(a) = prog.resolve_g(a, &tps) else { continue };
                 needs(prog, sums, user, a, &mut ns, 0);
-                ns.extend(required.iter().filter(plain).map(|b| (a, b.clone())));
+                ns.extend(required.iter().filter(plain).map(|b| (a, b.clone(), None)));
             }
             judged(&mut ns);
             if let Some(m) = failing(&ns, &gens, &bounds, &text[decl_at..]) {

@@ -33,153 +33,6 @@ impl Cx<'_> {
     pub(crate) fn is_iterator_ty(&self, t: Ty) -> bool {
         matches!(t, Ty::Struct(_)) && self.prog.implements(t, "Iterator")
     }
-
-    /// `v.extend(arg)` (Vec / BinaryHeap): instead of IntoIterator, turns an arg that is not an iterator into
-    /// `arg.into_iter()` (value) / `arg.iter()` (reference / array). If the elements are `&T`, __extend_ref (T: Copy)
-    pub(crate) fn extend_call(&mut self, mc: &Expr, expected: Option<Ty>) -> R<Option<V>> {
-        let Expr::MethodCall(receiver, method, _, margs, _) = mc else { return Ok(None) };
-        if method != "extend" || margs.len() != 1 {
-            return Ok(None);
-        }
-        // (the `recv.extend(__exr_ext)` rebuilt below is an ordinary method call)
-        if matches!(&margs[0], Expr::Path(_, p) if is_ident(p, "__exr_ext")) {
-            return Ok(None);
-        }
-        let Some(rt) = self.peek(receiver).map(|t| self.strip_refs(t)) else {
-            return Ok(None);
-        };
-        let Ty::Struct(sid) = rt else { return Ok(None) };
-        // (the prelude's collections only: a program's own `LinkedList` or `HashMap` keeps its extend, by ordinary
-        // dispatch, whatever its argument)
-        let base = self.prog.base_of(sid) as usize;
-        if !self.prog.struct_item.get(base).is_some_and(|&item| item >= self.prog.std_items_from) {
-            return Ok(None);
-        }
-        let bname = self.prog.structs[base].name.clone();
-        let accepts_refs = matches!(bname.as_str(), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque") && self.prog.method(sid, "__extend_ref").is_some();
-        // (other collections and String: make the argument an iterator, then go to the prelude's extend)
-        let other = matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String" | "VecDeque" | "LinkedList")
-            && self.prog.std_method(sid, "extend").is_some();
-        if !accepts_refs && !other {
-            return Ok(None);
-        }
-        let elem = if accepts_refs {
-            *self.prog.structs[sid as usize].args.first().ok_or("internal: bad Vec")?
-        } else {
-            Ty::Unit
-        };
-        let arg = &margs[0];
-        let at = self.peek(arg);
-        let move_array = matches!(at, Some(Ty::Array(e, _)) if self.needs_drop(*e) || !self.prog.implements(*e, "Copy"));
-        let iterator = |cx: &Self, t| cx.is_iterator_ty(t)
-            || matches!(t, Ty::Ref(true, inner) if cx.is_iterator_ty(*inner));
-        let paren = |e: &Expr| Expr::Paren(Box::new(e.clone()));
-        let iter_e: Option<Expr> = match at {
-            None => None,
-            Some(t) if iterator(self, t) => None,
-            Some(Ty::Ref(_, Ty::Array(..))) if matches!(strip_paren(arg), Expr::Ref(..)) => {
-                Some(mcall(path_expr("__exr_arr"), "iter", vec![]))
-            }
-            Some(Ty::Ref(_, _)) => match strip_paren(arg) {
-                Expr::Ref(_, inner) => Some(mcall(paren(inner), "iter", vec![])),
-                _ => Some(mcall(paren(arg), "iter", vec![])),
-            },
-            // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
-            // (the array itself evaluated first, below: a copy of it would lose what the type inference gave its
-            // elements, `v.extend([OsString::from("-i"), path.join("x").into()])` (cc))
-            Some(Ty::Array(..)) if move_array => Some(mcall(super::vec_from(path_expr("__exr_arr")), "into_iter", vec![])),
-            Some(Ty::Array(..)) if matches!(bname.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "LinkedList") => {
-                Some(mcall(path_expr("__exr_arr"), "into_iter", vec![]))
-            }
-            Some(Ty::Array(..)) => Some(mcall(path_expr("__exr_arr"), "iter", vec![])),
-            Some(_) => Some(mcall(paren(arg), "into_iter", vec![])),
-        };
-        let iter_e: Option<&'static Expr> = iter_e.map(|e| self.keep_expr(e));
-        if let (Some(e), Some(t)) = (iter_e, at) { self.keep_to_std(e, t); }
-        self.scopes.push(vec![]);
-        // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
-        let array = match (at, strip_paren(arg)) {
-            (Some(Ty::Array(..)), _) => Some(arg),
-            (Some(Ty::Ref(_, Ty::Array(e, _))), Expr::Ref(_, inner)) => {
-                if self.needs_drop(**e) {
-                    return err(SP, "`extend` with an array of values that need drop is not supported");
-                }
-                Some(inner.as_ref())
-            }
-            _ => None,
-        };
-        if let Some(array) = array {
-            // The iterator borrows the temporary, but a copied element
-            // still holds any references from the array expression.
-            self.bk_frame();
-            let value = self.expr(array, None);
-            let srcs = self.bk_frame_end();
-            let (v, t) = value?;
-            self.bind("__exr_arr".into(), t, v);
-            self.bk_def_named("__exr_arr", &srcs, array);
-        }
-        // (what the iterator holds (`v.iter()` of `v.extend(&v)`): the `__exr_ext` local holds it until the call)
-        self.bk_frame();
-        let r = match iter_e {
-            Some(e) => self.expr(e, None),
-            None => self.expr(arg, None),
-        };
-        let srcs = self.bk_frame_end();
-        let (mut v, mut t) = r?;
-        if t == Ty::Never {
-            self.scopes.pop();
-            return Ok(Some((None, Ty::Never)));
-        }
-        // (an argument whose type the inference did not know, syn's `self.messages.extend(another.messages)`: once
-        // lowered, a collection's `into_iter()` (a reference's `iter()`), as for a known one)
-        if at.is_none() && iter_e.is_none() && !iterator(self, t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
-            self.bind("__exr_ext0".into(), t, v);
-            let m = if matches!(t, Ty::Ref(..)) { "iter" } else { "into_iter" };
-            let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
-            self.keep_to_std(e, t);
-            let (v2, t2) = self.expr(e, None)?;
-            v = v2;
-            t = t2;
-        }
-        let item = self.prog.assoc_of(t, "Item");
-        // Extend matches the iterator's item type. Only Extend<&T>
-        // copies items, and it needs T: Copy.
-        let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(false, i)) if *i == elem);
-        if accepts_refs && matches!(t, Ty::Ref(true, _)) && let Some(actual) = item
-            && actual != elem && !(by_ref && self.prog.implements(elem, "Copy"))
-            && [elem, actual].into_iter().all(|a| !self.prog.has_param(a) && !has_hole(self.prog, a) && !self.prog.names_placeholder(a, 0))
-        {
-            return err(SP, format!("the trait bound `{}: Extend<{}>` is not satisfied (E0277)", self.prog.tn(rt), self.prog.tn(actual)));
-        }
-        // (a map's key and value: its first two arguments, before a HashMap's hasher)
-        let pair_refs = matches!(bname.as_str(), "HashMap" | "BTreeMap") && matches!(item, Some(Ty::Struct(pair))
-            if self.prog.is_tuple(pair) && matches!(self.prog.structs[pair as usize].args.as_slice(), [Ty::Ref(false, k), Ty::Ref(false, v)]
-                if self.prog.structs[sid as usize].args.get(..2) == Some(&[**k, **v][..])));
-        self.bind("__exr_ext".into(), t, v);
-        self.bk_def_named("__exr_ext", &srcs, iter_e.unwrap_or(arg));
-        // Keep the iterator alive through the call. As in a for loop,
-        // only the items can pass borrows to the destination collection.
-        if item.is_some_and(|ty| borrowck::holds_no_closure(self.prog, ty)) {
-            if self.bk_on() && matches!(bname.as_str(), "HashMap" | "BTreeMap")
-                && let Some(source) = self.bk_extended_views(arg)
-                && let Some(it) = self.bk_local_of("__exr_ext")
-            {
-                self.bk.iter_items.insert(it, source);
-            } else {
-                self.bk_iter_items("__exr_ext", &srcs);
-            }
-        }
-        let r = Expr::Paren(receiver.clone());
-        let method = if by_ref { "__extend_ref" } else if pair_refs { "__extend_pair_refs" } else { "extend" };
-        let e = mcall(r, method, vec![path_expr("__exr_ext")]);
-        let e = self.keep_expr(e);
-        // (the argument was evaluated before: the receiver's `&mut` is taken while it is held (as an operator's, not
-        // two-phase after it), so an iterator of the receiver (`v.extend(v.iter())`) conflicts with it (E0502))
-        self.bk.op_call = e as *const Expr as usize;
-        let res = self.expr(e, expected)?;
-        self.pop_scope();
-        Ok(Some(res))
-    }
 }
 
 impl Cx<'_> {
@@ -584,9 +437,16 @@ impl Cx<'_> {
         // A derived Clone takes &S before autoderef can reach S::clone(self).
         let derived_first = receiver_ty.is_some_and(|ty| self.prog.derived_clone_first(ty));
         // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
-        // Clone`: the value's clone, a `P<T>`, below)
-        let by_where = matches!(receiver_ty, Some(Ty::Ref(false, i @ Ty::Struct(_))) if self.prog.where_clone(self.root, *i));
+        // Clone`: the value's clone, a `P<T>`, below; or the receiver, `v[0].clone()` of `where Vec<T>: Clone`)
+        let by_where = receiver_ty.is_some_and(|t| {
+            let value = if let Ty::Ref(false, i) = t { *i } else { t };
+            !matches!(value, Ty::Ref(..)) && self.prog.where_clone(self.root, value)
+        });
         if let Some(pt) = receiver_ty.filter(|_| !by_where) {
+            // (std's `Vec<N>`, `[N; 2]`, `Ref<N>`: with no Clone, nor any type it derefs to)
+            if self.user_code && self.explicit_trait.is_none() && let Some(message) = self.std_method_missing(pt, "clone", "Clone") {
+                return err(span.at, message);
+            }
             if self.explicit_trait.is_none() && self.prog.struct_index.contains_key("ManuallyDrop") {
                 let declared = self.gen_ty(receiver, 0).map(|ty| (self.root, ty));
                 if let Some(want) = self.prog.manually_drop_ref_clone(pt, declared) {
@@ -785,6 +645,80 @@ impl Cx<'_> {
         self.prog.surely_not_clone(t, depth)
     }
 
+    /// rustc's E0599 for a call of the method of std's plain trait tr (`v.cmp(&w)`, `o.to_string()`, `v.clone()`) on a
+    /// value of a generic type of std's, an array, a slice or a Box, or a reference to one, when neither the type nor any
+    /// that its derefs reach has the trait, nor is an Iterator with a method of the name (`Vec<N>`, `Box<[N]>`,
+    /// `MutexGuard<N>` of an N without it). None where one may have it, or a trait of the program's has a method of the
+    /// name
+    pub(crate) fn std_method_missing(&self, t: Ty, method: &str, tr: &str) -> Option<String> {
+        let prog = self.prog;
+        let of_std = |sid: u32| prog.is_tuple(sid) || prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&item| item >= prog.prelude_from);
+        match self.strip_refs(t) {
+            Ty::Array(..) | Ty::Slice(_) | Ty::Box(_) => {}
+            Ty::Struct(sid) if !prog.structs[sid as usize].args.is_empty() && of_std(sid) => {}
+            _ => return None,
+        }
+        if prog.user_traits.contains(tr) {
+            return None;
+        }
+        let lacks = |t: Ty, tr: &str| {
+            if prog.names_placeholder(t, 0) { prog.tdb.caller_lacks(prog, t, tr, "", None, &[], &[]).is_some() } else { prog.std_bound_fails(t, tr, &|_| None).is_some() }
+        };
+        let copies = matches!(method, "clone" | "to_owned");
+        let iterates = |t: Ty| matches!(method, "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "partial_cmp" | "cmp" | "max" | "min") && !lacks(t, "Iterator");
+        let mut step = t;
+        for _ in 0..16 {
+            let missing = match step {
+                // (a shared reference's own clone; the other traits are the target's)
+                Ty::Ref(mutable, _) if copies => mutable,
+                Ty::Ref(..) => true,
+                Ty::Str => method == "clone",
+                Ty::Slice(item) if method == "to_owned" => lacks(*item, "Clone"),
+                Ty::Slice(item) => matches!(tr, "Clone" | "ToString") || lacks(*item, tr),
+                Ty::Dyn(..) => false,
+                // (a float's own)
+                Ty::F32 | Ty::F64 if matches!(method, "max" | "min" | "clamp") => false,
+                Ty::Struct(sid) if !of_std(sid) && self.called_method(sid, method).is_some() => false,
+                _ if method == "to_owned" && !prog.is_placeholder_ty(step) => lacks(step, "Clone"),
+                _ => lacks(step, tr) && !iterates(step),
+            };
+            if !missing {
+                return None;
+            }
+            let Some(next) = prog.probe_step(step) else {
+                if super::p2_call::user_trait_method(self, method) || matches!(tr, "PartialEq" | "PartialOrd") && prog.compares_with_others() {
+                    return None;
+                }
+                let compared = if matches!(tr, "PartialEq" | "PartialOrd" | "Ord") { self.unmet_cmp_method(t, method, tr) } else { None };
+                return compared.or_else(|| Some(self.method_bounds_unmet(t, method)));
+            };
+            step = next;
+        }
+        None
+    }
+
+    /// rustc's E0599 for the method of a trait of std's that a value of type t lacks
+    fn method_bounds_unmet(&self, t: Ty, method: &str) -> String {
+        let prog = self.prog;
+        let code = if prog.names_placeholder(t, 0) { super::RIGID_METHOD_BOUND } else { "(E0599)" };
+        let shown = crate::traits::display_ty(prog, t);
+        let what = match t {
+            Ty::Ref(true, _) => "mutable reference",
+            Ty::Ref(..) => "reference",
+            Ty::Array(..) => "array",
+            Ty::Slice(_) => "slice",
+            Ty::Struct(sid) if prog.is_tuple(sid) => "tuple",
+            Ty::Struct(sid) if prog.structs[prog.base_of(sid) as usize].is_enum => "enum",
+            _ => "struct",
+        };
+        // (std's `impl<T: Display + ?Sized> Display for Ref<'_, T>` and the like are there, their bounds are not met)
+        let nested = |sid: u32| matches!(self.std_struct_name(sid), "Pin" | "Cow" | "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard");
+        if method == "to_string" && !matches!(t, Ty::Ref(..)) && !matches!(t, Ty::Struct(sid) if nested(sid)) {
+            return format!("`{shown}` doesn't implement `std::fmt::Display` {code}");
+        }
+        format!("the method `{method}` exists for {what} `{shown}`, but its trait bounds were not satisfied {code}")
+    }
+
     /// The body of `__exr_clone::<T>(x: &T) -> T`
     pub(crate) fn clone_glue_body(&mut self, sig: &FnSig) -> R<()> {
         let entry = self.b.create_block();
@@ -882,6 +816,25 @@ impl Cx<'_> {
                 let sd = &self.prog.structs[sid as usize];
                 if !sd.is_enum {
                     let fields = sd.fields.clone();
+                    // (std's `impl<T: Clone> Clone for vec::IntoIter<T>`: the elements not taken yet, as a Vec of them)
+                    if let [(_, vec @ Ty::Struct(vs), vec_at), (_, Ty::Usize, taken_at)] = *fields.as_slice()
+                        && self.std_struct_name(sid) == "IntoIter" && let Some((data_at, len_at, element)) = self.vec_fields(vs)
+                    {
+                        let left = self.temp(vec);
+                        let (from, to) = (self.addr_plus(src, vec_at as i32), self.addr_plus(dst, vec_at as i32));
+                        self.copy(left, from, vec);
+                        let taken = self.load_pointer_word(src, taken_at as i32);
+                        let size = self.prog.size_align(element).0;
+                        let skipped = self.b.ins().imul_imm_s(taken, size as i64);
+                        let (data, len) = (self.load_pointer_word(left, data_at as i32), self.load_pointer_word(left, len_at as i32));
+                        let (data, len) = (self.b.ins().iadd(data, skipped), self.b.ins().isub(len, taken));
+                        self.b.ins().store(mf(), data, left, data_at as i32);
+                        self.b.ins().store(mf(), len, left, len_at as i32);
+                        self.clone_into(left, to, vec)?;
+                        let none = self.b.ins().iconst(PTR, 0);
+                        self.b.ins().store(mf(), none, dst, taken_at as i32);
+                        return Ok(());
+                    }
                     self.clone_fields(src, dst, fields)?;
                     return Ok(());
                 }
@@ -1120,8 +1073,19 @@ impl Cx<'_> {
         // (but not an impl for another instance of X: in bstr's `impl Default for Box<BStr>`, `Box::default()` where a
         // `Box<[u8]>` is expected is std's)
         let written = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+        // (nor std's impl for another form of its Cow: `impl Default for Cow<[T]>` where a `Cow<str>` is expected)
         let other_instance = |prog: &crate::program::Program, id: u32| {
             prog.sigs[id as usize].self_ty.is_some_and(|own| {
+                if matches!(own, Ty::Struct(sid) if prog.specialized_cow_variant(sid, written).is_some()) {
+                    return true;
+                }
+                // (nor that for `Rc<T>` where an `Rc<[u8]>` or an `Rc<str>` is, which have impls of their own)
+                if let (Ty::Struct(o), Some(Ty::Struct(w))) = (own, written)
+                    && prog.is_prelude_rc(prog.base_of(o)) && prog.base_of(o) == prog.base_of(w)
+                    && matches!(prog.structs[w as usize].args.as_slice(), [Ty::Str | Ty::Slice(_)])
+                {
+                    return true;
+                }
                 !prog.has_param(own) && written.is_some_and(|w| w != own && !prog.has_param(w) && !has_hole(prog, w) && match (w, own) {
                     (Ty::Box(_), Ty::Box(_)) => true,
                     (Ty::Struct(a), Ty::Struct(b)) => prog.base_of(a) == prog.base_of(b),
@@ -1268,7 +1232,50 @@ impl Cx<'_> {
             };
             return Err(self.at(path.pos, message));
         }
+        // (one of a type parameter or of std's whose arguments lack it: `<T>::default()` / `Box::<T>::default()` name an
+        // item that is not there (E0599), `<T as Default>::default()` asks the impl (E0277))
+        let named = if qself.is_some() { path.segs.len() == 1 } else { path.segs.len() == 2 && path.segs[0].name != "Default" };
+        if self.user_code && let Some(message) = self.default_unmet(t, named) {
+            return Err(self.at(path.pos, message));
+        }
         self.call_named("__exr_default", vec![t], &[], SP).map(Some)
+    }
+
+    /// std_method_missing of an iterator's method called on a range whose ends are of a type that is no `Step`
+    pub(crate) fn range_not_iterator(&self, t: Ty, method: &str) -> Option<String> {
+        let Ty::Struct(sid) = self.strip_refs(t) else { return None };
+        let &[end] = self.prog.structs[sid as usize].args.as_slice() else { return None };
+        // (`(0..3).cloned()`, whose items inference takes for references: ref_item_mismatch's error)
+        let of_refs = matches!(end, Ty::Ref(..)) && matches!(method, "cloned" | "copied");
+        if end.is_int() || of_refs || !matches!(self.std_struct_name(sid), "Range" | "RangeInclusive" | "RangeFrom") {
+            return None;
+        }
+        let tr = if method == "len" { "ExactSizeIterator" } else if super::ITERATOR_ITEMS.contains(&method) { "Iterator" } else { return None };
+        // (the range's own `eq`)
+        if super::p2_call::std_plain_trait(method, 1).is_some() { None } else { self.std_method_missing(t, method, tr) }
+    }
+
+    /// The error of a `default()` of t that no impl of std's Default and no where clause gives
+    #[cold]
+    #[inline(never)]
+    fn default_unmet(&self, t: Ty, named: bool) -> Option<String> {
+        let prog = self.prog;
+        if prog.user_traits.contains("Default") || named && super::p2_call::user_trait_method(self, "default") {
+            return None;
+        }
+        let rigid = prog.names_placeholder(t, 0);
+        let unmet = if rigid {
+            prog.tdb.caller_lacks(prog, t, "Default", "", None, &[], &[])?
+        } else {
+            let failed = prog.std_bound_fails(t, "Default", &|_| None)?;
+            format!("the trait bound `{}: {failed}` is not satisfied {}", crate::traits::display_ty(prog, t), crate::traits::SOLVED_NO)
+        };
+        Some(if named {
+            let code = if rigid { super::RIGID_METHOD_BOUND } else { "(E0599)" };
+            format!("the associated function or constant `default` exists for `{}`, but its trait bounds were not satisfied {code}", crate::traits::display_ty(prog, t))
+        } else {
+            unmet
+        })
     }
 
     /// The body of `__exr_default::<T>() -> T`
