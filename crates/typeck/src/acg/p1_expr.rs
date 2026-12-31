@@ -3485,7 +3485,16 @@ impl Cx<'_> {
                     Expr::Path(_, p) if p.call_origin.is_some_and(|origin| origin.external) => (false, false),
                     _ => self.cast_lints,
                 };
-                let to = self.parse_ty(ty)?;
+                let mut to = self.parse_ty(ty)?;
+                // (`x as Arc<_>`: what is expected here or what the uses tell, a trait object's, or the operand's own type)
+                if self.open_pointer(to)
+                    && let Some(told) = expected.filter(|&t| self.prog.fits_holes(to, t, 0)).into_iter().chain(self.peek(e)).find(|&t| !has_hole(self.prog, t))
+                {
+                    if self.peek(x) == Some(told) {
+                        return self.expr(x, Some(told));
+                    }
+                    to = told;
+                }
                 if self.user_code && self.inline_depth == 0 && let Some(unmet) = self.unmet_adt_bound(to, 0) {
                     return err(expr_start(x), unmet.message);
                 }
@@ -6017,6 +6026,17 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether a cast's target is `Box<_>`, `Rc<_>`, `Arc<_>` or a Pin of one
+    fn open_pointer(&self, t: Ty) -> bool {
+        match t {
+            Ty::Box(Ty::Param(crate::program::HOLE)) => true,
+            Ty::Struct(sid) => matches!(self.prog.structs[sid as usize].args.as_slice(), &[inner]
+                if self.prog.is_prelude_pin(sid) && self.open_pointer(inner)
+                    || inner == Ty::Param(crate::program::HOLE) && self.prog.is_prelude_rc(self.prog.base_of(sid))),
+            _ => false,
+        }
+    }
+
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(by_move, inputs, result, body, pos) = c else { return err(SP, "internal: expected a closure") };
@@ -6031,7 +6051,10 @@ impl Cx<'_> {
                 return Err(self.at(borrowck::pos(c), format!("higher-ranked lifetime error (could not prove `{}`)", n.trim_start_matches('?'))));
             }
         }
-        let hint = self.closure_hint.take();
+        let hint = self.closure_hint.take().or_else(|| {
+            let (_, params, result) = self.tail_hint.take_if(|hint| hint.0 == c as *const Expr as usize)?;
+            Some((params, Some(result)))
+        });
         let mut bound = self.closure_bound.take();
         // (made where a trait object of a closure trait is expected (`&mut |y| x = Some(y)` for a
         // `&mut dyn FnMut(&isize)`): its text is the bound its body is checked with, its lifetimes from outside)
@@ -12539,6 +12562,35 @@ impl Cx<'_> {
                 return self.expr(call, Some(result));
             }
         }
+        // (any other target and source: `x.try_into()` to the type that inference has for the call, or std's blanket
+        // TryInto itself, `U::try_from(x)`)
+        if let (Expr::Path(owner, path), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [prefix @ .., trait_seg, method] = path.segs.as_slice()
+            && trait_seg.name == "TryInto" && method.name == "try_into" && method.args.is_empty()
+            && crate::program::std_convert_prefix(prefix)
+            && (!prefix.is_empty() || self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
+            && !self.prog.tdb.user.contains("TryInto")
+            && let [GArg::Ty(target)] = trait_seg.args.as_slice()
+            && owner.as_deref().is_none_or(|ty| self.parse_ty(ty).is_ok_and(|ty| self.peek(arg) == Some(ty)))
+        {
+            let result = self.peek(c).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
+            let to = self.parse_ty(target)?;
+            if let Some(result) = result && !matches!(to, Ty::Array(..) | Ty::Ref(..) | Ty::Char) {
+                let call = self.keep_expr(mcall(arg.clone(), "try_into", vec![]));
+                self.explicit_traits.insert(call as *const Expr as usize, "TryInto".to_string());
+                self.lets.insert(call as *const Expr as usize, result);
+                return self.expr(call, Some(result));
+            }
+            let seg = |name: &str| crate::parse::Seg { name: name.into(), args: vec![], fn_args: None, text: name.into() };
+            let from = if to == Ty::Char {
+                Expr::Path(None, Path { segs: vec![seg("char"), seg("try_from")], ..path.clone() })
+            } else {
+                Expr::Path(Some(Box::new(target.clone())), Path { segs: vec![seg("try_from")], ..path.clone() })
+            };
+            let call = self.keep_expr(Expr::Call(Box::new(from), vec![arg.clone()]));
+            self.copy_lets(c, call);
+            return self.expr(call, expected);
+        }
         // `From::from(x)` to an expected type T: `T::from(x)`; `Into::into(x)`: `x.into()`
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
             let n = p.segs.len();
@@ -12863,7 +12915,7 @@ impl Cx<'_> {
                 } else {
                     self.assoc_prefix_int(p)
                 };
-                if t == Some(Ty::Char) && p.segs[0].name == "Self"
+                if t == Some(Ty::Char) && (p.segs[0].name == "Self" || instance_param)
                     && self.peek(x).is_some_and(|ty| matches!(ty, Ty::U8 | Ty::U32))
                     && self.prog.index.contains_key("__exr_char_try_from")
                 {
@@ -12885,8 +12937,10 @@ impl Cx<'_> {
                     return self.expr(ok, Some(rt));
                 }
                 if let Some(t) = t.filter(|&t| t.is_int() && !own(t)) {
-                    // (and `i64::try_from(true)`, of a bool, which has no `try_into` of its own)
-                    if (n == 2 && (p.segs[0].name == "Self" || instance_param) || self.peek(x) == Some(Ty::Bool))
+                    // (and `i64::try_from(true)`, of a bool, which has no `try_into` of its own, and what inference reads as
+                    // one that never fails, `u64::try_from(n)` of a u32)
+                    let never = |cx: &mut Self| cx.peek(c).is_some_and(|given| cx.result_of(t, "Infallible") == Some(given));
+                    if (n == 2 && (p.segs[0].name == "Self" || instance_param) || self.peek(x) == Some(Ty::Bool) || never(self))
                         && let Some(source) = self.peek(x).filter(|&source| crate::program::prim_from(source, t))
                         && let Some(rt) = self.result_of(t, "Infallible")
                     {

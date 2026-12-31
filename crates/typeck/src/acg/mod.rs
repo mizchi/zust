@@ -1256,6 +1256,7 @@ impl<'p> Cx<'p> {
             keep_overload: std::cell::Cell::new(None),
             fn_value_bound: None,
             closure_hint: None,
+            tail_hint: None,
             cast_expected: None,
             closure_bound: None,
             closure_prelude: false,
@@ -3145,6 +3146,9 @@ pub struct Cx<'p> {
     /// `.map(P::from)`): of an overloaded fn passed by its path, the one they fit
     pub fn_value_bound: Option<(Vec<Ty>, Ty)>,
     pub closure_hint: Option<(Vec<Ty>, Option<Ty>)>,
+    /// closure_hint for the closure at this address only, the tail of a block that is an argument, `Rc::new({ let k = 1;
+    /// move || Some(Box::new(k)) })`: the block's statements may hold closures of their own
+    pub(crate) tail_hint: Option<(usize, Vec<Ty>, Ty)>,
     /// The type a raw pointer's `cast()` with no turbofish is expected to give (`Box::from_raw(p.cast())` where a
     /// `Box<[T; N]>` is returned), for when the type inference recorded none: taken by ptr_method
     pub cast_expected: Option<Ty>,

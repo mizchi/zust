@@ -607,7 +607,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         if c == b'\'' {
             // 文字リテラル or ライフタイム
             if i + 1 < n && s[i + 1] == b'\\' {
-                i += 2;
+                i += 3;
                 while i < n && s[i] != b'\'' {
                     i += 1;
                 }
@@ -4278,7 +4278,8 @@ fn lex_step(s: &[u8], mut i: usize) -> (usize, Option<(u8, usize, usize)>) {
         // 文字リテラル (ライフタイムは識別子の続きとして読む)
         let st = i;
         if i + 1 < n && s[i + 1] == b'\\' {
-            i += 2;
+            // (what the backslash escapes may be a quote)
+            i += 3;
             while i < n && s[i] != b'\'' {
                 i += 1;
             }
@@ -7852,7 +7853,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
                  {{ let {local}slot = __exr_tls_slot::<{ty}>(&{name}__tk); if {local}slot.is_null() {{ return ::std::ptr::null(); }} \
                  unsafe {{ if (*{local}slot).is_none() {{ \
                  let {local}init = match {local}input {{ Some(input) => input.take(), None => None }}; \
-                 let {local}value = match {local}init {{ Some(value) => value, None => {{ "
+                 let {local}value: {ty} = match {local}init {{ Some(value) => value, None => {{ "
             ));
             for token in i0..i1 {
                 if token > i0 && toks[token - 1].2 != toks[token].1 {
@@ -7862,7 +7863,9 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
                 if let Some(spans) = spans.as_deref() {
                     origins.push((expanded.len(), spans.at(start)));
                 }
-                expanded.push_str(&String::from_utf8_lossy(&s[start..end]));
+                // (a lifetime's token is its name)
+                let quoted = start > 0 && s[start - 1] == b'\'' && toks[token - 1].2 < start;
+                expanded.push_str(&String::from_utf8_lossy(&s[start - quoted as usize..end]));
             }
             if let Some(spans) = spans.as_deref() {
                 origins.push((expanded.len(), spans.at(toks[k].1)));

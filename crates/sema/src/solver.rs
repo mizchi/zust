@@ -9,6 +9,7 @@ pub type R<T> = Result<T, String>;
 mod bound_literals;
 pub mod branches;
 pub mod extend;
+pub mod told;
 
 const FUTURE_OUTPUT: &str = "#tr:Future:Output";
 
@@ -95,7 +96,7 @@ pub struct Solver<'p> {
     /// 接尾辞のない浮動小数点リテラルの型変数 (決まらなければ f64)
     pub float_lit: Vec<bool>,
     /// Explicit pointee holes, including the hidden type in `Box<impl Trait>`.
-    boxed_holes: Vec<u32>,
+    pub(crate) boxed_holes: Vec<u32>,
     pub scopes: Vec<Vec<(String, u32)>>,
     pub lets: Vec<(usize, u32)>,
     pub ret: u32,
@@ -137,6 +138,10 @@ pub struct Solver<'p> {
     /// expected of the result for the argument's before the closure is looked at, so these take it as they did
     /// (coerces_within)
     pub(crate) told_results: Vec<u32>,
+    /// The type parameters of a call's receiver that its arguments told first (Solver::unify_open_argument)
+    pub(crate) told_params: Vec<Option<u32>>,
+    /// The types of branches, and the type each met, where such a call has the branch's value (Solver::note_told_branch)
+    pub(crate) told_branches: Vec<Option<(u32, u32)>>,
     /// 囲んでいるループ / ラベル付きブロック: (ラベル, 値の型, ブロックか, break があったか)
     pub brk: Vec<(Option<String>, u32, bool, bool)>,
     /// 後で解く関連型 (基になる型の変数, 名前, 結果の変数)
@@ -248,6 +253,8 @@ impl<'p> Solver<'p> {
             deferred_opaque: None,
             written: 0,
             told_results: vec![],
+            told_params: vec![],
+            told_branches: vec![],
             brk: vec![],
             assoc_later: vec![],
             active_projections: vec![],
@@ -838,7 +845,7 @@ impl<'p> Solver<'p> {
     }
 
     fn unify_roots(&mut self, a: u32, b: u32) {
-        if a == b {
+        if a == b || !self.told_params.is_empty() && self.takes_expected(a, b) {
             return;
         }
         match (self.shape[a as usize], self.shape[b as usize]) {
@@ -4392,13 +4399,13 @@ impl<'p> Solver<'p> {
     /// (deref_apart), or a value to be unsized or a closure made a fn pointer, in one direction or the other
     /// (items_coerce)
     fn apart_within(&mut self, x: u32, y: u32) -> bool {
-        self.written == 0 && self.parts_apart(x, y, 0)
+        self.written == 0 && !self.is_told_param(x) && !self.is_told_param(y) && self.parts_apart(x, y, 0)
     }
 
     /// deref_apart and items_coerce in both directions, in one walk of the two types
     fn parts_apart(&mut self, x: u32, y: u32, depth: u32) -> bool {
         let (p, q) = (self.find(x), self.find(y));
-        if p == q || depth > 8 {
+        if p == q || depth > 8 || depth > 0 && (self.is_told_param(p) || self.is_told_param(q)) {
             return false;
         }
         match (self.shape[p as usize], self.shape[q as usize]) {
@@ -4459,17 +4466,12 @@ impl<'p> Solver<'p> {
             }
     }
 
-    /// Whether v is the result of a call that takes the type expected of it (told_results)
-    fn is_told_result(&mut self, v: u32) -> bool {
-        !self.told_results.is_empty() && (0..self.told_results.len()).any(|i| self.find(self.told_results[i]) == v)
-    }
-
     /// Whether two instances of one struct differ in a reference that would have to be dereferenced, `Option<&&str>` and
     /// `Option<&str>`, `(u8, &String)` and `(u8, &str)`: a reference alone coerces so, but one in a type does not. The
     /// value keeps the type it was made with, and the mismatch is the use's
     fn deref_apart(&mut self, p: u32, q: u32, depth: u32) -> bool {
         let (p, q) = (self.find(p), self.find(q));
-        if p == q || depth > 8 {
+        if p == q || depth > 8 || depth > 0 && (self.is_told_param(p) || self.is_told_param(q)) {
             return false;
         }
         match (self.shape[p as usize], self.shape[q as usize]) {
@@ -4497,7 +4499,7 @@ impl<'p> Solver<'p> {
     /// told yet (`Box::new(x) as _`) is the element's type
     pub(super) fn items_coerce(&mut self, item: u32, element: u32, depth: u32) -> bool {
         let (p, q) = (self.find(item), self.find(element));
-        if p == q || depth > 8 {
+        if p == q || depth > 8 || depth > 0 && (self.is_told_param(p) || self.is_told_param(q)) {
             return false;
         }
         let told = self.shape[p as usize].is_some() || self.number(p).is_some();

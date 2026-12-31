@@ -27386,7 +27386,9 @@ impl Program {
                 }
             }
             if name == "Error" {
-                if let Some(error) = self.std_fallible_int_try_error(t, tr, args).or_else(|| self.std_array_try_error(t, tr, args)) {
+                if let Some(error) = self.std_fallible_int_try_error(t, tr, args).or_else(|| self.std_array_try_error(t, tr, args))
+                    .or_else(|| self.std_lossless_try_error(t, tr, args))
+                {
                     return Some(error);
                 }
                 if tr == "TryInto" && let [target] = args {
@@ -27517,7 +27519,8 @@ impl Program {
         self.struct_item.get(id as usize).is_some_and(|&item| item >= self.std_items_from).then_some(Ty::Struct(id))
     }
 
-    /// Standard integer conversions that can fail use `TryFromIntError` in either direction.
+    /// Standard integer conversions that can fail use `TryFromIntError` in either direction, and those of a char its own
+    /// errors.
     fn std_fallible_int_try_error(&self, ty: Ty, tr: &str, args: &[Ty]) -> Option<Ty> {
         let [other] = args else { return None };
         if self.user_traits.contains(tr) {
@@ -27528,10 +27531,8 @@ impl Program {
             "TryInto" => (ty, *other),
             _ => return None,
         };
-        if !source.is_int() || !target.is_int() || prim_from(source, target) {
-            return None;
-        }
-        let &id = self.struct_index.get("TryFromIntError")?;
+        let error = number_try_error(source, target).filter(|&error| error != "Infallible")?;
+        let &id = self.struct_index.get(error)?;
         self.struct_item.get(id as usize).is_some_and(|&item| item >= self.std_items_from).then_some(Ty::Struct(id))
     }
 
@@ -38448,6 +38449,19 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
             Expr::Block(l.clone(), *u, b)
         }
         e => e.clone(),
+    }
+}
+
+/// What std's conversion of the number or the char source into target fails with: `Infallible` by a lossless `From`, None
+/// where std has none
+pub fn number_try_error(source: Ty, target: Ty) -> Option<&'static str> {
+    match (source, target) {
+        _ if prim_from(source, target) => Some("Infallible"),
+        (Ty::U32, Ty::Char) => Some("CharTryFromError"),
+        (Ty::Char, _) => crate::types::char_to_int_error(target),
+        _ if source.is_int() && target.is_int() => Some("TryFromIntError"),
+        (_, Ty::Bool) if source.is_int() && !matches!(source, Ty::Isize | Ty::Usize) => Some("TryFromIntError"),
+        _ => None,
     }
 }
 

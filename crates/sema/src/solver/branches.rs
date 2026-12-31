@@ -51,6 +51,9 @@ impl Solver<'_> {
     /// either order, `&dyn Debug` for a `&u8` and a `&dyn Debug`. What no coercion changes is one type
     pub fn meet(&mut self, met: u32, next: u32, meeting: &mut Meeting) -> u32 {
         let (p, q) = (self.find(met), self.find(next));
+        if p != q && !self.told_params.is_empty() {
+            self.note_told_branch(p, q);
+        }
         if p != q && meeting.apart == Apart::No && let Some(pointers) = self.of_one_kind(p, q) {
             let one = self.one_type(p, q);
             let closures = pointers && self.pointees(p, q).is_some_and(|(x, y)| [x, y].iter().any(|&v| matches!(self.shape[v as usize], Some(Shape::Clo(..)))));

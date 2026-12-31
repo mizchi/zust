@@ -5718,9 +5718,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.insert("__boxed_from_iter");
     }
-    // (`char::try_from(b)`: by a u8's or a u32's code point)
+    // (`char::try_from(b)`, `b.try_into()`: by a u8's or a u32's code point)
     if sc.has("char::try_from") || sc.has("char :: try_from")
-        || need.contains("char") && (sc.has("Self::try_from") || sc.has("Self :: try_from"))
+        || need.contains("char") && (need.contains("try_into") || sc.has("Self::try_from") || sc.has("Self :: try_from"))
     {
         need.extend(["__exr_char_try_from", "__exr_char_from_u32_checked", "__CharCode", "CharTryFromError", "Infallible", "Result"]);
     }
@@ -6495,7 +6495,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
-        need.extend(["TryFromIntError", "TryFromSliceError", "Result", "try_into"]);
+        need.extend(["TryFromIntError", "TryFromSliceError", "Infallible", "Result", "try_into"]);
         // (std's blanket TryFrom of the program's From or Into impl, whose error is Infallible)
         if sc.has("From") || sc.has("Into") {
             need.insert("Infallible");
@@ -7143,6 +7143,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("as_deref") {
         need.extend(["Deref", "deref", "__exr_option_as_deref", "__exr_result_as_deref"]);
+    }
+    if need.contains("as_deref_mut") {
+        need.extend(["Deref", "deref", "DerefMut", "deref_mut", "__exr_option_as_deref_mut", "__exr_result_as_deref_mut"]);
     }
     if need.contains("__pin_from_box") {
         op_impls.push("From");

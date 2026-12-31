@@ -574,6 +574,9 @@ struct Inf<'p> {
     /// `x as *const _` / `x as *mut _`: the pointee's variable and the operand's, for the end of the fn (rustc checks
     /// a cast last: the hole is the operand's pointee only where nothing else has said what it is)
     ptr_casts: Vec<(u32, u32)>,
+    /// The casts to an owning pointer whose pointee is `_` (open_pointer), `Arc::new(f) as Arc<_>`: the pointee, the
+    /// target and the operand, which is the target's type where nothing else tells the pointee (`Arc<dyn Fn(u8)>`)
+    pointer_casts: Vec<(u32, u32, u32)>,
     /// #144: the generic fn whose body this is (or a closure's in it), whose bindings' types gen_vars has
     gen_root: Option<u32>,
     /// the bindings (their variables) whose types the generic body writes with a type parameter of gen_root's, as it
@@ -620,6 +623,8 @@ struct Inf<'p> {
     /// Replay a candidate E0689 with constraints from preceding arguments and aggregate fields.
     ordered_arguments: bool,
     aggregate_expected: Option<(ExpectedSite, u32, Option<Ty>)>,
+    /// What was told before the method call that is inferred (Solver::forget_told)
+    call_told: crate::solver::told::Told,
     /// A Cow and the collection it owns, inferred after the surrounding uses constrain the Cow.
     cow_collects: Vec<(u32, u32, usize)>,
     /// A `Cow::Borrowed(x)` whose x nothing typed yet: (the Cow, x, the variant, the constructor's struct), the
@@ -946,6 +951,7 @@ fn infer_block(
         char_try_into: vec![],
         int_try_into: vec![],
         ptr_casts: vec![],
+        pointer_casts: vec![],
         gen_root,
         gen_vars: vec![],
         param_vars: vec![],
@@ -966,6 +972,7 @@ fn infer_block(
         ambiguous_numeric: None,
         ordered_arguments,
         aggregate_expected: None,
+        call_told: Default::default(),
         cow_collects: vec![],
         cow_borrows: vec![],
         cow_defaults: vec![],
@@ -1189,6 +1196,12 @@ fn infer_block(
     if !s.extends.is_empty() {
         s.retry_extends(Extending::End);
     }
+    for (pointee, target, operand) in std::mem::take(&mut s.pointer_casts) {
+        let pointee = s.find(pointee);
+        if s.shape[pointee as usize].is_none() && !s.int_lit[pointee as usize] && !s.float_lit[pointee as usize] {
+            s.unify(target, operand);
+        }
+    }
     for (pv, xv) in std::mem::take(&mut s.ptr_casts) {
         let p = s.find(pv);
         if s.shape[p as usize].is_some() || s.int_lit[p as usize] || s.float_lit[p as usize] {
@@ -1206,39 +1219,7 @@ fn infer_block(
             _ => break,
         }
     }
-    for (dst, error) in std::mem::take(&mut s.char_try_into) {
-        if let Some(name) = s.resolve(dst).and_then(crate::types::char_to_int_error) {
-            if let Some(&id) = s.prog.struct_index.get(name) {
-                let known = s.known(Ty::Struct(id));
-                s.unify(error, known);
-            }
-        }
-    }
-    for (dst, error, int_error, source) in std::mem::take(&mut s.int_try_into) {
-        let converts = !["From", "Into", "TryFrom", "TryInto"].iter().any(|t| s.prog.user_traits.contains(*t))
-            && s.resolve(source).zip(s.resolve(dst)).is_some_and(|(a, b)| a != b && s.prog.program_converts(a, b));
-        if converts && let Some(&infallible) = s.prog.struct_index.get("Infallible") {
-            let known = s.known(Ty::Struct(infallible));
-            s.unify(error, known);
-            continue;
-        }
-        let own = match s.resolve(dst) {
-            Some(t @ Ty::Struct(sid)) if s.prog.struct_item.get(s.prog.base_of(sid) as usize).is_some_and(|&i| i < s.prog.prelude_from) => {
-                s.prog.assoc_of(t, "Error")
-            }
-            // (into one of std's types by the prelude's impl of std's, `CString::new(t)?.try_into()` into a String:
-            // that impl's error, where one impl converts the two)
-            Some(t @ Ty::Struct(_)) => s.resolve(source).and_then(|src| s.prog.std_try_into_via_try_from(src, t)).map(|(_, _, error)| error),
-            // (into a number or a char by the program's impl for it, `impl TryFrom<Sign> for u8`: that impl's error,
-            // `let r: Result<u8, _> = sign.try_into()`)
-            Some(t) => s.resolve(source)
-                .filter(|src| !(src.is_int() || src.is_float() || matches!(src, Ty::Bool | Ty::Char)))
-                .and_then(|src| s.prog.assoc_of_targs(t, "TryFrom", &[src], "Error")),
-            _ => None,
-        };
-        let known = s.known(own.unwrap_or(Ty::Struct(int_error)));
-        s.unify(error, known);
-    }
+    s.settle_try_into(true);
     s.finish_try_errs();
     if s.deferred_opaque.is_some() {
         s.finish_deferred_opaque(true);
@@ -3000,9 +2981,12 @@ impl Inf<'_> {
         let ret = sig.ret;
         let mut pv: Vec<Option<u32>> = vec![None; sig.generics.len()];
         self.receiver_args(id, recv, &mut pv);
+        let generic = self.user && self.prog.has_param(ret);
         for (a, p) in args.into_iter().zip(params) {
-            let k = self.known_g(p, &mut pv);
-            self.unify_argument(a, k);
+            if !(generic && self.prog.has_param(p) && self.unify_open_argument(a, p, ret, &mut pv)) {
+                let k = self.known_g(p, &mut pv);
+                self.unify_argument(a, k);
+            }
             if let Ty::Param(parameter) = p
                 && {
                     let root = self.find(a) as usize;
@@ -3781,6 +3765,56 @@ impl Inf<'_> {
         choice
     }
 
+    /// What a number's or a char's `try_into()` fails with, once its target is known (int_try_into, char_try_into): as
+    /// rustc reads the conversion's `Error`, before a method is called on it (last: of whatever is still open)
+    fn settle_try_into(&mut self, last: bool) {
+        for (dst, error) in std::mem::take(&mut self.char_try_into) {
+            if !last && !self.known_in_full(dst, 0) {
+                self.char_try_into.push((dst, error));
+                continue;
+            }
+            if let Some(name) = self.resolve(dst).and_then(crate::types::char_to_int_error) {
+                if let Some(&id) = self.prog.struct_index.get(name) {
+                    let known = self.known(Ty::Struct(id));
+                    self.unify(error, known);
+                }
+            }
+        }
+        for (dst, error, int_error, source) in std::mem::take(&mut self.int_try_into) {
+            if !last && !(self.known_in_full(dst, 0) && self.known_in_full(source, 0)) {
+                self.int_try_into.push((dst, error, int_error, source));
+                continue;
+            }
+            let prog = self.prog;
+            let (from, to) = (self.resolve(source), self.resolve(dst));
+            let converts = !["From", "Into", "TryFrom", "TryInto"].iter().any(|t| prog.user_traits.contains(*t))
+                && from.zip(to).is_some_and(|(a, b)| a != b && prog.program_converts(a, b));
+            if converts && let Some(&infallible) = prog.struct_index.get("Infallible") {
+                let known = self.known(Ty::Struct(infallible));
+                self.unify(error, known);
+                continue;
+            }
+            let number = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
+            let own = match to {
+                Some(t @ Ty::Struct(sid)) if prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&i| i < prog.prelude_from) => {
+                    prog.assoc_of(t, "Error")
+                }
+                // (into one of std's types by the prelude's impl of std's, `CString::new(t)?.try_into()` into a String:
+                // that impl's error, where one impl converts the two)
+                Some(t @ Ty::Struct(_)) => from.and_then(|src| prog.std_try_into_via_try_from(src, t)).map(|(_, _, error)| error),
+                // (a number's into another, or a code point into a char)
+                Some(t) if from.is_some_and(number) => from.and_then(|src| crate::program::number_try_error(src, t))
+                    .and_then(|name| prog.struct_index.get(name)).map(|&error| Ty::Struct(error)),
+                // (into a number or a char by the program's impl for it, `impl TryFrom<Sign> for u8`: that impl's error,
+                // `let r: Result<u8, _> = sign.try_into()`)
+                Some(t) => from.and_then(|src| prog.assoc_of_targs(t, "TryFrom", &[src], "Error")),
+                _ => None,
+            };
+            let known = self.known(own.unwrap_or(Ty::Struct(int_error)));
+            self.unify(error, known);
+        }
+    }
+
     /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
     fn finish_box_try_into(&mut self) {
         for (t, el) in std::mem::take(&mut self.box_try_into) {
@@ -4244,7 +4278,9 @@ impl Inf<'_> {
         self.scopes.push(vec![]);
         let mut res = None;
         let n = b.stmts.len();
+        let told = self.told();
         for (i, st) in b.stmts.iter().enumerate() {
+            self.forget_told(told);
             // (the operators of a sum whose S an earlier statement gave, before the uses of their results)
             if !self.sum_ops.is_empty() {
                 self.link_sum_ops(false);
@@ -5362,6 +5398,10 @@ impl Inf<'_> {
     /// Apply each known parameter before looking at the next argument. The normal inference
     /// path can unify them together; this ordering matters for the point of numeric lookup.
     fn argument_vars(&mut self, args: &[Expr], callee: Option<u32>, recv: Option<u32>, generics: &[GArg], callable: Option<u32>, expected: Option<u32>) -> Vec<u32> {
+        if recv.is_some() {
+            let since = self.call_told;
+            self.forget_told(since);
+        }
         if !self.ordered_arguments || args.is_empty() {
             return args.iter().map(|a| self.expr(a)).collect();
         }
@@ -7364,7 +7404,10 @@ impl Inf<'_> {
                     }
                 }
                 if !(matches!(name.as_str(), "sum" | "product") && tf.is_empty() && args.is_empty() && self.user && sp.at.line != 0) {
+                    let now = self.told();
+                    let outer = std::mem::replace(&mut self.call_told, now);
                     let result = self.method_call(recv, name, tf, args, sp.at);
+                    self.call_told = outer;
                     if args.len() > 1 {
                         self.note_told_result(args, result);
                     }
@@ -7416,6 +7459,10 @@ impl Inf<'_> {
                 }
                 match self.parse_ty(t) {
                     Some(t) => {
+                        if let Some((target, pointee)) = self.open_pointer(t) {
+                            self.pointer_casts.push((pointee, target, xv));
+                            return target;
+                        }
                         if matches!(t, Ty::Struct(_)) && self.prog.has_param(t) && params_are_holes(self.prog, t) {
                             let target = self.known(t);
                             self.unify(xv, target);
@@ -7482,6 +7529,33 @@ impl Inf<'_> {
                 }
             }
             _ => self.var(),
+        }
+    }
+
+    /// A type for `Box<_>`, `Rc<_>`, `Arc<_>` or a Pin of one, the target of a cast, and its pointee: that is open, as rustc
+    /// checks casts last, and the operand is coerced to what the uses tell. None for any other type
+    fn open_pointer(&mut self, t: Ty) -> Option<(u32, u32)> {
+        match t {
+            Ty::Box(Ty::Param(crate::program::HOLE)) => {
+                let pointee = self.var();
+                self.boxed_holes.push(pointee);
+                Some((self.with(Shape::Bx(pointee)), pointee))
+            }
+            Ty::Struct(sid) => {
+                let prog = self.prog;
+                let [inner] = prog.structs[sid as usize].args.as_slice() else { return None };
+                let base = prog.base_of(sid);
+                let (inner, pointee) = if prog.is_prelude_pin(sid) {
+                    self.open_pointer(*inner)?
+                } else if *inner == Ty::Param(crate::program::HOLE) && prog.is_prelude_rc(base) {
+                    let pointee = self.var();
+                    (pointee, pointee)
+                } else {
+                    return None;
+                };
+                Some((self.adt(base, vec![inner]), pointee))
+            }
+            _ => None,
         }
     }
 
@@ -9021,6 +9095,29 @@ impl Inf<'_> {
                 self.unify(a, s);
             }
             return self.ty_var(u);
+        }
+        // (`TryInto::<U>::try_into(x)` / `<S as TryInto<U>>::try_into(x)`: `x.try_into()` into U (image-webp's
+        // `chunks_exact(4).map(|c| TryInto::<[u8; 4]>::try_into(c).unwrap())`))
+        if let (Expr::Path(q, p), [x]) = (f, args)
+            && let [prefix @ .., tr, m] = p.segs.as_slice()
+            && tr.name == "TryInto" && m.name == "try_into" && m.args.is_empty()
+            && crate::program::std_convert_prefix(prefix)
+            && let [crate::parse::GArg::Ty(u)] = tr.args.as_slice()
+            && !self.prog.user_traits.contains("TryInto")
+            && let Some(&result) = self.prog.struct_index.get("Result")
+        {
+            let a = self.expr(x);
+            if let Some(q) = q.as_deref() {
+                let s = self.ty_var(q);
+                self.unify(a, s);
+            }
+            self.pre_recv = Some((x as *const Expr as usize, a));
+            let r = self.method_call(x, "try_into", &vec![], &[], Default::default());
+            self.pre_recv = None;
+            let (target, error) = (self.ty_var(u), self.var());
+            let want = self.adt(result, vec![target, error]);
+            self.unify(r, want);
+            return r;
         }
         // (`Into::into(x)`, also the closure a path value `Into::into` is made (`map_err(Into::into)`), of an x whose
         // type a where clause bounds with one `Into<X>`: X, as for `x.into()`; for an x not known yet, at the end of the
@@ -11461,6 +11558,24 @@ impl Inf<'_> {
         element
     }
 
+    /// The type of `v.as_deref()` / `v.as_deref_mut()` (mutable) of an `Option` or a `Result` (v, of the prelude's struct
+    /// base) whose value's type is the program's and has a `Deref`. None for any other
+    fn own_as_deref(&mut self, v: u32, base: u32, mutable: bool) -> Option<u32> {
+        let mut parts = self.adt_view(v, base);
+        let root = self.find(*parts.first()?);
+        let own = match self.shape[root as usize]? {
+            Shape::Known(Ty::Struct(sid)) => sid,
+            Shape::Adt(own, ..) => own,
+            _ => return None,
+        };
+        if self.prog.is_prelude_struct(self.prog.base_of(own)) || !self.prog.has_deref(own) {
+            return None;
+        }
+        parts[0] = self.deref_var(root);
+        let parts = parts.into_iter().map(|part| self.with(Shape::Ref(mutable, part))).collect();
+        Some(self.adt(base, parts))
+    }
+
     /// The target of std's `deref` / `deref_mut` (mutable) that a call on receiver v takes, typeck's std_deref_call: of a
     /// `&X` / `&mut X`, X's own when X is a reference, a Box or a String, else the reference's (X); of a Box<T> or a
     /// String, theirs. None where the receiver is not known that far, or another method is the one taken (a type with a
@@ -11551,6 +11666,9 @@ impl Inf<'_> {
 
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], at: crate::parse::Pos) -> u32 {
         let _place = self.call_place(at);
+        if !self.int_try_into.is_empty() || !self.char_try_into.is_empty() {
+            self.settle_try_into(false);
+        }
         // (a callback of std's Option or Result, `x.and_then(|b| b.checked_mul(&p))` of `x: Option<T>`: its input is
         //  the receiver's T as written, so a method of T's bounds is the bound's, not the instance's inherent one; before
         //  the receiver's type is known, `T::try_from(b).ok().and_then(..)`)
@@ -11663,12 +11781,23 @@ impl Inf<'_> {
             }
             self.pre_recv = Some((recv as *const Expr as usize, rv));
         }
-        if n == "try_into" && tf.is_empty() && args.is_empty()
-            && named.as_deref().is_none_or(|name| name == "TryInto")
-            && let Some(result) = self.try_into_bound_result(recv)
-        {
-            self.expr(recv);
-            return self.known(result);
+        if n == "try_into" && tf.is_empty() && args.is_empty() && named.as_deref().is_none_or(|name| name == "TryInto") {
+            if let Some(Ty::Param(parameter)) = self.gen_ty(recv, 0) && let Some(result) = self.try_into_bound_result(parameter as usize) {
+                self.expr(recv);
+                return self.known(result);
+            }
+            // (in the body's own check, a value whose type inference knows to be the parameter's, a closure's
+            // `|value| value.try_into()` (wiremock's `V: TryInto<HeaderValue>`))
+            if self.rigid_calls.is_some() {
+                let value = self.expr(recv);
+                if let Some(t) = self.resolve(value).filter(|&t| self.prog.is_placeholder_ty(t))
+                    && let Some(parameter) = self.env.params.iter().position(|&(_, p)| p == t)
+                    && let Some(result) = self.try_into_bound_result(parameter)
+                {
+                    return self.known(result);
+                }
+                self.pre_recv = Some((recv as *const Expr as usize, value));
+            }
         }
         // (`b.deref()` of a Box, `r.deref()` of a `&i32`, `s.deref()` of a String: std's impls, a reference to the target,
         // as typeck's std_deref_call lowers them)
@@ -12064,7 +12193,7 @@ impl Inf<'_> {
 
     /// The written conversion bound determines the result before primitive method inference.
     #[cold]
-    fn try_into_bound_result(&self, receiver: &Expr) -> Option<Ty> {
+    fn try_into_bound_result(&self, parameter: usize) -> Option<Ty> {
         use crate::types::TySyn;
 
         let prog = self.prog;
@@ -12073,9 +12202,8 @@ impl Inf<'_> {
         {
             return None;
         }
-        let Ty::Param(parameter) = self.gen_ty(receiver, 0)? else { return None };
         let sig = prog.sigs.get(self.gen_root? as usize)?;
-        let (name, bounds) = sig.generics.get(parameter as usize)?;
+        let (name, bounds) = sig.generics.get(parameter)?;
         let mut target = None;
         for (trait_name, arguments) in bounds.iter().filter_map(|bound| crate::ast_summary::bound_args(bound)) {
             if trait_name.rsplit("::").next() != Some("TryInto") {
@@ -13831,6 +13959,15 @@ impl Inf<'_> {
                 let elem = self.known(*element);
                 return self.seq_method(recv, rv, elem, n, tf, args);
             }
+        }
+        // (`o.as_deref()` of an `Option` or a `Result` whose value derefs by an impl of the program's, `Option<K<T>>`:
+        // what that gives. The prelude's overloads are for std's pointers, and the lowering takes `__exr_option_as_deref`)
+        if matches!(n, "as_deref" | "as_deref_mut") && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
+            && let Some(base) = sid.map(|sid| prog.base_of(sid)).filter(|&base| prog.is_prelude_struct(base))
+            && matches!(prog.structs[base as usize].name.as_str(), "Option" | "Result")
+            && let Some(result) = self.own_as_deref(rv, base, n == "as_deref_mut")
+        {
+            return result;
         }
         // (and `split_first` / `split_last` of a Vec, the prelude's `__exr_slice_<n>`: `Option<(&T, &[T])>` of its T,
         // bindgen's `input_headers.split_last()` of a `Vec<Box<str>>`, whose `header.clone().into()` is a String)
@@ -15737,7 +15874,8 @@ impl Inf<'_> {
                     // std's blanket TryFrom of an Into)
                     let root = self.find(rv);
                     let adt = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Struct(_)) | Shape::Adt(..)));
-                    if own_impl || adt {
+                    // (and a number's own depends on the target: `Infallible` into a wider one)
+                    if own_impl || adt || prog.struct_index.contains_key("Infallible") {
                         let e = self.var();
                         self.int_try_into.push((t, e, eb, rv));
                         return self.adt(rb, vec![t, e]);

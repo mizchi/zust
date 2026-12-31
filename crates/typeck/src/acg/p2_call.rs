@@ -3857,20 +3857,21 @@ impl Cx<'_> {
             let call = self.keep_expr(Expr::Call(Box::new(callee), vec![(**recv).clone(), prefix.clone()]));
             return self.expr(call, expected);
         }
-        if method == "as_deref" && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()
+        if matches!(method.as_str(), "as_deref" | "as_deref_mut") && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()
             && let Some(receiver_ty) = self.peek(recv)
             && let Ty::Struct(container) = self.strip_refs(receiver_ty)
+            && let mutable = method == "as_deref_mut"
             && let Some(helper) = (match self.std_struct_name(container) {
-                "Option" => Some("__exr_option_as_deref"),
-                "Result" => Some("__exr_result_as_deref"),
+                "Option" => Some(if mutable { "__exr_option_as_deref_mut" } else { "__exr_option_as_deref" }),
+                "Result" => Some(if mutable { "__exr_result_as_deref_mut" } else { "__exr_result_as_deref" }),
                 _ => None,
             })
             && let [Ty::Struct(payload), ..] = self.prog.structs[container as usize].args.as_slice()
-            && self.prog.implements(Ty::Struct(*payload), "Deref")
+            && self.prog.implements(Ty::Struct(*payload), if mutable { "DerefMut" } else { "Deref" })
             && self.prog.self_method_of(container, method).is_none_or(|id| !self.self_fits(id, Ty::Struct(container)))
             && self.prog.index.contains_key(helper)
         {
-            let arg = if matches!(receiver_ty, Ty::Ref(..)) { (**recv).clone() } else { Expr::Ref(false, recv.clone()) };
+            let arg = if matches!(receiver_ty, Ty::Ref(..)) { (**recv).clone() } else { Expr::Ref(mutable, recv.clone()) };
             let call = self.keep_expr(Expr::Call(Box::new(path_expr(helper)), vec![arg]));
             return self.expr(call, expected);
         }
@@ -18619,13 +18620,13 @@ impl Cx<'_> {
                 } else {
                     self.prog.match_ty(sig0.ret, hint, &mut by_ret);
                 }
-                for (i, x) in by_ret.into_iter().enumerate() {
+                for (i, x) in by_ret.iter().copied().enumerate() {
                     // (nor a struct with an unsized tail: `Rc::new(W { .. })` where an `Rc<W<dyn Tr>>` is wanted is an
                     // `Rc<W<A>>`, coerced after)
                     let unsized_ok = |t: Ty| !(matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) || t.is_dst_struct()) || self.prog.fn_maybe_unsized.get(&id).is_some_and(|v| v.contains(&i));
                     if let (None, Some(t)) = (sol[i], x) {
                         if unsized_ok(t) {
-                            sol[i] = Some(self.closures_own_result(&sig0, skip, args, i, t, &sol).unwrap_or(t));
+                            sol[i] = Some(self.closures_own_result(&sig0, skip, args, i, t, &sol, &by_ret).unwrap_or(t));
                         }
                     }
                 }
@@ -18697,6 +18698,9 @@ impl Cx<'_> {
                 _ => known_pointer(),
             };
             if let Some(ft) = ft {
+                if let (Some(hint), Expr::Closure(..)) = (result_hint, borrowck::value_tail(a)) {
+                    self.told_by_result(sig0.ret, hint, pt, ft, &mut sol);
+                }
                 self.prog.match_ty(pt, ft, &mut sol);
                 if let Some(hs) = &mut arg_sol {
                     self.prog.match_ty(pt, ft, hs);
@@ -19747,7 +19751,16 @@ impl Cx<'_> {
                     // (`need(async |x| x)` for `F: AsyncFn(u8) -> u8`: the bound's inputs, its result the future's)
                     self.closure_hint = Some((params.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect(), None));
                     self.closure_async_hint = true;
+                } else if let Some((params, result)) = result_hint.and_then(|expected| self.object_closure_hint(&sig0, pt, expected))
+                    && params.len() == inputs.len()
+                {
+                    self.closure_hint = Some((params, Some(result)));
                 }
+            } else if let (Expr::Block(..), Expr::Closure(_, inputs, ..)) = (strip_paren(a), borrowck::value_tail(a))
+                && let Some((params, result)) = result_hint.and_then(|expected| self.object_closure_hint(&sig0, pt, expected))
+                && params.len() == inputs.len()
+            {
+                self.tail_hint = Some((borrowck::value_tail(a) as *const Expr as usize, params, result));
             }
             let ref_self = hold_ref_self && i == 0;
             let block_reference = if self.bk_on() && !ref_self && matches!(pt, Ty::Ref(false, _))
@@ -26109,11 +26122,48 @@ impl Cx<'_> {
         }
     }
 
+    /// The type parameters of a fn pointer (formal) that a closure (given, as inferred) is an argument for, from what is
+    /// expected of the call's result (ret, expected), where the closure's result would be coerced to it: the pointer's
+    /// result is what is expected of the closure's body, `let x: Option<Box<dyn Tr>> = call(|| Some(Box::new(S)))` for a
+    /// `fn call<T>(f: fn() -> T) -> T`
+    fn told_by_result(&self, ret: Ty, expected: Ty, formal: Ty, given: Ty, sol: &mut [Option<Ty>]) {
+        let (Ty::Fn(pointer), true) = (formal, self.user_code) else { return };
+        if self.prog.has_param(expected) || has_hole(self.prog, expected) || !self.prog.has_param(pointer.ret) {
+            return;
+        }
+        let (mut told, mut own) = (sol.to_vec(), sol.to_vec());
+        if !self.prog.match_ty(ret, expected, &mut told) || !self.prog.match_ty(formal, given, &mut own) {
+            return;
+        }
+        for (i, slot) in sol.iter_mut().enumerate() {
+            if let (None, Some(told), Some(own)) = (*slot, told[i], own[i])
+                && self.prog.names_param(pointer.ret, i as u8)
+                && !matches!(told, Ty::Dyn(_) | Ty::Str | Ty::Slice(_))
+                && would_coerce(self.prog, own, told, 0)
+            {
+                *slot = Some(told);
+            }
+        }
+    }
+
+    /// The signature of a closure given for a type parameter (formal) that is a trait object of a Fn trait in what is
+    /// expected of the call's result, `let f: Rc<dyn Fn(u8) -> Box<dyn Debug>> = Rc::new(|x| Box::new(x))`:
+    /// rustc takes it from the object, and the closure's body is coerced to its result
+    fn object_closure_hint(&self, sig: &FnSig, formal: Ty, expected: Ty) -> Option<(Vec<Ty>, Ty)> {
+        let (Ty::Param(i), Ty::Struct(_)) = (formal, sig.ret) else { return None };
+        let mut told = vec![None; sig.generics.len()];
+        if !self.user_code || !self.prog.match_ty(sig.ret, expected, &mut told) {
+            return None;
+        }
+        let Some(Ty::Dyn(object)) = told[i as usize] else { return None };
+        self.dyn_fn_sig(object).ok().filter(|(params, result)| !params.iter().chain([result]).any(|&t| self.prog.has_param(t) || has_hole(self.prog, t)))
+    }
+
     /// The type of the type parameter i that a closure's result gives, `Box<u8>` of `Some(1u8).map(|x| Box::new(x))`,
     /// where t, what is expected of the call's result, would have it `Box<dyn Debug>`: rustc knows the parameter by the
     /// closure's body, whose value is not coerced to it, and nothing within the result is after. None where another
     /// argument is of the parameter's type, which then takes the expected type and gives it to the closure
-    fn closures_own_result(&self, sig: &FnSig, skip: usize, args: &[&Expr], i: usize, t: Ty, sol: &[Option<Ty>]) -> Option<Ty> {
+    fn closures_own_result(&self, sig: &FnSig, skip: usize, args: &[&Expr], i: usize, t: Ty, sol: &[Option<Ty>], by_ret: &[Option<Ty>]) -> Option<Ty> {
         if !self.user_code || !args.iter().any(|a| matches!(borrowck::value_tail(a), Expr::Closure(..))) || !holds_pointer(self.prog, t, 0) {
             return None;
         }
@@ -26139,6 +26189,11 @@ impl Cx<'_> {
                 let Ok(result) = self.prog.resolve_bound_of(&result, sig, &names) else { continue };
                 if !self.prog.names_param(result, i as u8) {
                     continue;
+                }
+                // (a closure that is to be a fn pointer, `LazyLock::new(|| Some(Box::new(1)))` as a `LazyLock<T>`, whose
+                // `F = fn() -> T`: the pointer's result is expected of its body)
+                if matches!(by_ret.get(f as usize), Some(Some(Ty::Fn(_)))) {
+                    return None;
                 }
                 let gives = self.peek(closure).filter(|&r| r != Ty::Never && !self.prog.has_param(r) && !has_hole(self.prog, r))?;
                 let mut solved = sol.to_vec();

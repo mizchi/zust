@@ -2925,7 +2925,7 @@ impl Cx<'_> {
                 let hint = own_hint;
                 let rt = self.lets.get(&(mc as *const Expr as usize)).copied().or_else(|| {
                     let dst = hint?;
-                    self.result_of(dst, if t == Ty::Char { crate::types::char_to_int_error(dst)? } else { "TryFromIntError" })
+                    self.result_of(dst, crate::program::number_try_error(t, dst)?).or_else(|| self.result_of(dst, "TryFromIntError"))
                 }).or_else(|| {
                     // (our own syntax tree has no pos_key records, so use peek)
                     if self.in_fmt_args > 0 {
@@ -2940,10 +2940,28 @@ impl Cx<'_> {
                 let Some(&dt) = self.prog.structs[rs as usize].args.first() else {
                     return err(SP, "cannot infer the target type of `try_into`");
                 };
-                if !dt.is_int() {
+                // (`n.try_into()` of an `n: &u32`: std converts the number alone)
+                if let Expr::MethodCall(recv, ..) = mc && self.user_code && let Some(given @ Ty::Ref(..)) = self.peek(recv) {
+                    return err(SP, format!("the trait bound `{}: TryFrom<{}>` is not satisfied {}", self.prog.tn(dt), crate::traits::display_ty(self.prog, given), crate::traits::SOLVED_NO));
+                }
+                // (a code point into a char, as `char::try_from(n)`)
+                if dt == Ty::Char && matches!(t, Ty::U8 | Ty::U32) && self.prog.index.contains_key("__exr_char_try_from") {
+                    return self.call_named("__exr_char_try_from", vec![t], &[(a, t)], SP).map(Some);
+                }
+                // (`fn f(n: u32) -> Result<u64, TryFromIntError> { n.try_into() }`: a lossless one's error is Infallible)
+                if self.user_code && let [_, Ty::Struct(given)] = self.prog.structs[rs as usize].args[..]
+                    && let Some(name) = crate::program::number_try_error(t, dt)
+                    && let Some(&error) = self.prog.struct_index.get(name).filter(|&&error| error != given && self.prog.is_prelude_struct(error))
+                {
+                    return err(SP, format!("type mismatch resolving `<{} as TryFrom<{}>>::Error == {}`: expected `{}` {}", self.prog.tn(dt), self.prog.tn(t),
+                        self.prog.tn(Ty::Struct(given)), self.prog.tn(Ty::Struct(error)), crate::traits::SOLVED_NO.replace("E0277", "E0271")));
+                }
+                // (0 and 1 are a bool's; and a bool or a char is one of its own type)
+                let to_bool = dt == Ty::Bool && crate::program::number_try_error(t, dt).is_some();
+                if !dt.is_int() && !to_bool && dt != t {
                     return err(SP, "`try_into` is only supported between integer types");
                 }
-                let rs = if t == Ty::Char {
+                let rs = if t == Ty::Char && dt != t {
                     let Some(error) = crate::types::char_to_int_error(dt) else {
                         return err(SP, format!("cannot convert `char` to `{}` with `try_into`", self.prog.tn(dt)));
                     };
@@ -2963,7 +2981,9 @@ impl Cx<'_> {
                     self.b.ins().uextend(types::I128, a)
                 };
                 let z = self.int_const(Ty::I128, 0);
-                let lo_ok = if s && !dt.signed() {
+                let lo_ok = if dt == t {
+                    self.b.ins().iconst(types::I8, 1)
+                } else if s && !dt.signed() {
                     self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, w, z)
                 } else if s {
                     let lo = self.int_const(Ty::I128, self.prog.prim_assoc_const(dt, "MIN").unwrap());
@@ -2971,10 +2991,10 @@ impl Cx<'_> {
                 } else {
                     self.b.ins().iconst(types::I8, 1)
                 };
-                let hi_ok = if dt == Ty::U128 {
+                let hi_ok = if dt == Ty::U128 || dt == t {
                     self.b.ins().iconst(types::I8, 1)
                 } else {
-                    let hi = self.int_const(Ty::I128, self.prog.prim_assoc_const(dt, "MAX").unwrap());
+                    let hi = self.int_const(Ty::I128, if to_bool { 1 } else { self.prog.prim_assoc_const(dt, "MAX").unwrap() });
                     if t == Ty::U128 {
                         self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, w, hi)
                     } else {
