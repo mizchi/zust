@@ -11766,6 +11766,15 @@ impl Cx<'_> {
         })
     }
 
+    /// Whether the program has an `impl TryInto<target> for source`
+    fn own_try_into(&self, source: Ty, target: Ty) -> bool {
+        self.prog.impl_targs.get("TryInto").into_iter().flatten().any(|&(st, ref arguments, generics)| {
+            let mut solved = vec![None; generics];
+            self.prog.match_ty_exact(st, source, &mut solved)
+                && arguments.first().is_some_and(|&to| self.prog.match_ty_exact(to, target, &mut solved))
+        })
+    }
+
     /// `x.try_into()` into target, by std's blanket TryFrom of the program's `impl From<X> for target`: a
     /// `Result<target, Infallible>`
     fn try_into_by_user_from(&mut self, x: &Expr, target: Ty) -> Option<R<V>> {
@@ -12572,9 +12581,11 @@ impl Cx<'_> {
             && !self.prog.tdb.user.contains("TryInto")
             && let [GArg::Ty(target)] = trait_seg.args.as_slice()
             && owner.as_deref().is_none_or(|ty| self.parse_ty(ty).is_ok_and(|ty| self.peek(arg) == Some(ty)))
+            // (not with an impl of the program's, `impl TryInto<char> for Local`, which is called as written)
+            && let to = self.parse_ty(target)?
+            && !self.peek(arg).is_some_and(|t| self.own_try_into(t, to))
         {
             let result = self.peek(c).filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
-            let to = self.parse_ty(target)?;
             if let Some(result) = result && !matches!(to, Ty::Array(..) | Ty::Ref(..) | Ty::Char) {
                 let call = self.keep_expr(mcall(arg.clone(), "try_into", vec![]));
                 self.explicit_traits.insert(call as *const Expr as usize, "TryInto".to_string());

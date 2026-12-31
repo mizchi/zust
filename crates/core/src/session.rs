@@ -32812,25 +32812,75 @@ fn drop_items_without_a_type(src: &str, d: &mut Vec<Diagnostic>) {
         Some(row.as_ptr().addr() - src.as_ptr().addr() + at)
     };
     let operators: Vec<usize> = d.iter().filter(|x| of_operator(&x.msg)).filter_map(offset).collect();
+    let text = src.as_bytes();
+    let tokens = crate::lexer::tokenize_shared(text);
     d.retain(|x| {
         if !of_items(&x.msg) {
             return true;
         }
         let Some(end) = offset(x) else { return true };
         // (the receiver: back to what opens around it or to the end of the statement before)
-        let (mut start, mut depth) = (end, 0usize);
-        for (i, c) in src.as_bytes()[..end].iter().enumerate().rev() {
-            match c {
-                b')' | b']' | b'}' => depth += 1,
-                b'(' | b'[' | b'{' if depth == 0 => break,
-                b'(' | b'[' | b'{' => depth -= 1,
-                b';' if depth == 0 => break,
-                _ => {}
-            }
-            start = i;
-        }
-        !operators.iter().any(|at| (start..end).contains(at))
+        let until = tokens.partition_point(|t| t.1 < end);
+        let start = level_edge(text, &tokens[..until], true).map_or(0, |k| tokens[k].2);
+        !operators.iter().any(|&at| (start..end).contains(&at) && gives_items(text, &tokens[..until], at))
     });
+}
+
+/// The first token, from the last one back or from the first one on, that opens or closes what is around them, or ends
+/// a statement among them
+fn level_edge(text: &[u8], tokens: &[(u8, usize, usize)], back: bool) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut edge = |k: &usize| {
+        let (1, at, _) = tokens[*k] else { return false };
+        match text[at] {
+            b';' => return depth == 0,
+            b'(' | b'[' | b'{' if back => {}
+            b')' | b']' | b'}' if !back => {}
+            b'(' | b'[' | b'{' | b')' | b']' | b'}' => {
+                depth += 1;
+                return false;
+            }
+            _ => return false,
+        }
+        depth = match depth.checked_sub(1) {
+            Some(depth) => depth,
+            None => return true,
+        };
+        false
+    };
+    if back { (0..tokens.len()).rev().find(|k| edge(k)) } else { (0..tokens.len()).find(|k| edge(k)) }
+}
+
+/// Whether the result of the operator at an offset among the tokens may be what the closure around it returns: not in a
+/// statement before the closure's last that gives it no name, nor where the closure's result is written
+fn gives_items(text: &[u8], tokens: &[(u8, usize, usize)], at: usize) -> bool {
+    let at = tokens.partition_point(|t| t.1 < at);
+    let (mut from, mut to) = (at, at);
+    let opens = |k: usize| text[tokens[k].1] != b';';
+    let word = |k: usize| tokens.get(k).map(|t| &text[t.1..t.2]);
+    loop {
+        // (on to what closes around it, and back to what opens it: over the statements after it, and those before)
+        loop {
+            let Some(edge) = level_edge(text, &tokens[to..], false) else { return true };
+            to += edge + 1;
+            if opens(to - 1) {
+                break;
+            }
+            let first = level_edge(text, &tokens[..from], true).map_or(0, |k| k + 1);
+            if from == at && (word(first) != Some(b"let") || word(first + 1) == Some(b"_")) {
+                return false;
+            }
+        }
+        while let Some(edge) = level_edge(text, &tokens[..from], true) {
+            from = edge;
+            if opens(from) {
+                break;
+            }
+        }
+        if let [.., (1, dash, _), (1, arrow, _), (0, ..)] = tokens[..from] && text[dash] == b'-' && text[arrow] == b'>' {
+            return false;
+        }
+    }
 }
 
 // Ref and Array point at their first operand. Use the opening token

@@ -43,7 +43,9 @@ pub const ANY_APART: usize = 3;
 pub fn pointer_made_of(e: &Expr) -> Option<&Expr> {
     let Expr::Call(f, args) = crate::program::strip_parens(e) else { return None };
     match (crate::program::strip_parens(f), args.as_slice()) {
-        (Expr::Path(None, path), [arg]) if path.segs.len() == 2 && matches!(path.segs[1].name.as_str(), "new" | "pin") => Some(arg),
+        (Expr::Path(None, path), [arg]) if let [pointer, make] = path.segs.as_slice() => {
+            (matches!(pointer.name.as_str(), "Box" | "Rc" | "Arc" | "Pin") && matches!(make.name.as_str(), "new" | "pin")).then_some(arg)
+        }
         _ => None,
     }
 }
@@ -1622,13 +1624,20 @@ impl Inf<'_> {
     /// not to
     fn meet_element(&mut self, element: &Expr, first: u32, met: u32, next: u32, meeting: &mut Meeting) -> u32 {
         let result = self.meet(met, next, meeting);
-        if meeting.coerced && self.user && pointer_made_of(element).is_some() && (self.no_record == 0 || self.pos_record > 0)
+        if meeting.coerced && self.user && self.is_std_pointer_made(element) && (self.no_record == 0 || self.pos_record > 0)
             && let Some(hint) = self.hint_apart(first, next)
         {
             self.lets.push((apart_key(element), hint));
             self.lets.push((ANY_APART, hint));
         }
         result
+    }
+
+    /// Whether element is a `Box::new(x)`, an `Rc::new(x)` or a `Box::pin(x)` of std's
+    fn is_std_pointer_made(&self, element: &Expr) -> bool {
+        pointer_made_of(element).is_some()
+            && matches!(crate::program::strip_parens(element), Expr::Call(f, _) if matches!(crate::program::strip_parens(f), Expr::Path(_, path)
+                if self.prog.struct_index.get(path.segs[0].name.as_str()).is_none_or(|&base| self.prog.is_prelude_struct(base))))
     }
 
     /// Solver::meet of a branch's type, noting where it has no common one with those before it

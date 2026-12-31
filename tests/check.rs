@@ -30157,3 +30157,47 @@ fn conversions_of_numbers_and_their_errors() {
         assert!(right, "{body} {errors:?}");
     }
 }
+
+/// An element made by a fn named like the constructors of std's pointers, two references many steps apart, and a
+/// program's `impl TryInto<char>` called by its path
+#[test]
+fn constructors_references_and_conversions_of_the_programs_own() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::fmt::Debug;\n\
+                 struct Maker; impl Maker { fn new(_: ()) -> &'static str { \"x\" } fn pin(_: u8) -> Box<dyn Debug> { Box::new(1) } }\n\
+                 struct Local; impl TryInto<char> for Local { type Error = (); fn try_into(self) -> Result<char, ()> { Ok('L') } }\n\
+                 struct Q; impl TryInto<char> for &Q { type Error = u8; fn try_into(self) -> Result<char, u8> { Err(4) } }\n\
+                 fn main() {}\n";
+    for (body, wrong) in [
+        ("fn f(s: String) { let a = [&s, Maker::new(())]; let b = [Box::new(\"a\"), Maker::pin(3)]; }", ""),
+        ("fn f() { let b: Box<dyn Debug> = Box::new(1u8); let a = [Box::new(\"a\"), b, Box::new(1u8)]; }", "expected `&str`, found `u8`"),
+        ("fn f(c: bool, x: u8) -> u8 { let y = &&&&&&&&&&&&x; let z = if c { &x } else { y }; let w = if c { y } else { &&&&&&&&&&&&x }; *z }", ""),
+        ("fn f(c: bool, x: u16) { let y = &&&&&&&&&&&&x; let z = if c { &1u8 } else { y }; }", "found `&&&&&&&&&&&&u16`"),
+        ("fn f() -> Result<char, ()> { <Local as TryInto<char>>::try_into(Local) } fn g() -> bool { TryInto::<char>::try_into(&Q).is_err() }", ""),
+    ] {
+        let errors = check(&format!("{table}{body}\n"));
+        let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 7 && errors[0].msg.contains(wrong) };
+        assert!(right, "{body} {errors:?}");
+    }
+}
+
+/// The items of a closure whose operator is wrong have no type, which is no second error; those of one that returns
+/// something else have
+#[test]
+fn items_beside_a_wrong_operator() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#[derive(Clone, Copy)] struct N;\nfn main() {}\n";
+    for (body, errors) in [
+        ("fn f() -> Vec<u8> { [1].iter().map(|x| N * N).collect() }", 1),
+        ("fn f() -> Vec<u8> { [\")\"].iter().map(|x| /* ) ; */ { let y = N * N; y }).collect() }", 1),
+        ("fn f() -> Vec<u8> { [1].iter().map(|x| { if true { N * N } else { N * N } }).collect() }", 1),
+        ("fn f() -> u8 { [1].iter().map(|x| (N * N, 1)).sum() }", 1),
+        ("fn f() -> Vec<u8> { [1].iter().map(|x| { N * N; 'a' }).collect() }", 2),
+        ("fn f() -> Vec<u8> { [1].iter().map(|x| -> char { let y = N * N; 'a' }).collect() }", 2),
+        ("fn g() { N * N; } fn f() -> Vec<u8> { [\")\"].into_iter().collect() }", 2),
+    ] {
+        let found = check(&format!("{table}{body}\n"));
+        assert!(found.len() == errors, "{body} {found:?}");
+    }
+}

@@ -203,7 +203,8 @@ impl Solver<'_> {
             return true;
         }
         let Some((wanted, mut value, target)) = references else { return false };
-        for _ in 0..8 {
+        // (rustc's recursion limit is 128)
+        for _ in 0..128 {
             if self.one_type(value, target) {
                 self.unify(value, target);
                 return true;
