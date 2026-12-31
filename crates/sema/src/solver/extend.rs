@@ -191,7 +191,7 @@ impl Solver<'_> {
             // (another type is the call's error, or a coercion's; a literal is no reference)
             let (literal, other) = (self.find(item), self.find(element));
             let literal = self.number(literal).is_some_and(|(_, open)| open) && self.shape[other as usize].is_some() && self.number(other).is_none();
-            if !literal && !self.clash(item, element) {
+            if !literal && !self.clash(item, element) && !self.items_coerce(item, element, 0) {
                 self.unify(element, item);
             }
         }

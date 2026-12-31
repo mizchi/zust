@@ -6019,7 +6019,10 @@ impl Cx<'_> {
 
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
-        let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
+        let Expr::Closure(by_move, inputs, result, body, pos) = c else { return err(SP, "internal: expected a closure") };
+        if result.is_none() && self.is_plain_init(c) {
+            self.branches_meet(body)?;
+        }
         let prog = self.prog;
         // (in a fn with a where clause no region proves (`where for<'a> &'a (): 'static`): the closure's predicates
         // are the fn's, which rustc proves where it makes the closure)
@@ -13527,7 +13530,7 @@ impl Cx<'_> {
                         && wa.iter().any(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))
                         && let Some(st) = self.seg_self
                         && let Some(patterns) = self.prog.generic_impl_fn_targs.get(&id)
-                        && self.generic_impl_targs_match(id, st, patterns, wa)
+                        && self.prog.generic_impl_targs_match(id, st, patterns, wa)
                     {
                         // A placeholder in one argument doesn't erase the other
                         // constraints on the selected generic implementation.
@@ -13595,7 +13598,7 @@ impl Cx<'_> {
                                         self.prog.as_ref_text_targets.get(&c).copied().unwrap_or(crate::program::TextTarget::Str) == target
                                     });
                                 (concrete
-                                    || self.prog.generic_impl_fn_targs.get(&c).is_some_and(|patterns| self.generic_impl_targs_match(c, st, patterns, &wa)))
+                                    || self.prog.generic_impl_fn_targs.get(&c).is_some_and(|patterns| self.prog.generic_impl_targs_match(c, st, patterns, &wa)))
                                     && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
                             });
                             if trait_declaration.is_some() && explicit_impl.is_none()
@@ -13621,7 +13624,7 @@ impl Cx<'_> {
                             // &T`'s `lookup` of `Desc::<JClass>::lookup(&s, env)` with `s: JNIStr` (jni), the trait's, so
                             // that the impl is chosen among the trait's by Self and these arguments)
                             || self.seg_self.is_some_and(|st| self.prog.generic_impl_fn_targs.get(&id).is_some_and(|patterns| {
-                                !self.generic_impl_targs_match(id, st, patterns, &wa)
+                                !self.prog.generic_impl_targs_match(id, st, patterns, &wa)
                             }))
                         {
                             let m = p.segs[1].name.as_str();

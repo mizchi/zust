@@ -15,6 +15,7 @@ use crate::types::*;
 use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
 
+mod caller_impls;
 mod std_bounds;
 mod std_impls;
 mod trait_signatures;
@@ -2960,6 +2961,20 @@ fn gat_split(gn: &[&str]) -> (usize, usize) {
 
 /// The mark of a `_` left to type inference (a value never used as a type parameter index)
 pub const HOLE: u8 = 250;
+
+/// Whether t has a `_` of a written type in it
+pub fn has_hole(prog: &Program, t: Ty) -> bool {
+    match t {
+        Ty::Param(i) => i == HOLE,
+        Ty::Assoc(a) => has_hole(prog, a.base),
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => has_hole(prog, *i),
+        // (`_` は型パラメータなので、型パラメータの残らないインスタンス (symbolic でない) には無い: 辿らない)
+        Ty::Struct(sid) => prog.structs[sid as usize].symbolic && prog.structs[sid as usize].args.iter().any(|&a| has_hole(prog, a)),
+        // (`let f: fn(_) -> _ = foo;`: its parameters' and result's)
+        Ty::Fn(f) => f.params.iter().any(|&p| has_hole(prog, p)) || has_hole(prog, f.ret),
+        _ => false,
+    }
+}
 
 thread_local! {
     /// The check again of a fn whose first stopped at a type parameter nothing decides: `!` for it (acg's compile)
@@ -23645,6 +23660,12 @@ impl Program {
         self.any_placeholder() && crate::traits::refute::given_by_projection(self, t, tr)
     }
 
+    /// The Output of the operator's trait tr that a where clause of the fn of t's placeholders gives t
+    /// (refute::output_by_clause)
+    pub(crate) fn output_by_clause(&self, t: Ty, tr: &str) -> Option<Option<Ty>> {
+        crate::traits::refute::output_by_clause(self, t, tr)
+    }
+
     /// The type of the expression `..`, including when a local RangeFull shadows the prelude name.
     pub fn range_full_ty(&self) -> Option<Ty> {
         ["__p_RangeFull", "RangeFull"].iter().find_map(|name| {
@@ -30031,7 +30052,7 @@ impl Program {
         })
     }
 
-    fn dyn_parts(&self, s: &str) -> Option<(String, Vec<(Option<String>, Ty)>)> {
+    pub(crate) fn dyn_parts(&self, s: &str) -> Option<(String, Vec<(Option<String>, Ty)>)> {
         use crate::parse::{Bound, ItemKind, Ty as PTy};
         let f = crate::parse::parse_file(&format!("type __B = dyn {s};")).ok()?;
         let ItemKind::Type(_, _, _, Some(PTy::Dyn(bs))) = &f.items.first()?.kind else { return None };

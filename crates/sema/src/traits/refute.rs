@@ -190,6 +190,34 @@ pub(crate) fn given_by_projection(p: &Program, t: Ty, tr: &str) -> bool {
     })
 }
 
+/// The Output that the where clauses of the fn of t's placeholders give t for the operator's trait tr, `T` of
+/// `where for<'a> &'a T: Mul<Output = T>` for `&T`. None where no clause is on t, Some(None) where one is, but tells no
+/// Output, or two
+#[cold]
+#[inline(never)]
+pub(crate) fn output_by_clause(p: &Program, t: Ty, tr: &str) -> Option<Option<Ty>> {
+    let mut owner = None;
+    if p.fn_preds.is_empty() || !owner_of(p, t, &mut owner, 0) {
+        return None;
+    }
+    let caller = Caller::of(p, owner?)?;
+    let mut found = None;
+    for (_, bounds) in caller.clauses.iter().filter(|(ty, _)| *ty == Some(t)) {
+        for bound in bounds.iter().map(|b| unbound(b)).filter(|b| trait_name(b) == tr) {
+            let output = crate::ast_summary::assoc_bindings(bound).into_iter().find(|(name, _)| name == "Output")
+                .and_then(|(_, ty)| p.resolve_g(&ty, &caller.names).ok())
+                .map(|ty| p.subst(ty, &caller.args))
+                .filter(|&ty| !p.has_param(ty) && !p.mentions_assoc(ty));
+            found = match found {
+                None => Some(output),
+                Some(before) if before == output => found,
+                Some(_) => Some(None),
+            };
+        }
+    }
+    found
+}
+
 impl TraitDb {
     /// Whether a where clause of the generic fn whose placeholders source names may give `target: From<source>` or, by
     /// Into, `source: Into<target>` (a box of an object with more auto traits than target's too: it becomes one)

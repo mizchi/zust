@@ -2510,8 +2510,8 @@ impl Cx<'_> {
         Some(place)
     }
 
-    /// `vec![a, b, c]` / `vec![x; n]`: expands to Vec::with_capacity and push
-    pub(crate) fn vec_macro(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>) -> R<V> {
+    /// `vec![a, b, c]` / `vec![x; n]`: expands to Vec::with_capacity and push. plain: a `let` without a type is given it
+    pub(crate) fn vec_macro(&mut self, p: &Path, g: &crate::parse::MacroArguments, expected: Option<Ty>, plain: bool) -> R<V> {
         let span = SP;
         let first_open = self.elems_first_open(expected, true);
         let mut elem = match expected {
@@ -2620,6 +2620,12 @@ impl Cx<'_> {
         let mut lubbed = false;
         // (also over the first element's `&String`, which inference may have given)
         let string_ref = |t: Option<Ty>| matches!(t, Some(Ty::Ref(_, Ty::Struct(s))) if self.prog.struct_index.get("String") == Some(&self.prog.base_of(*s)));
+        if (plain || expected.is_none()) && let Some(array) = body {
+            self.elements_hinted(array)?;
+        }
+        if elem.is_none() && let Some(array @ Expr::Array(_)) = body {
+            elem = self.met(array);
+        }
         if elem.is_none() || string_ref(elem) {
             if let Some(t) = self.str_refs_lub(&kept) {
                 elem = Some(t);
@@ -2798,7 +2804,7 @@ impl Cx<'_> {
             }
             "vec" => {
                 let start = self.bk_mark();
-                let value = self.vec_macro(p, g, expected)?;
+                let value = self.vec_macro(p, g, expected, original.is_some_and(|e| self.is_plain_init(e)))?;
                 // The element expressions exist only while expanding vec!.
                 // Preserve their loans for the later return-value check.
                 if let Some(call) = original && self.bk_on() && self.bk.in_ret != 0 && self.bk_ty(value.1).1
@@ -7051,7 +7057,7 @@ impl Cx<'_> {
                         let sig = &self.prog.sigs[candidate as usize];
                         let name = self.prog.names[candidate as usize].split('#').next()?.rsplit("::").next()?;
                         (name == member.name && sig.impl_trait.as_deref()?.split('<').next()?.trim() == tr.name
-                            && self.generic_impl_targs_match(candidate, owner, patterns, &args)
+                            && self.prog.generic_impl_targs_match(candidate, owner, patterns, &args)
                             && self.prog.impl_bounds_hold(candidate, owner)).then_some(candidate)
                     });
                     if let (Some(selected), None) = (matching.next(), matching.next()) {

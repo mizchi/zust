@@ -111,6 +111,13 @@ pub(crate) fn copy_types(types: &mut crate::ast_infer::LetTypes, original: Vec<u
     for (from, to) in original.into_iter().zip(copied) {
         if let Some(&ty) = types.get(&from) {
             types.insert(to, ty);
+            // (and what its branches or elements are coerced to: Cx::met)
+            if let Some(&met) = types.get(&(from + crate::ast_infer::MET)) {
+                types.insert(to + crate::ast_infer::MET, met);
+            }
+            if let Some(&met) = types.get(&(from + crate::ast_infer::APART)) {
+                types.insert(to + crate::ast_infer::APART, met);
+            }
         }
     }
 }
@@ -294,7 +301,9 @@ impl Cx<'_> {
             "!" if t == Ty::Bool => Ok((Some(self.b.ins().bxor_imm_u(v, 1)), t)),
             "!" if t.is_int() => Ok((Some(self.b.ins().bnot(v)), t)),
             // (a placeholder's, with the operator, which the placeholder instance's check reports if no bound gives it)
-            _ if self.prog.is_placeholder_ty(t) => err(SP, format!("cannot apply unary operator `{op}` to type `{}`", self.prog.tn(t))),
+            _ if self.prog.is_placeholder_ty(self.strip_refs(t)) => {
+                err(SP, format!("cannot apply unary operator `{op}` to type `{}`", self.prog.tn(t)))
+            }
             _ => err(SP, format!("unsupported unary operator for `{}`", self.prog.tn(t))),
         }
     }
@@ -567,11 +576,11 @@ impl Cx<'_> {
     #[inline(never)]
     pub(crate) fn unmet_item_bound(&self, id: u32, sig: &FnSig, args: &[Ty]) -> Option<String> {
         match self.prog.names[id as usize].path_tail()? {
-            "max" | "min" | "cmp" => self.first_lacking(self.prog.assoc_of(*args.first()?, "Item")?, &["Ord"]),
+            "max" | "min" | "cmp" => self.first_lacking(self.iterator_item(*args.first()?)?, &["Ord"]),
             // (`it.sum::<i32>()` of items that no Sum of an i32's is over)
             method @ ("sum" | "product") => {
                 let s = *args.get(sig.generics.iter().position(|(g, _)| g == "S")?)?;
-                self.unmet_item_goal(s, if method == "sum" { "Sum" } else { "Product" }, self.prog.assoc_of(*args.first()?, "Item")?)
+                self.unmet_item_goal(s, if method == "sum" { "Sum" } else { "Product" }, self.iterator_item(*args.first()?)?)
             }
             "unzip" => {
                 let at = |g: &str| sig.generics.iter().position(|(n, _)| n == g).and_then(|i| args.get(i)).copied();
@@ -579,19 +588,15 @@ impl Cx<'_> {
             }
             "collect" => {
                 let c = *args.get(sig.generics.iter().position(|(g, _)| g == "C")?)?;
-                let Ty::Struct(sid) = c else { return None };
-                let base = self.prog.base_of(sid);
-                if !self.prog.is_prelude_struct(base) {
-                    return None;
-                }
-                // (a String, or an Option or a Result of a collection, by the items)
-                if matches!(self.prog.structs[base as usize].name.as_str(), "String" | "Option" | "Result") {
-                    return self.unmet_item_goal(c, "FromIterator", self.prog.assoc_of(*args.first()?, "Item")?);
-                }
-                self.unmet_keys(c)
+                self.unmet_item_goal(c, "FromIterator", self.iterator_item(*args.first()?)?)
             }
             _ => None,
         }
+    }
+
+    /// The items of an iterator: Iterator's `Item`, not another trait's of the name that its type has too
+    pub(crate) fn iterator_item(&self, t: Ty) -> Option<Ty> {
+        self.prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| self.prog.assoc_of(t, "Item"))
     }
 
     /// The bound on the keys of a set, a map or a heap (of std's, c) that they surely do not meet
@@ -2953,6 +2958,11 @@ impl Cx<'_> {
 
         let mut result_ty: Option<Ty> = None;
         let mut param: Option<Value> = None;
+        let plain = self.is_plain_init(e);
+        if expected.is_none() || plain {
+            self.branches_meet(e)?;
+        }
+        let inferred = plain && self.met(e).is_none();
         // (the `&str` / `&[T]` both branches are coerced to, as for a match's arms)
         let expected = if self.ann_init == 0 && matches!(expected, Some(Ty::Fn(pointer)) if pointer.is_unsafe)
             && let Some(Stmt::Expr(then, false)) = then_branch.stmts.last()
@@ -3019,6 +3029,9 @@ impl Cx<'_> {
                 {
                     return Err(self.at(branch_pos(e), format!("`if` and `else` have incompatible types: expected `{}`, found a tuple containing an array reference (E0308)", self.prog.tn(tt))));
                 }
+                if expected.is_none() || inferred {
+                    self.same_within(e, result_ty)?;
+                }
                 // (an annotation's holes the then branch filled: the else branch is checked against them)
                 if !(super::borrowck::hint_holed(&hint) && !super::borrowck::block_gives_no_type(then_branch, tt)) {
                     self.bk_give_hint(&hint);
@@ -3065,7 +3078,96 @@ impl Cx<'_> {
     /// Each branch, including the first, is lowered with this common type.
     pub(crate) fn branch_common(&self, e: &Expr) -> Option<Ty> {
         // (the inference's own record of the expression, not peek's: it is asked of every if and match)
-        self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str) | Ty::Ref(_, Ty::Slice(_))))
+        self.met(e).or_else(|| self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str) | Ty::Ref(_, Ty::Slice(_)))))
+    }
+
+    /// The type to which the branches of e, or its elements, are coerced where they are not all of one (the inference's
+    /// record_meeting)
+    pub(crate) fn met(&self, e: &Expr) -> Option<Ty> {
+        self.lets.get(&crate::ast_infer::met_key(e)).copied()
+    }
+
+    /// An if or a match of which nothing is expected, whose branches end in others: the branches of each meet by
+    /// themselves, `if a { d } else if b { Box::new(1) } else { Box::new("x") }` with `d: Box<dyn Debug>` is an error at
+    /// the last one. Lowering them with the first one's type expected would coerce both to it
+    pub(crate) fn branches_meet(&self, e: &Expr) -> R<()> {
+        if !self.user_code || !self.lets.contains_key(&crate::ast_infer::ANY_APART) {
+            return Ok(());
+        }
+        self.branches_apart(super::borrowck::value_tail(e), 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn branches_apart(&self, e: &Expr, depth: u32) -> R<()> {
+        let branch = |b: &Expr| {
+            self.branches_apart(super::borrowck::value_tail(b), depth + 1)?;
+            match (self.lets.get(&crate::ast_infer::apart_key(b)), self.peek(super::borrowck::value_tail(b))) {
+                (Some(&met), Some(own)) => self.same(branch_pos(b), own, met),
+                _ => Ok(()),
+            }
+        };
+        match strip_paren(e) {
+            _ if depth > 64 => Ok(()),
+            Expr::If(_, then, otherwise) => {
+                if let Some(Stmt::Expr(tail, false)) = then.stmts.last() {
+                    self.branches_apart(super::borrowck::value_tail(tail), depth + 1)?;
+                }
+                otherwise.as_deref().map_or(Ok(()), branch)
+            }
+            Expr::Match(_, arms) => arms.iter().try_for_each(|arm| branch(&arm.body)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The elements of an array of which nothing is expected: each after the first is checked with its type as a hint,
+    /// which the argument of a `Box::new` takes. `[Box::new(1u8), d, Box::new("x")]` with `d: Box<dyn Debug>` is an error
+    /// at `"x"`
+    pub(crate) fn elements_hinted(&self, array: &Expr) -> R<()> {
+        match array {
+            Expr::Array(elements) if self.user_code && self.lets.contains_key(&crate::ast_infer::ANY_APART) => self.makers_hinted(elements),
+            _ => Ok(()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn makers_hinted(&self, elements: &[Expr]) -> R<()> {
+        for element in elements {
+            if let Some(&hint) = self.lets.get(&crate::ast_infer::apart_key(element))
+                && let Some(arg) = crate::ast_infer::pointer_made_of(element)
+                && let Some(own) = self.peek(arg)
+            {
+                self.same(expr_start(arg), own, hint)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A branch after the first, which gives an `Option<&dyn Debug>` where nothing around expects one: a `Some(&1u8)` is
+    /// an `Option<&u8>`, as no coercion reaches into a type. Lowering the branch with the first one's type expected
+    /// would make its parts that type's
+    pub(crate) fn same_within(&mut self, branch: &Expr, first: Option<Ty>) -> R<()> {
+        let Some(first @ Ty::Struct(sid)) = first else { return Ok(()) };
+        if !self.user_code || self.prog.structs[sid as usize].args.is_empty() || self.is_std_pointer(sid) {
+            return Ok(());
+        }
+        let own = self.peek(super::borrowck::value_tail(branch));
+        match own {
+            Some(own @ Ty::Struct(_)) if super::p2_call::would_coerce(self.prog, own, first, 0) => self.same(branch_pos(branch), own, first),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether e, an if or a match, is what a `let` without a type is given: the type expected of it is then the
+    /// inference's, no context's
+    pub(crate) fn is_plain_init(&self, e: &Expr) -> bool {
+        self.bk.plain_init == e as *const Expr as usize
+    }
+
+    /// Whether sid is std's Rc, Arc, one of their Weak, or Pin: these coerce to one another by what they point to
+    fn is_std_pointer(&self, sid: u32) -> bool {
+        self.prog.is_prelude_pin(sid) || matches!(self.std_struct_name(sid), "Rc" | "Arc" | "__RcWeak" | "__ArcWeak")
     }
 
     /// A first branch's value, coerced to the reference expected of the match / if where it derefs to it: `Owned(s) =>
@@ -4644,7 +4746,13 @@ impl Cx<'_> {
         let is_clo = |t: Option<Ty>| matches!(t, Some(Ty::Struct(s)) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(s)));
         // (also over the first element's `&String`, which inference may have given)
         let string_ref = |t: Option<Ty>| matches!(t, Some(Ty::Ref(_, Ty::Struct(s))) if self.prog.struct_index.get("String") == Some(&self.prog.base_of(*s)));
-        if elem.is_none() || string_ref(elem) || matches!(elem, Some(Ty::Ref(_, Ty::Struct(s))) if self.std_struct_name(*s) == "Vec") {
+        let met = if matches!(expected, Some(Ty::Array(..) | Ty::Slice(_))) { None } else { self.met(e) };
+        if expected.is_none() || self.is_plain_init(e) {
+            self.elements_hinted(e)?;
+        }
+        if met.is_some() {
+            elem = met;
+        } else if elem.is_none() || string_ref(elem) || matches!(elem, Some(Ty::Ref(_, Ty::Struct(s))) if self.std_struct_name(*s) == "Vec") {
             let refs = elems.iter().collect::<Vec<_>>();
             if let Some(t) = self.str_refs_lub(&refs).or_else(|| self.borrowed_lub(&refs)) {
                 elem = Some(t);
@@ -4659,7 +4767,7 @@ impl Cx<'_> {
             }
         }
         // (a Vec's element type is only a hint: if the elements differ, theirs wins (`v == ["a"]` with v: Vec<String>))
-        let mut soft = matches!(expected, Some(Ty::Struct(_)));
+        let mut soft = met.is_none() && matches!(expected, Some(Ty::Struct(_)));
         // `[&a as &dyn Tr, &b]`: if any element is `&dyn`, all of them become that
         if !matches!(elem, Some(Ty::Ref(_, Ty::Dyn(_)))) {
             if let Some(d) = elems.iter().find_map(|e| match e {

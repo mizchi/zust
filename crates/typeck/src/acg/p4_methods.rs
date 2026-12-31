@@ -363,7 +363,7 @@ impl Cx<'_> {
                     }
                     None => {
                         let e: Expr = Expr::Lit("\"\"".to_string(), crate::parse::Pos::default());
-                        self.expr(&e, Some(sref))?.0.unwrap()
+                        self.lowered(e, Some(sref))?.0.unwrap()
                     }
                 };
                 return self.call_named(f, vec![Ty::Unit], &[(fat, st), (sep, sref)], SP).map(Some);
@@ -449,7 +449,7 @@ impl Cx<'_> {
                         stmts.push(Stmt::Expr(call, false));
                         Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() })
                     };
-                    return self.expr(&e, None).map(Some);
+                    return self.lowered(e, None).map(Some);
                 }
             }
             // A computed range is evaluated once and passed intact to
@@ -601,47 +601,42 @@ impl Cx<'_> {
                 if mutable {
                     self.bk_mut_rvalue(r, Some(Ty::Unit), false, expr_start(r));
                 }
-                let e: Expr = Expr::MethodCall(
+                let call = Expr::MethodCall(
                     Box::new(self.string_text(Expr::Paren(Box::new(r.clone())), mutable)),
                     mc_name.clone(),
                     mc_tf.clone(),
                     mc_args.clone(), crate::parse::Span::default()
                 );
+                let e: &Expr = self.keep_expr(call);
                 // (a call that named its trait keeps it on the str: `Debug::fmt(&msg, f)` of a String is str's Debug, not the
                 // `fmt` of whichever of Display / Debug is in scope (serde_yaml's error.rs, which imports both))
                 let named = self.explicit_trait.as_ref().filter(|(m, _)| *m == name).map(|(_, tr)| tr.clone());
                 if let Some(tr) = named {
-                    self.explicit_traits.insert(&e as *const Expr as usize, tr);
+                    self.explicit_traits.insert(e as *const Expr as usize, tr);
                 }
                 // (copy the type that type inference recorded for the original call onto the rebuilt node too: the T of `t.parse()`)
-                let mut keys: Vec<usize> = vec![];
                 if let Some(&t) = self.lets.get(&(mc as *const Expr as usize)) {
-                    self.lets.insert(&e as *const Expr as usize, t);
-                    keys.push(&e as *const Expr as usize);
-                    // (in our own syntax tree, the method call node is the expression itself)
+                    self.lets.insert(e as *const Expr as usize, t);
                 }
                 // Record the borrow type and the original receiver's type on the rebuilt nodes.
-                if let Expr::MethodCall(nm_recv, _, _, _, _) = &e {
+                if let Expr::MethodCall(nm_recv, _, _, _, _) = e {
                     let a = &**nm_recv as *const Expr as usize;
                     self.lets.insert(a, Ty::Ref(mutable, intern(Ty::Str)));
-                    keys.push(a);
                     if let Expr::MethodCall(inner_recv, _, _, _, _) = &**nm_recv {
                         let b = &**inner_recv as *const Expr as usize;
                         self.lets.insert(b, rt);
-                        keys.push(b);
                         if let Expr::Paren(pp) = &**inner_recv {
                             let c = &**pp as *const Expr as usize;
                             self.lets.insert(c, rt);
-                            keys.push(c);
                         }
                     }
                 }
-                let r = self.expr(&e, None).map(Some);
+                let r = self.expr(e, None).map(Some);
                 if let Ok(Some((_, Ty::Struct(sid)))) = &r
                     && name == "split"
                     && self.prog.structs[self.prog.base_of(*sid) as usize].name == "SplitChars"
                 {
-                    self.rg_alias_call(&e, mc);
+                    self.rg_alias_call(e, mc);
                 }
                 // (a result that holds references (`s.trim()`, `s.split(' ')`, `s.strip_prefix('a')`) holds the loan of
                 // `s.as_str()`: the call's own, for what its value holds directly (bk_direct: a format argument held
@@ -651,16 +646,11 @@ impl Cx<'_> {
                     && name != "parse"
                     && let Ok(Some((_, t))) = &r
                     && super::borrowck::has_refs(self.prog, *t, 0)
-                    && let Expr::MethodCall(nm_recv, _, _, _, _) = &e
+                    && let Expr::MethodCall(nm_recv, _, _, _, _) = e
                     && let Some(ln) = self.bk.loan_of.remove(&(&**nm_recv as *const Expr as usize))
                 {
                     self.bk.loan_of.entry(mc as *const Expr as usize).or_insert(ln);
                 }
-                // (e is thrown away here, so also remove the records for its address)
-                for k in keys {
-                    self.lets.remove(&k);
-                }
-                self.explicit_traits.remove(&(&e as *const Expr as usize));
                 return r;
             }
         }
@@ -2062,7 +2052,7 @@ impl Cx<'_> {
                 receiver_ty = Some(*target);
             }
             if !is_place_expr(&receiver) {
-                let (_, ty) = self.expr(&receiver, Some(t))?;
+                let (_, ty) = self.lowered(receiver, Some(t))?;
                 return Ok(Some((None, if ty == Ty::Never { Ty::Never } else { Ty::Unit })));
             }
             self.bk_acc(&receiver, borrowck::Acc::Modify);

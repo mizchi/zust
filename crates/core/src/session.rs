@@ -32434,6 +32434,7 @@ impl Session {
         }
         d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
         d.dedup();
+        if d.len() > 1 { drop_items_without_a_type(src, &mut d); }
         if d.is_empty() { entry::save(self, src, &a); }
         self.drop_later(a);
         d
@@ -32793,6 +32794,43 @@ struct CheckedBodies {
     memo: Option<ChkMemo>,
     n_memo: usize,
     rec_missed: Vec<String>,
+}
+
+/// The errors of a `collect` or a `sum` about its iterator's items (Cx::unmet_item_goal) where the closure that makes
+/// them has an operator that its operands lack, `a.iter().map(|x| x * x).collect()` of an `&[N]`: the items have no
+/// type, and rustc says no more than the operator's error
+#[cold]
+fn drop_items_without_a_type(src: &str, d: &mut Vec<Diagnostic>) {
+    let of_items = |m: &str| m.starts_with("a value of type `") && (m.contains("` cannot be built from an iterator over elements of type `") || m.contains("` cannot be made by "));
+    let of_operator = |m: &str| m.ends_with("(E0369)") || m.starts_with("unsupported operator for `") || m.starts_with("cannot apply unary operator `");
+    if !d.iter().any(|x| of_items(&x.msg)) || !d.iter().any(|x| of_operator(&x.msg)) {
+        return;
+    }
+    let offset = |x: &Diagnostic| {
+        let row = src.lines().nth(x.line.checked_sub(1)?)?;
+        let at = row.char_indices().nth(x.col.checked_sub(1)?)?.0;
+        Some(row.as_ptr().addr() - src.as_ptr().addr() + at)
+    };
+    let operators: Vec<usize> = d.iter().filter(|x| of_operator(&x.msg)).filter_map(offset).collect();
+    d.retain(|x| {
+        if !of_items(&x.msg) {
+            return true;
+        }
+        let Some(end) = offset(x) else { return true };
+        // (the receiver: back to what opens around it or to the end of the statement before)
+        let (mut start, mut depth) = (end, 0usize);
+        for (i, c) in src.as_bytes()[..end].iter().enumerate().rev() {
+            match c {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' if depth == 0 => break,
+                b'(' | b'[' | b'{' => depth -= 1,
+                b';' if depth == 0 => break,
+                _ => {}
+            }
+            start = i;
+        }
+        !operators.iter().any(|at| (start..end).contains(at))
+    });
 }
 
 // Ref and Array point at their first operand. Use the opening token

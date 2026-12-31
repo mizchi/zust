@@ -6,7 +6,7 @@
 use crate::ast_closure;
 use crate::parse::{Block, Expr, GArg, Pat, Path, Stmt, Ty as PTy};
 use crate::program::{FnSig, PPath, Program, TupleArgument, TyEnv};
-use crate::solver::{extend::Extending, DeferredOpaque, Shape, Solver};
+use crate::solver::{branches::Meeting, extend::Extending, DeferredOpaque, Shape, Solver};
 use crate::types::{Ty, TySyn, VariantKind, intern, intern_fn, FnTy};
 use crate::program::{PathNesting, PathWrapper};
 
@@ -18,51 +18,38 @@ pub fn stmt_key(st: &Stmt) -> usize {
     st as *const Stmt as usize + 1
 }
 
+/// The key of what the branches of the if or match e, or the elements of the array, are coerced to where they are not all
+/// of one type: beside the expression's own, its address, and a statement's, which may be at the same one
+pub fn met_key(e: &Expr) -> usize {
+    e as *const Expr as usize + MET
+}
 
+/// From an expression's key to its met_key
+pub const MET: usize = 2;
 
+/// The key of a branch of an if or a match whose type has no common one with those before it: the type of these. Of an
+/// element of an array, a `Box::new(x)`: the type x would have to be of
+pub fn apart_key(branch: &Expr) -> usize {
+    branch as *const Expr as usize + APART
+}
+
+/// From a branch's key to its apart_key
+pub const APART: usize = 3;
+
+/// The key that is there where a branch has an apart_key: an address no expression is at
+pub const ANY_APART: usize = 3;
+
+/// What the pointer that e makes will point to: the argument of `Box::new(x)`, `Rc::new(x)`, `Box::pin(x)`
+pub fn pointer_made_of(e: &Expr) -> Option<&Expr> {
+    let Expr::Call(f, args) = crate::program::strip_parens(e) else { return None };
+    match (crate::program::strip_parens(f), args.as_slice()) {
+        (Expr::Path(None, path), [arg]) if path.segs.len() == 2 && matches!(path.segs[1].name.as_str(), "new" | "pin") => Some(arg),
+        _ => None,
+    }
+}
 
 /// 推論結果: (let と式の型, 戻り値型, 引数の型)
 pub type Full = (LetTypes, Option<Ty>, Vec<Option<Ty>>);
-
-/// Whether successive built-in dereferences can reach a shared reference.
-fn shared_ref_coerces(mut from: Ty, to: Ty) -> bool {
-    let Ty::Ref(false, target) = to else { return false };
-    while let Ty::Ref(_, inner) = from {
-        if inner == target {
-            return true;
-        }
-        from = *inner;
-    }
-    false
-}
-
-/// Whether a shared reference to a std owner of an unsized value (`&String`, `&Vec<T>`, `&Box<str>`, `&Arc<str>`,
-/// `&Rc<[T]>`) coerces to a `&str` / `&[T]` by deref; one to a box of any value, to its reference
-fn deref_unsized_coerces(prog: &Program, from: Ty, to: Ty) -> bool {
-    let (Ty::Ref(from_mut, inner), Ty::Ref(to_mut, target)) = (from, to) else { return false };
-    if let Ty::Box(value) = *inner {
-        return *value == *target && (from_mut || !to_mut);
-    }
-    if to_mut || !matches!(*target, Ty::Str | Ty::Slice(_)) {
-        return false;
-    }
-    match *inner {
-        Ty::Struct(sid) => {
-            let base = prog.base_of(sid);
-            if prog.struct_item.get(base as usize).is_none_or(|&i| i < prog.prelude_from) {
-                return false;
-            }
-            let first = prog.structs[sid as usize].args.first().copied();
-            match prog.structs[base as usize].name.as_str() {
-                "String" => *target == Ty::Str,
-                "Vec" => matches!(*target, Ty::Slice(e) if first == Some(*e)),
-                "Arc" | "Rc" => first == Some(*target),
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
 
 /// The unsigned integer type of an integer type's width (itself when unsigned): `unsigned_abs`'s
 pub fn unsigned_of(t: Ty) -> Ty {
@@ -1642,23 +1629,43 @@ impl Inf<'_> {
         Some(slice)
     }
 
-    /// Where an if's two branches meet when one is a reference to a std owner of an unsized value and the other one
-    /// to that value (`&String` / `&Arc<str>` / `&Box<str>` beside `&str`, `&Vec<T>` beside `&[T]`), in either
-    /// order: the unsized one, by deref coercion (rustc's CoerceMany)
-    fn deref_unsized_meet(&mut self, a: u32, b: u32) -> Option<u32> {
-        // (a cheap look first: both are references, as the shapes say; it is asked of every if with an else)
-        let is_ref = |this: &mut Self, v: u32| {
-            let r = this.find(v);
-            matches!(this.shape[r as usize], Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))))
-        };
-        if !is_ref(self, a) || !is_ref(self, b) {
-            return None;
+    /// The type to which the branches of the if or match e, or the elements of an array, are coerced where they are not
+    /// all of one: the code generator lowers each with it expected (branch_common)
+    fn record_meeting(&mut self, e: &Expr, met: u32, meeting: &Meeting) {
+        if meeting.coerced && (self.no_record == 0 || self.pos_record > 0) {
+            self.lets.push((met_key(e), met));
         }
-        let (ta, tb) = (self.resolve(a)?, self.resolve(b)?);
-        if deref_unsized_coerces(self.prog, ta, tb) {
-            return Some(b);
+    }
+
+    /// Solver::meet of an element's type, noting a pointer made of what the first element's, a hint for the others, is
+    /// not to
+    fn meet_element(&mut self, element: &Expr, first: u32, met: u32, next: u32, meeting: &mut Meeting) -> u32 {
+        let result = self.meet(met, next, meeting);
+        if meeting.coerced && self.user && pointer_made_of(element).is_some() && (self.no_record == 0 || self.pos_record > 0)
+            && let Some(hint) = self.hint_apart(first, next)
+        {
+            self.lets.push((apart_key(element), hint));
+            self.lets.push((ANY_APART, hint));
         }
-        deref_unsized_coerces(self.prog, tb, ta).then_some(a)
+        result
+    }
+
+    /// Solver::meet of a branch's type, noting where it has no common one with those before it
+    fn meet_branch(&mut self, branch: &Expr, met: u32, next: u32, meeting: &mut Meeting) -> u32 {
+        let result = self.meet(met, next, meeting);
+        if meeting.is_apart() && self.user {
+            self.note_apart(branch, met, next, meeting);
+        }
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_apart(&mut self, branch: &Expr, met: u32, next: u32, meeting: &mut Meeting) {
+        if meeting.take_apart() && (self.no_record == 0 || self.pos_record > 0) && self.are_told(met, next) {
+            self.lets.push((apart_key(branch), met));
+            self.lets.push((ANY_APART, met));
+        }
     }
 
     fn finish_cow_borrows(&mut self) {
@@ -3920,7 +3927,12 @@ impl Inf<'_> {
                 if let Some(sub) = sub {
                     self.pat(sub, v, mode);
                 }
-                let mode = if *r { Some(*m) } else { mode };
+                // (`mut` binds by value again where the pattern went through a reference, before edition 2024)
+                let mode = match mode {
+                    _ if *r => Some(*m),
+                    Some(_) if *m && self.edition < 2024 => None,
+                    mode => mode,
+                };
                 let binding = self.bind_name(n.clone(), v, mode);
                 if binding != v {
                     self.copy_path_type(v, binding);
@@ -4792,6 +4804,14 @@ impl Inf<'_> {
         let v = self.expr(e);
         self.aggregate_expected = previous;
         v
+    }
+
+    /// The result of a call with a closure and another argument (Solver::told_results)
+    fn note_told_result(&mut self, args: &[Expr], result: u32) {
+        let closures = args.iter().filter(|a| matches!(crate::program::strip_parens(a), Expr::Closure(..))).count();
+        if self.user && closures > 0 && closures < args.len() {
+            self.told_results.push(result);
+        }
     }
 
     fn aggregate_type(&self, e: &Expr) -> Option<Ty> {
@@ -5784,11 +5804,18 @@ impl Inf<'_> {
             "!" => "Not",
             _ => return None,
         };
-        let Some(Ty::Struct(sid)) = self.resolve(l) else { return None };
-        if !self.prog.is_placeholder(sid) {
+        let of = self.resolve(l)?;
+        if let Ty::Struct(sid) = of && self.prog.is_placeholder(sid) {
+            return self.assoc_var(l, &format!("{}{tr}:Output", crate::ast_types::TRAIT_ASSOC));
+        }
+        // (`a * a` of `&T`s: by a where clause of the fn's, `for<'a> &'a T: Mul<Output = T>`)
+        if !self.prog.names_placeholder(of, 0) {
             return None;
         }
-        self.assoc_var(l, &format!("{}{tr}:Output", crate::ast_types::TRAIT_ASSOC))
+        Some(match self.prog.output_by_clause(of, tr)? {
+            Some(output) => self.known(output),
+            None => self.var(),
+        })
     }
 
     fn operator_rhs_adt(&mut self, r: u32) -> bool {
@@ -6493,18 +6520,24 @@ impl Inf<'_> {
             }
             Expr::Array(xs) => {
                 let expected = self.aggregate_var(e).and_then(|v| self.elem_of(v));
-                let el = expected.unwrap_or_else(|| self.var());
+                let mut el = expected.unwrap_or_else(|| self.var());
+                let mut meeting = Meeting::default();
+                let mut first = None;
                 for x in xs {
                     let v = if self.ordered_arguments { self.expr_expected_var(x, Some(el)) } else { self.expr(x) };
+                    let first = *first.get_or_insert(v);
                     // Keep the first tuple as the coercion target. In
                     // [(name, xs), (&owned, &[])], later fields can
                     // coerce to &str and &[T] without changing the target.
                     if matches!(x, Expr::Tuple(_)) {
                         self.unify(v, el);
-                    } else {
+                    } else if expected.is_some() {
                         self.unify(el, v);
+                    } else {
+                        el = self.meet_element(x, first, el, v, &mut meeting);
                     }
                 }
+                self.record_meeting(e, el, &meeting);
                 self.with(Shape::Arr(el, xs.len() as u32))
             }
             Expr::Repeat(x, n) => {
@@ -6749,9 +6782,7 @@ impl Inf<'_> {
                     self.unify(sv, known);
                 }
                 let mut r = self.var();
-                let mut shared = Some(Ty::Never);
-                let mut coerced = false;
-                let mut array_lengths_agree = true;
+                let mut meeting = Meeting::default();
                 let written = self.gen_ty(x, 0).filter(|&ty| self.prog.has_param(ty));
                 for arm in arms {
                     self.scopes.push(vec![]);
@@ -6763,44 +6794,10 @@ impl Inf<'_> {
                         self.expr(g);
                     }
                     let next = self.expr_expected_var(&arm.body, expected);
-                    if let Some(prev) = shared {
-                        shared = self.resolve(next).and_then(|ty| match (prev, ty) {
-                            (prev, Ty::Never) => Some(prev),
-                            (Ty::Never, ty @ Ty::Ref(..)) => Some(ty),
-                            (prev, ty) if prev == ty => Some(prev),
-                            (prev, ty) if shared_ref_coerces(ty, prev) => {
-                                coerced = true;
-                                Some(prev)
-                            }
-                            (prev, ty) if shared_ref_coerces(prev, ty) => {
-                                coerced = true;
-                                Some(ty)
-                            }
-                            // (a `&String` / `&Arc<str>` / `&Box<str>` / `&Vec<T>` arm beside a `&str` / `&[T]` one, in
-                            // either order: the unsized target, by deref coercion (rustc's CoerceMany), `match &opt {
-                            // Some(s) => s, None => "none" }` with `opt: Option<Arc<str>>` (cc))
-                            (prev, ty) if deref_unsized_coerces(self.prog, prev, ty) => {
-                                coerced = true;
-                                Some(ty)
-                            }
-                            (prev, ty) if deref_unsized_coerces(self.prog, ty, prev) => {
-                                coerced = true;
-                                Some(prev)
-                            }
-                            _ => None,
-                        });
-                    }
-                    if let Some(result) = self.branch_slice_meet(r, next, &mut array_lengths_agree).or_else(|| self.boxed_trait_arm(r, next)) {
-                        r = result;
-                    } else {
-                        self.unify(r, next);
-                    }
+                    r = self.meet_branch(&arm.body, r, next, &mut meeting);
                     self.scopes.pop();
                 }
-                // The match's common reference is independent of arm order.
-                if coerced && let Some(ty) = shared {
-                    return self.known(ty);
-                }
+                self.record_meeting(e, r, &meeting);
                 r
             }
             Expr::Let(p, x) => {
@@ -7051,15 +7048,12 @@ impl Inf<'_> {
                 let t = self.block_expected(t, expected);
                 self.scopes.pop();
                 match els {
-                    Some(x) => {
-                        let x = self.expr_expected_var(x, expected);
-                        // (a branch of a reference to a std owner beside one of its `&str` / `&[T]`, in either order:
-                        // the unsized target, as for a match's arms)
-                        if let Some(meet) = self.branch_slice_meet(t, x, &mut true).or_else(|| self.deref_unsized_meet(t, x)) {
-                            return meet;
-                        }
-                        self.unify(t, x);
-                        t
+                    Some(otherwise) => {
+                        let x = self.expr_expected_var(otherwise, expected);
+                        let mut meeting = Meeting::default();
+                        let met = self.meet_branch(otherwise, t, x, &mut meeting);
+                        self.record_meeting(e, met, &meeting);
+                        met
                     }
                     None => self.known(Ty::Unit),
                 }
@@ -7122,6 +7116,9 @@ impl Inf<'_> {
             Expr::Continue(..) => self.known(Ty::Never),
             Expr::Call(f, args) => {
                 let result = self.call(f, args, self.aggregate_var(e));
+                if args.len() > 1 {
+                    self.note_told_result(args, result);
+                }
                 if !self.env.params.is_empty() && self.user && !args.is_empty()
                     && let Some(owner) = self.bound_self_return(f, args.len())
                 {
@@ -7367,7 +7364,11 @@ impl Inf<'_> {
                     }
                 }
                 if !(matches!(name.as_str(), "sum" | "product") && tf.is_empty() && args.is_empty() && self.user && sp.at.line != 0) {
-                    return self.method_call(recv, name, tf, args, sp.at);
+                    let result = self.method_call(recv, name, tf, args, sp.at);
+                    if args.len() > 1 {
+                        self.note_told_result(args, result);
+                    }
+                    return result;
                 }
                 // (this call's S, kept apart from the items by sum_of_numbers: E0283 here where nothing gives it.
                 // The last inference of the call, as for the types recorded)
@@ -7710,7 +7711,7 @@ impl Inf<'_> {
             return self.known(Ty::Unit);
         }
         if name == "vec" && self.prog.struct_index.contains_key("Vec") {
-            let el = self.var();
+            let mut el = self.var();
             let key = g.as_ptr() as usize;
             if !self.margs.contains_key(&key) {
                 if let Some(body) = ast_closure::vec_body_in(g, self.mbase) {
@@ -7723,11 +7724,14 @@ impl Inf<'_> {
                 let body: *const Expr = &self.keep[ki][0];
                 self.pos_record += 1;
                 match unsafe { &*body } {
-                    Expr::Array(xs) => {
+                    array @ Expr::Array(xs) => {
+                        let mut meeting = Meeting::default();
+                        let mut first = None;
                         for x in xs {
                             let v = self.expr(x);
-                            self.unify(el, v);
+                            el = self.meet_element(x, *first.get_or_insert(v), el, v, &mut meeting);
                         }
+                        self.record_meeting(array, el, &meeting);
                     }
                     Expr::Repeat(x, count) => {
                         let v = self.expr(x);
@@ -10623,6 +10627,41 @@ impl Inf<'_> {
         }
     }
 
+    /// The method of the call `recv.m(..)` among its trait's impls with other arguments: in a generic fn the impl its
+    /// bound on the receiver's type names, else the one the arguments take. `recv_var` is the receiver's type without
+    /// references
+    fn pick_method_overload(&mut self, id: u32, recv: &Expr, recv_var: u32, avs: &[u32]) -> u32 {
+        if !self.env.params.is_empty()
+            && self.prog.sigs[id as usize].impl_trait.is_some()
+            && let Some(id) = self.overload_by_caller_bound(id, recv, recv_var, avs.len())
+        {
+            return id;
+        }
+        self.pick_by_trait_args(id, avs, 1)
+    }
+
+    /// `range.start_bound()` of a `range: B` with `B: RangeBounds<i64>`, in the instance for a `RangeInclusive<&i64>`:
+    /// the method of the impl for `RangeInclusive<&T>`, as the lowering's overload_by_param_bound (the one for
+    /// `RangeInclusive<T>` is a `RangeBounds<&i64>`)
+    #[inline(never)]
+    fn overload_by_caller_bound(&mut self, id: u32, recv: &Expr, recv_var: u32, argc: usize) -> Option<u32> {
+        let prog = self.prog;
+        let group = prog.overloads.get(crate::program::overload_key(&prog.names[id as usize])).filter(|group| group.len() > 1)?;
+        let root = self.env.root.or_else(|| self.body_root())?;
+        let of = self.resolve(recv_var).filter(|&t| !prog.has_param(t))?;
+        // (not of a value whose type is the parameter's by chance, `n.scale(2)` of an `n: i32` in the instance for i32)
+        if self.gen_ty(recv, 0).is_some_and(|t| !prog.has_param(t)) {
+            return None;
+        }
+        prog.impl_by_caller_bound(root, &self.env.params, group, of, None, &|c, of| {
+            let sig = &prog.sigs[c as usize];
+            let mut solution = vec![None; sig.generics.len()];
+            sig.has_self && sig.params.len() == argc + 1
+                && sig.self_ty.is_some_and(|t| prog.match_ty(t, of, &mut solution))
+                && prog.impl_sized_args_fit(c, &solution)
+        })
+    }
+
     /// The operand a `?` whose value is expected (`let d: DurationSigned = S::deserialize_as(de)?`) is expected to be,
     /// where it is a path call: the function's family (`Result<expected, _>` / `Option<expected>`), for
     /// pick_by_expected_result
@@ -13416,7 +13455,7 @@ impl Inf<'_> {
             if n == "clone" && args.is_empty() && let Some(t) = self.seq_clone(r, recv) {
                 return t;
             }
-            return self.seq_method(r, el, n, tf, args);
+            return self.seq_method(recv, r, el, n, tf, args);
         }
         if n == "clone" && args.is_empty() && self.prog.struct_index.contains_key("ManuallyDrop") {
             let declared = self.gen_root.zip(self.gen_ty(recv, 0));
@@ -13790,7 +13829,7 @@ impl Inf<'_> {
             }
             if let Some(Ty::Array(element, _) | Ty::Slice(element)) = pointee {
                 let elem = self.known(*element);
-                return self.seq_method(rv, elem, n, tf, args);
+                return self.seq_method(recv, rv, elem, n, tf, args);
             }
         }
         // (and `split_first` / `split_last` of a Vec, the prelude's `__exr_slice_<n>`: `Option<(&T, &[T])>` of its T,
@@ -13805,7 +13844,7 @@ impl Inf<'_> {
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {
-            return self.seq_method(rv, elem, n, tf, args);
+            return self.seq_method(recv, rv, elem, n, tf, args);
         }
         // (and its `as_ref()` / `as_mut()`, the slice's or the Vec's own by what takes it (settle_vec_refs))
         if callee.is_none() && matches!(n, "as_ref" | "as_mut") && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
@@ -13831,7 +13870,7 @@ impl Inf<'_> {
             && self.prog.index.contains_key(&format!("__exr_slice_{n}"))
             && let Some(elem) = self.elem_of(rv)
         {
-            return self.seq_method(rv, elem, n, tf, args);
+            return self.seq_method(recv, rv, elem, n, tf, args);
         }
         // (and the slice's other splits, which the prelude's `impl<T> __SliceSplitExt<T> for [T]` gives: `v.chunk_by(..)`
         // of a Vec is the slice's, its pieces `&[T]`)
@@ -13937,7 +13976,7 @@ impl Inf<'_> {
         {
             let root = self.find(rv);
             if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
-                return self.seq_method(rv, el, n, tf, args);
+                return self.seq_method(recv, rv, el, n, tf, args);
             }
         }
         // (inherent methods of one name in impls for two instances of the type (`impl W<i32> { fn f(&self) }`, `impl
@@ -14538,7 +14577,7 @@ impl Inf<'_> {
                     // (of the impls of one trait for the number that the trait's arguments tell apart, `impl Scale<i32>
                     // for i32` beside `impl Scale<f32> for i32`: the one the arguments take, as of a struct's. The first
                     // gave `x.scale(0.5f32)` its `type Out = i64`, and the lowering then that impl, "expected `i32`")
-                    let id = self.pick_by_trait_args(id, &avs, 1);
+                    let id = self.pick_method_overload(id, recv, rv, &avs);
                     return self.apply_recv_overloaded(id, avs, rv);
                 }
                 // (a method of an impl for the reference the receiver is, `impl Tr for &str`'s `"x".m()`: Self is the
@@ -14667,7 +14706,7 @@ impl Inf<'_> {
         {
             return self.known(Ty::Unit);
         }
-        let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 1));
+        let callee = callee.map(|id| self.pick_method_overload(id, recv, rv, &avs));
         if tf.is_empty() && let Some(id) = callee && let Some(result) = self.open_trait_call(id, &avs, rv) {
             return result;
         }
@@ -14856,7 +14895,7 @@ impl Inf<'_> {
     }
 
     /// 配列 / スライスの受け手の組み込みメソッド
-    fn seq_method(&mut self, r: u32, el: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
+    fn seq_method(&mut self, recv: &Expr, r: u32, el: u32, n: &str, tf: &Vec<GArg>, args: &[Expr]) -> u32 {
         let mut avs = vec![];
         for a in args {
             avs.push(self.expr(a));
@@ -15165,7 +15204,7 @@ impl Inf<'_> {
                 };
                 // (of the impls of one trait for the slice or array that the trait's arguments tell apart, `impl
                 // Scale<i32> for [u8]` beside `impl Scale<f32> for [u8]`: the one the arguments take, as of a number's)
-                let id = self.pick_by_trait_args(id, &avs, 1);
+                let id = self.pick_method_overload(id, recv, receiver, &avs);
                 // (impls of a trait of the program's for slices of two number types the literal element may yet be,
                 // `[1, 2].m()` with `impl M for [u8]` and `impl M for [u16]`: not the first's, which would make the
                 // literal a u8. rustc's probe leaves `{integer}` open: a later `let _c: u16 = a[0];` takes the
