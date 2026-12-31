@@ -10828,6 +10828,7 @@ impl Program {
             (Ty::Struct(sid), "Copy")
                 if !self.structs[sid as usize].args.is_empty()
                     && base_name(t) != Some("PhantomData")
+                    && !(base_name(t) == Some("Discriminant") && self.is_prelude_struct(sid))
                     && !self.closure_of_struct.contains_key(&self.base_of(sid))
                     && !self.is_tuple(sid)
                     && self.impls.contains(&(self.base_of(sid), "Copy".to_string())) =>
@@ -32857,6 +32858,12 @@ impl Program {
     /// Whether the struct (an instance of one) is the prelude's, not a program's own of the name
     pub fn is_prelude_struct(&self, sid: u32) -> bool {
         self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+    }
+
+    /// Whether the struct is one of std's that are Copy whatever their type arguments are, `PhantomData<T>`
+    pub fn is_always_copy(&self, sid: u32) -> bool {
+        self.is_prelude_struct(sid)
+            && matches!(crate::prelude::unrenamed(&self.structs[self.base_of(sid) as usize].name), "PhantomData" | "NonNull" | "Discriminant")
     }
 
     /// Whether std has `impl From<src> for Box<inner>`, of the ones code generation makes itself: `From<T> for Box<T>`;

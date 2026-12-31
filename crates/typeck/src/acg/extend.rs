@@ -25,28 +25,35 @@ fn acts(e: &Expr, all: bool) -> bool {
     found
 }
 
-/// Whether the index has to be evaluated before the argument of `vs[index].extend(..)`, which assigns or doesn't
-fn index_is_first(index: &Expr, assigns: bool) -> bool {
-    let settled = match index {
-        Expr::Lit(..) => true,
-        // (extend_indexed's own)
-        Expr::Path(None, path) => ident_of(path).is_some_and(|name| name.starts_with("<index ")),
-        _ => false,
+/// What the index evaluates: a range's bounds, or the index itself
+fn index_values(index: &Expr) -> impl Iterator<Item = &Expr> {
+    let (first, second) = match index {
+        Expr::Range(start, end, _) => (start.as_deref(), end.as_deref()),
+        _ => (Some(index), None),
     };
-    !settled && (assigns || acts(index, true))
+    // (not a literal, nor extend_indexed's own)
+    first.into_iter().chain(second).filter(|value| match value {
+        Expr::Lit(..) => false,
+        Expr::Path(None, path) => ident_of(path).is_none_or(|name| !name.starts_with("<index ")),
+        _ => true,
+    })
 }
 
-/// The indices in the place e that are evaluated before the argument, in their order
-fn first_indices<'e>(e: &'e Expr, assigns: bool, out: &mut Vec<&'e Expr>) {
+/// Whether the index has to be evaluated before the argument of `vs[index].extend(..)`, which assigns or doesn't
+fn index_is_first(index: &Expr, assigns: bool) -> bool {
+    index_values(index).any(|value| assigns || acts(value, true))
+}
+
+/// The indices in the place e, in the order of their evaluation. The answer is what is indexed first
+fn indices_of<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> &'e Expr {
     match e {
-        Expr::Paren(x) | Expr::Field(x, ..) | Expr::Unary(_, x, _) => first_indices(x, assigns, out),
+        Expr::Paren(x) | Expr::Field(x, ..) | Expr::Unary(_, x, _) => indices_of(x, out),
         Expr::Index(x, index, _) => {
-            first_indices(x, assigns, out);
-            if index_is_first(index, assigns) {
-                out.push(index);
-            }
+            let indexed = indices_of(x, out);
+            out.push(index);
+            indexed
         }
-        _ => {}
+        _ => e,
     }
 }
 
@@ -304,40 +311,70 @@ impl Cx<'_> {
         }
     }
 
-    /// `vs[slot()].extend(items())`: the receiver's indices that the program computes, before the argument
+    /// Whether what the place e indexes is a value of std's that derefs to shared data alone, `cell.borrow()[slot()]` or
+    /// an Rc's: an error (E0596), which the ordinary call tells
+    fn is_shared_indexed(&self, e: &Expr) -> bool {
+        let indexed = indices_of(e, &mut vec![]);
+        !matches!(indexed, Expr::Path(..)) && matches!(self.peek(indexed), Some(Ty::Struct(sid)) if self.prog.is_prelude_struct(sid)
+            && self.prog.std_method(sid, "deref").is_some() && self.prog.std_method(sid, "deref_mut").is_none())
+    }
+
+    /// `vs[slot()].extend(items())`: the receiver's indices that the program computes, before the argument, and before
+    /// them what is evaluated before them (`table()[slot()]`, `vs[i][{ i += 1; 0 }]`)
     #[cold]
     #[inline(never)]
     fn extend_indexed(&mut self, mc: &Expr, expected: Option<Ty>) -> R<V> {
-        // (names that no source writes)
-        fn named(e: &Expr, assigns: bool, count: &mut usize) -> Expr {
+        const INDEXED: &str = "<indexed>";
+        // (names that no source writes. `first` counts the indices that are still to be named)
+        fn named(e: &Expr, first: &mut usize, count: &mut usize) -> Expr {
             match e {
-                Expr::Paren(x) => Expr::Paren(Box::new(named(x, assigns, count))),
-                Expr::Field(x, name, at) => Expr::Field(Box::new(named(x, assigns, count)), name.clone(), *at),
-                Expr::Unary(op, x, at) => Expr::Unary(op.clone(), Box::new(named(x, assigns, count)), *at),
+                Expr::Paren(x) => Expr::Paren(Box::new(named(x, first, count))),
+                Expr::Field(x, name, at) => Expr::Field(Box::new(named(x, first, count)), name.clone(), *at),
+                Expr::Unary(op, x, at) => Expr::Unary(op.clone(), Box::new(named(x, first, count)), *at),
                 Expr::Index(x, index, at) => {
-                    let x = Box::new(named(x, assigns, count));
-                    if !index_is_first(index, assigns) {
+                    let x = Box::new(named(x, first, count));
+                    if *first == 0 {
                         return Expr::Index(x, index.clone(), *at);
                     }
-                    *count += 1;
-                    Expr::Index(x, Box::new(path_expr(&format!("<index {count}>"))), *at)
+                    *first -= 1;
+                    let mut value = |e: &Expr| {
+                        if index_values(e).next().is_none() {
+                            return Box::new(e.clone());
+                        }
+                        *count += 1;
+                        Box::new(path_expr(&format!("<index {count}>")))
+                    };
+                    let index = match &**index {
+                        Expr::Range(start, end, closed) => Box::new(Expr::Range(start.as_deref().map(&mut value), end.as_deref().map(&mut value), *closed)),
+                        index => value(index),
+                    };
+                    Expr::Index(x, index, *at)
                 }
-                e => e.clone(),
+                Expr::Path(..) => e.clone(),
+                _ => path_expr(INDEXED),
             }
         }
         let Expr::MethodCall(receiver, method, types, margs, at) = mc else { return err(SP, "internal: no extend call") };
         let assigns = acts(&margs[0], false);
-        let place = named(receiver, assigns, &mut 0);
+        let mut indices = vec![];
+        let indexed = indices_of(receiver, &mut indices);
+        // (up to the last one that acts, which the ones before it may depend on)
+        indices.truncate(indices.iter().rposition(|index| index_is_first(index, assigns)).map_or(0, |last| last + 1));
+        let place = named(receiver, &mut indices.len(), &mut 0);
         let call = self.keep_expr(Expr::MethodCall(Box::new(place), method.clone(), types.clone(), margs.clone(), *at));
         self.copy_lets(mc, call);
         self.scopes.push(vec![]);
-        let mut indices = vec![];
-        first_indices(receiver, assigns, &mut indices);
-        for (k, index) in indices.into_iter().enumerate() {
-            let name = format!("<index {}>", k + 1);
-            let t = self.peek(index);
+        let mut first: Vec<(String, &Expr)> = vec![];
+        if !matches!(indexed, Expr::Path(..)) {
+            first.push((INDEXED.to_string(), indexed));
+        }
+        for (k, value) in indices.into_iter().flat_map(index_values).enumerate() {
+            first.push((format!("<index {}>", k + 1), value));
+        }
+        for (name, e) in first {
+            let t = self.peek(e);
             self.bk_frame();
-            let given = self.expr(index, t);
+            let given = self.expr(e, t);
             let srcs = self.bk_frame_end();
             let (v, t) = given?;
             if t == Ty::Never {
@@ -345,7 +382,7 @@ impl Cx<'_> {
                 return Ok((None, Ty::Never));
             }
             self.bind(name.clone(), t, v);
-            self.bk_def_named(&name, &srcs, index);
+            self.bk_def_named(&name, &srcs, e);
         }
         let result = self.expr(call, expected)?;
         self.pop_scope();
@@ -376,7 +413,7 @@ impl Cx<'_> {
         if !self.prog.struct_item.get(base).is_some_and(|&item| item >= self.prog.std_items_from) {
             return Ok(None);
         }
-        if has_first_index(receiver, &margs[0]) {
+        if has_first_index(receiver, &margs[0]) && !self.is_shared_indexed(receiver) {
             return self.extend_indexed(mc, expected).map(Some);
         }
         let bname = self.prog.structs[base].name.clone();

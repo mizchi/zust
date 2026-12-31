@@ -1,5 +1,6 @@
 // `extend` of std's collections, whose items are the collection's or references to `Copy` ones: as a method, by a path
 // and by a bound, beside `Extend` impls of the program's. The items tell the collection's type
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, LinkedList, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -97,6 +98,28 @@ fn in_order() {
     let mut rows = [[String::new(), String::new()], [String::new(), String::new()]];
     rows[said("e", 1)][said("f", 0)].extend(said("g", vec!["x", "y"]));
     println!("{:?}", rows);
+    // (an index that a later one changes, and what is indexed)
+    let mut cube = vec![vec![vec![0u8], vec![]], vec![vec![5], vec![]]];
+    let mut i = 0;
+    cube[i][{
+        i = 1;
+        0
+    }]
+    .extend([1u8]);
+    cube[i - 1..][i][{
+        i = 0;
+        i
+    }]
+    .extend(&[i as u8 + 6]);
+    println!("{:?} {}", cube, i);
+    first(said("h", &mut cube))[said("i", 1)].extend(said("j", [2u8]));
+    let cell = RefCell::new(cube);
+    cell.borrow_mut()[said("k", 1)][said("l", 1)].extend(said("m", 3..5));
+    println!("{:?}", cell);
+}
+fn first(v: &mut Vec<Vec<Vec<u8>>>) -> &mut Vec<Vec<u8>> {
+    print!("first ");
+    &mut v[0]
 }
 
 fn main() {

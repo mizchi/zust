@@ -29675,7 +29675,7 @@ fn extend_by_a_path_and_by_a_bound() {
 #[test]
 fn extend_in_a_generic_fn() {
     let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
-    let table = "use std::{collections::*, fmt::Debug};\n\
+    let table = "use std::{collections::*, fmt::Debug, marker::PhantomData, mem::{discriminant, Discriminant}, ptr::NonNull};\n\
                  fn make<T: Default>() -> T { T::default() }\n\
                  struct Row<T> { cells: Vec<Option<T>> }\n\
                  fn main() {}\n";
@@ -29690,6 +29690,12 @@ fn extend_in_a_generic_fn() {
         ("fn f<T: Into<u8>>(t: T, xs: &[u8]) -> Vec<u8> { let mut v = Vec::new(); v.extend(xs); v.push(t.into()); v } fn g() -> Vec<u8> { f(1u8, &[2]) }", ""),
         ("fn f<T: Debug>(t: T) -> Vec<Option<u8>> { let a = [Some(1)]; let mut v = Vec::new(); v.extend(a.iter()); v } fn g() -> Vec<Option<u8>> { f(1u8) }", ""),
         ("fn f() -> usize { let values = vec![make()]; let mut v = Vec::new(); v.extend(&values); let mut m = BTreeMap::<String, String>::new(); m.extend(values.iter().cloned()); v.len() }", ""),
+        ("fn f<T>(xs: &[PhantomData<T>]) -> usize { let mut v = Vec::new(); v.extend(xs); v.push(PhantomData::<T>); v.len() } fn g() -> usize { f::<String>(&[PhantomData]) + f::<u8>(&[]) }", ""),
+        ("fn f<T>(xs: &[(u8, NonNull<T>)]) -> usize { let mut v = Vec::new(); v.extend(xs.iter()); v.push((1, NonNull::<T>::dangling())); v.len() } fn g() -> usize { f::<String>(&[]) }", ""),
+        ("fn f<T>(xs: &[Discriminant<Option<T>>]) -> usize { let mut v = Vec::new(); v.extend(xs); v.push(discriminant(&None::<T>)); v.len() } fn g() -> usize { f::<String>(&[]) }", ""),
+        ("fn f<T>(xs: &[PhantomData<T>]) -> usize { let mut v = Vec::new(); v.extend(xs.iter().map(|x| x)); v.len() } fn g() -> usize { f::<u8>(&[]) }", "cannot infer type parameter `T`"),
+        ("trait Numbers { fn rev(&self) -> std::slice::Iter<'static, u8>; } impl<T> Numbers for Vec<T> { fn rev(&self) -> std::slice::Iter<'static, u8> { [1u8, 2].iter() } } \
+          fn f<T>(xs: &Vec<T>) -> Vec<u8> { let mut v = Vec::new(); v.extend(xs.rev()); v.push(3u8); v } fn g() -> Vec<u8> { f::<String>(&vec![]) }", ""),
         ("fn f<T>(xs: &[T]) -> Vec<T> { let mut v = Vec::new(); v.extend(xs); v } fn g() -> Vec<u8> { f(&[1u8]) }", "mismatched types"),
         ("fn f<T>(xs: &[Option<T>]) { let mut v: Vec<Option<T>> = Vec::new(); v.extend(xs); }", "(E0277)"),
     ] {
@@ -29723,6 +29729,10 @@ fn extend_borrows_what_the_items_do() {
         ("fn f() -> usize { let mut m: BTreeMap<&u8, u8> = BTreeMap::new(); { let n = 1; let a = BTreeMap::from([(&n, 0)]); m.extend(&a); } m.len() }", "(E0597)"),
         ("fn f() -> usize { let mut w = W { v: Vec::new() }; w.v.push(&text()); w.v.len() }", "(E0716)"),
         ("fn f() { let mut w = W { v: Vec::new() }; w.v.push(&text()); }", ""),
+        ("fn at(v: &mut Vec<Vec<u8>>, k: usize) { let i = || k; id(v)[i()].extend([1u8]); v.push(vec![]); } fn id<T>(t: &mut T) -> &mut T { t }", ""),
+        ("fn at(v: &mut Vec<Vec<u8>>) { id(v)[v.len() - 1].extend([1u8]); } fn id<T>(t: &mut T) -> &mut T { t }", "cannot use `v` because it was mutably borrowed"),
+        ("fn at(v: &std::cell::RefCell<Vec<Vec<u8>>>, k: usize) { let i = || k; v.borrow()[i()].extend([1u8]); }", "(E0596)"),
+        ("fn at(v: &Vec<Vec<u8>>, k: usize) { let (i, w) = (|| k, || v); w()[i()].extend([1u8]); }", "as mutable"),
     ] {
         let errors = check(&format!("{table}{body}\n"));
         let right = if wrong.is_empty() { errors.is_empty() } else { errors.len() == 1 && errors[0].line == 6 && errors[0].msg.contains(wrong) };

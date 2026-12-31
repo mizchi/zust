@@ -236,6 +236,7 @@ impl Solver<'_> {
         match self.shape[root as usize] {
             None => self.number(root).map(|_| true),
             Some(Shape::Known(Ty::Str | Ty::Slice(_) | Ty::Dyn(_) | Ty::Box(_)) | Shape::Slc(_) | Shape::Bx(_)) => Some(false),
+            Some(Shape::Known(Ty::Struct(base)) | Shape::Adt(base, ..)) if self.prog.is_always_copy(base) => Some(true),
             Some(Shape::Known(t)) => Some(self.prog.implements(t, "Copy")),
             Some(Shape::Ref(mutable, _)) => Some(!mutable),
             Some(Shape::Ptr(..)) => Some(true),
@@ -264,7 +265,7 @@ impl Solver<'_> {
         fn holds(prog: &crate::program::Program, t: Ty, given: Ty, depth: u32) -> bool {
             t == given || depth < 8 && match t {
                 Ty::Array(element, _) => holds(prog, *element, given, depth + 1),
-                Ty::Struct(sid) => prog.structs[sid as usize].args.iter().any(|&arg| holds(prog, arg, given, depth + 1)),
+                Ty::Struct(sid) => !prog.is_always_copy(sid) && prog.structs[sid as usize].args.iter().any(|&arg| holds(prog, arg, given, depth + 1)),
                 _ => false,
             }
         }

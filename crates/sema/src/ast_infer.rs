@@ -8301,16 +8301,20 @@ impl Inf<'_> {
     #[inline(never)]
     fn gives_uncopied(&mut self, e: &Expr) -> bool {
         let Some(root) = self.s.root.filter(|_| self.own_body.is_some() && !self.env.params.is_empty()) else { return false };
+        let prog = self.prog;
+        // (a method of the program's trait may be named so too, `rev` of a `Vec<T>`)
+        let is_own = |name: &str| prog.user_traits.iter().filter_map(|tr| prog.traits.get(tr)).flatten()
+            .any(|&method| prog.names[method as usize].rsplit("::").next() == Some(name));
         let mut e = crate::program::strip_parens(e);
         loop {
             e = crate::program::strip_parens(match e {
                 Expr::Ref(false, inner) => inner,
                 Expr::MethodCall(receiver, method, types, ..) if types.is_empty() && matches!(method.as_str(), "iter" | "into_iter"
-                    | "rev" | "skip" | "take" | "step_by" | "filter" | "skip_while" | "take_while" | "inspect" | "as_slice" | "fuse") => receiver,
+                    | "rev" | "skip" | "take" | "step_by" | "filter" | "skip_while" | "take_while" | "inspect" | "as_slice" | "fuse")
+                    && !is_own(method) => receiver,
                 _ => break,
             });
         }
-        let prog = self.prog;
         let sig = &prog.sigs[root as usize];
         if sig.params.len() != self.param_vars.len() {
             return false;
@@ -8336,7 +8340,7 @@ impl Inf<'_> {
                 Ty::Param(k) => prog.sigs[root as usize].generics.get(k as usize).is_some_and(|(name, _)| prog.lacks_copy_bound(root, name)),
                 Ty::Array(element, _) => uncopied(prog, root, *element, depth + 1),
                 Ty::Struct(sid) if prog.is_tuple(prog.base_of(sid)) || prog.is_prelude_struct(sid) => {
-                    prog.structs[sid as usize].args.iter().any(|&arg| uncopied(prog, root, arg, depth + 1))
+                    !prog.is_always_copy(sid) && prog.structs[sid as usize].args.iter().any(|&arg| uncopied(prog, root, arg, depth + 1))
                 }
                 _ => false,
             }
