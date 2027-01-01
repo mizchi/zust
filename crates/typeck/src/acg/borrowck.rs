@@ -6752,6 +6752,8 @@ impl Cx<'_> {
         if !sig.has_self || sig.trait_of.is_some() || sig.impl_trait.is_some() || sig.ret_from & crate::types::OPAQUE_FROM != 0
             || !prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
             || prog.fn_preds.get(&id).is_some_and(|p| !p.is_empty())
+            // (an elided lifetime is the receiver's: that of `(Cow<'_, str>, T)`, which the prelude's type does not show)
+            || sig.ret_from & (1 << 63 | 1) == 1 << 63 | 1
         {
             return false;
         }

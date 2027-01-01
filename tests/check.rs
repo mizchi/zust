@@ -30833,3 +30833,23 @@ fn a_result_of_an_alias_with_lifetimes_holds_what_its_lifetimes_say() {
         ("pub fn f() { let s = String::from(\"a\"); let v = vec![1u8]; let k = String::new(); let r = of(Inp(&v), Src(&s)); drop(s); use_((r, k)); }", Some("cannot move out of `s` because it is borrowed")),
     ]);
 }
+
+/// An elided lifetime beside a type parameter in a method's result is the receiver's, also where the prelude's type does
+/// not show it (`(Cow<'_, str>, T)`)
+#[test]
+fn an_elided_lifetime_beside_a_type_parameter_is_the_receivers() {
+    let moved = Some("cannot move out of `x` because it is borrowed");
+    check_last_lines("fn main() {}\n\
+         use std::borrow::Cow; pub struct S(String, Vec<u8>); pub fn use_<T>(_: T) {} pub fn s() -> S { S(String::new(), vec![]) }\n\
+         impl S { fn pair<T>(&self, t: T) -> (Cow<'_, str>, T) { (Cow::Borrowed(&self.0), t) } fn opt<T>(&self, t: T) -> Option<(T, Cow<'_, [u8]>)> { Some((t, Cow::Borrowed(&self.1))) }\n\
+         fn err<T>(&self, t: T) -> Result<T, Cow<'_, str>> { if self.1.is_empty() { Ok(t) } else { Err(Cow::Borrowed(&self.0)) } } fn mu<T>(&mut self, t: T) -> Vec<(Cow<'_, str>, T)> { vec![(Cow::Borrowed(&self.0), t)] }\n\
+         fn of<'a, T>(&self, t: T, u: &'a str) -> (Cow<'a, str>, T) { (Cow::Borrowed(u), t) } fn fixed<T>(&self, t: T) -> (Cow<'static, str>, T) { (Cow::Borrowed(\"a\"), t) } fn own<T>(&self, t: T) -> (T, Option<u8>) { (t, None) } }\n", &[
+        ("pub fn f() { let x = s(); let r = x.pair(1u8); drop(x); use_(r); }", moved),
+        ("pub fn f() { let x = s(); let r = x.opt(1u8); drop(x); use_(r); }", moved),
+        ("pub fn f() { let x = s(); let r = x.err(1u8); drop(x); use_(r); }", moved),
+        ("pub fn f() { let mut x = s(); let r = x.mu(1u8); drop(x); use_(r); }", Some("cannot use `x` because it was mutably borrowed")),
+        ("pub fn f() { let x = s(); let r = x.of(1u8, \"a\"); drop(x); use_(r); }", None),
+        ("pub fn f() { let x = s(); let r = x.fixed(1u8); drop(x); use_(r); }", None),
+        ("pub fn f() { let x = s(); let r = x.own(1u8); drop(x); use_(r); }", None),
+    ]);
+}
