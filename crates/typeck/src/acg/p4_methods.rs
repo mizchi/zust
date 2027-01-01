@@ -563,6 +563,8 @@ impl Cx<'_> {
                         // (not a blanket impl's method whose bounds hold of the String itself, `impl<T: ?Sized +
                         // ToTokens> Spanned for T` (quote): rustc's probe takes it at the String, Self = String)
                         && !self.blanket_holds_of(id, rt)
+                        // (nor one of a trait that the String has an impl of, whose default method is the String's own)
+                        && !self.own_default_method(sid, &name)
                         // The primitive lookup can return a different blanket method with the same name.
                         && !(self.prog.blanket_all.contains_key(&name)
                             && self.prog.self_default_method(sid, &name)

@@ -43,6 +43,7 @@ mod exhaust;
 mod held;
 mod mut_recv;
 mod simd;
+mod stored;
 pub use p9_inline::{inline_candidate, Inline, MAX_TOKENS};
 #[allow(unused_imports)]
 pub use p1_expr::*;

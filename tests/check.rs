@@ -30496,3 +30496,360 @@ fn a_call_takes_the_fn_bound_of_its_arity() {
         }
     }
 }
+
+/// Each case is the last line of a program that starts with `header`: what it is refused with there, or None
+fn check_last_lines(header: &str, cases: &[(&str, Option<&str>)]) {
+    let line = header.lines().count() + 1;
+    for (case, expected) in cases {
+        let options = Options { jobs: 1, edition: 2021, ..Options::default() };
+        let errors = Session::new(options).check(&format!("{header}{case}\n"));
+        match expected {
+            None => assert!(errors.is_empty(), "{case}: {errors:?}"),
+            Some(text) => assert!(
+                errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(text),
+                "{case}: {errors:?}"
+            ),
+        }
+    }
+}
+
+/// A result written `Self` in an impl of `P<'a>` names 'a: what an argument of that lifetime borrows lives as long as
+/// the result
+#[test]
+fn a_result_written_self_borrows_by_the_impls_lifetimes() {
+    check_last_lines("fn main() {}\n\
+         #[derive(Clone, Copy)] pub struct P<'a> { s: &'a str }\n\
+         impl<'a> P<'a> {\n\
+         fn new(s: &'a str) -> Self { P { s } } fn with(self, s: &'a str) -> Self { P { s } } fn opt(s: &'a str) -> Option<Self> { Some(P { s }) }\n\
+         fn id(self) -> Self { self } fn text(self) -> &'a str { self.s } fn len(s: &str) -> usize { s.len() } fn any(_: &str) -> Self { P { s: \"\" } }\n\
+         fn add(&mut self, s: &'a str) -> &mut Self { self.s = s; self }\n\
+         }\n\
+         pub trait Mk { fn mk(s: &str) -> Self; }\n\
+         impl Mk for P<'static> { fn mk(_: &str) -> Self { P { s: \"\" } } }\n", &[
+        ("pub fn f() { let s = String::new(); let p = P::new(&s); drop(s); p.id(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let p = P::new(\"a\").with(&s); drop(s); p.id(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let p = P::opt(&s); drop(s); p.is_some(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let p = P { s: &s }; let q = p.id(); drop(s); q.id(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() -> P<'static> { let s = String::new(); P::new(&s) }", Some("E0515")),
+        ("pub fn f() { let p; { let s = String::new(); p = P::new(&s); } p.id(); }", Some("E0597")),
+        ("pub fn f() { let mut s = String::new(); let p = P::new(&s); s.push('a'); p.id(); }", Some("E0502")),
+        ("pub fn f() { let s = String::new(); let mut p = P::new(\"a\"); p.add(&s).add(\"b\"); drop(s); p.id(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let p = P::new(&s); p.id(); drop(s); }", None),
+        ("pub fn f() { let s = String::new(); let p = P::any(&s); drop(s); p.id(); }", None),
+        ("pub fn f() { let s = String::new(); let p: P<'static> = Mk::mk(&s); drop(s); p.id(); }", None),
+        ("pub fn f() { let s = String::new(); let n = P::len(&s); drop(s); n.min(1); }", None),
+        ("pub fn f() { let s = String::new(); let t = P::new(&s).text(); drop(s); t.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f(s: &str) -> P<'_> { let p = P::new(s); p.id() }", None),
+    ]);
+}
+
+/// The result `V::Value` of a method holds what self borrows only where V's bounds, a where clause or an argument tie
+/// it to the impl's lifetimes (serde_json's `ignore_value` and `deserialize_any`)
+#[test]
+fn a_result_by_a_bound_that_the_impls_lifetimes_do_not_tie_is_apart_from_self() {
+    check_last_lines("fn main() {}\n\
+         pub trait Visit<'de>: Sized { type Value; fn text(self, s: &'de str) -> Self::Value; fn size(self, n: usize) -> Self::Value; }\n\
+         pub struct L<'a> { s: &'a str }\n\
+         impl<'a> L<'a> {\n\
+         fn new(s: &'a str) -> Self { L { s } }\n\
+         fn size<'any, V: Visit<'any>>(&mut self, v: V) -> Result<V::Value, u8> { Ok(v.size(self.s.len())) }\n\
+         fn text<V: Visit<'a>>(&mut self, v: V) -> Result<V::Value, u8> { Ok(v.text(self.s)) }\n\
+         fn shorter<'b, V: Visit<'b>>(&mut self, v: V) -> V::Value where 'a: 'b { v.text(self.s) }\n\
+         fn made<V: From<&'a str>>(&mut self) -> V { self.s.into() }\n\
+         fn plain<V>(&self, v: V) -> V { v }\n\
+         }\n\
+         pub struct Own; impl<'de> Visit<'de> for Own { type Value = &'de str; fn text(self, s: &'de str) -> &'de str { s } fn size(self, _: usize) -> &'de str { \"\" } }\n", &[
+        ("pub fn f<'de, V: Visit<'de>>(k: String, v: V) -> Result<V::Value, u8> { let mut l = L::new(&k); l.size(v) }", None),
+        ("pub fn f<'de, V: Visit<'de>>(k: String, v: V) -> Result<V::Value, u8> { let mut l = L::new(&k); let r = l.size(v)?; Ok(r) }", None),
+        ("pub fn f() { let s = String::new(); let mut l = L::new(&s); let r = l.size(Own); drop(s); r.is_ok(); }", None),
+        ("pub fn f() { let s = String::new(); let l = L::new(&s); let r = l.plain(\"a\"); drop(s); r.len(); }", None),
+        ("pub fn f() { let s = String::new(); let mut l = L::new(&s); let r: String = l.made(); drop(s); r.len(); }", None),
+        ("pub fn f() { let s = String::new(); let mut l = L::new(&s); let r = l.text(Own); drop(s); r.is_ok(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let mut l = L::new(&s); let r = l.shorter(Own); drop(s); r.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let mut l = L::new(&s); let r: &str = l.made(); drop(s); r.len(); }", Some("cannot move out of `s` because it is borrowed")),
+    ]);
+}
+
+/// A `&mut self` method keeps of an argument `K: Seed<'de>` only what the impl for the argument's type ties to 'de:
+/// `Slot<'m, 'de>` is written to through its 'm, which the map never holds (toml_datetime's key)
+#[test]
+fn what_a_mut_self_method_keeps_of_an_argument_of_its_own_type_parameter() {
+    check_last_lines("fn main() {}\n\
+         pub trait Seed<'de>: Sized { type Value; fn go(self, s: &'de str) -> Self::Value; }\n\
+         pub trait Map<'de> { fn key<K: Seed<'de>>(&mut self, seed: K) -> Option<K::Value>; fn size(&mut self) -> usize; }\n\
+         pub struct M<'a>(&'a str, Vec<&'a str>);\n\
+         impl<'de> Map<'de> for M<'de> { fn key<K: Seed<'de>>(&mut self, seed: K) -> Option<K::Value> { Some(seed.go(self.0)) } fn size(&mut self) -> usize { 1 } }\n\
+         impl<'a> M<'a> { fn keep<K: Into<&'a str>>(&mut self, k: K) { self.1.push(k.into()); } fn show<K: AsRef<str>>(&mut self, k: K) -> usize { k.as_ref().len() } }\n\
+         pub struct Slot<'m, 'de>(&'m mut Option<&'de str>);\n\
+         impl<'m, 'de> Seed<'de> for Slot<'m, 'de> { type Value = (); fn go(self, s: &'de str) { *self.0 = Some(s); } }\n\
+         pub struct Key<'de>(&'de str);\n\
+         impl<'de> Seed<'de> for Key<'de> { type Value = &'de str; fn go(self, _: &'de str) -> &'de str { self.0 } }\n", &[
+        ("pub fn f<'de, V: Map<'de>>(v: &mut V) -> Option<&'de str> { let mut key = None; v.key(Slot(&mut key))?; if key.is_some() { return key; } v.size(); None }", None),
+        ("pub fn f<'de, V: Map<'de>>(v: &mut V) { let mut a = None; let mut b = None; v.key(Slot(&mut a)); v.key(Slot(&mut b)); println!(\"{a:?}{b:?}\"); v.size(); }", None),
+        ("pub fn f() { let mut m = M(\"a\", vec![]); let mut k = None; m.key(Slot(&mut k)); k = None; m.size(); println!(\"{k:?}\"); }", None),
+        ("pub fn f() { let p = String::new(); let mut m = M(&p, vec![]); let s = String::new(); m.show(&s); drop(s); m.size(); }", None),
+        ("pub fn f() { let p = String::new(); let mut m = M(&p, vec![]); let s = String::new(); m.keep(s.as_str()); drop(s); m.size(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let mut m = M(\"a\", vec![]); let s = String::new(); let r = m.key(Key(&s)); drop(s); r.is_some(); }", Some("cannot move out of `s` because it is borrowed")),
+    ]);
+}
+
+/// Of a struct with fields of both, the loan that the tied field was given is kept, also where it is one of the place
+/// that the untied one borrows: `Two { o: &s, k: first(&s) }`
+#[test]
+fn what_a_mut_self_method_keeps_of_a_struct_with_tied_and_untied_fields() {
+    check_last_lines("fn main() {}\n\
+         pub trait Seed<'de> { fn get(&self) -> &'de u8; }\n\
+         pub struct R<'de>(Vec<&'de u8>); impl<'de> R<'de> { fn add<K: Seed<'de>>(&mut self, k: K) { self.0.push(k.get()); } }\n\
+         pub struct Two<'x, 'de> { o: &'x String, k: &'de u8 } impl<'x, 'de> Seed<'de> for Two<'x, 'de> { fn get(&self) -> &'de u8 { self.k } }\n\
+         impl<'x, 'de> Two<'x, 'de> { fn new(o: &'x String, k: &'de u8) -> Self { Two { o, k } } fn same<'a>(o: &'a String, k: &'a u8) -> Two<'a, 'a> { Two { o, k } } }\n\
+         pub struct Out<'x: 'de, 'de>(&'x String, &'de u8); impl<'x, 'de> Seed<'de> for Out<'x, 'de> { fn get(&self) -> &'de u8 { self.1 } }\n\
+         pub struct Mu<'x, 'de>(&'x mut Vec<&'de u8>, &'de u8); impl<'x, 'de> Seed<'de> for Mu<'x, 'de> { fn get(&self) -> &'de u8 { self.0[0] } }\n\
+         pub static B: u8 = 1; pub fn first(s: &String) -> &u8 { &s.as_bytes()[0] }\n", &[
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two { o: &s, k: &B }); drop(s); r.0.len(); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two::new(&s, &B)); drop(s); r.0.len(); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let z: &u8 = &B; let mut r = R(vec![]); let t = Two { o: &s, k: z }; r.add(t); drop(s); r.0.len(); }", None),
+        ("pub fn f() { let mut w = vec![&B]; let mut r = R(vec![]); r.add(Mu(&mut w, &B)); drop(w); r.0.len(); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two { o: &s, k: first(&s) }); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); let o = &s; r.add(Two { k: first(o), o }); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two::new(&s, first(&s))); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two::same(&s, &B)); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); let t = Two { o: &s, k: first(&s) }; r.add(t); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Out(&s, &B)); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut w = vec![first(&s)]; let mut r = R(vec![]); r.add(Mu(&mut w, &B)); drop(w); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+    ]);
+}
+
+/// A lifetime given to an alias that does not use it (`type Byte<'a> = u8`) is not one of the regions of a result, which
+/// may leave another out: `(Cow<str>, &'static Byte<'static>)` borrows the argument
+#[test]
+fn a_result_written_with_an_alias_of_an_unused_lifetime_borrows_what_it_leaves_out() {
+    check_last_lines("fn main() {}\n\
+         use std::borrow::Cow;\n\
+         pub type Byte<'unused> = u8; pub type Names<'a> = Vec<Cow<'a, str>>; pub struct W<'a>(&'a str); pub static N: u8 = 3;\n\
+         pub struct Ag<'a> { s: &'a str }\n\
+         pub fn cow(a: Ag<'_>) -> (Cow<str>, &'static Byte<'static>) { (Cow::Borrowed(a.s), &N) }\n\
+         pub fn names(a: Ag<'_>) -> (Cow<str>, Names<'static>, Byte<'static>) { (Cow::Borrowed(a.s), vec![], 1) }\n\
+         pub fn own(a: Ag<'_>) -> (W, &'static Byte<'static>) { (W(a.s), &N) }\n\
+         pub fn text(_: Ag<'_>) -> (String, &'static u8) { (String::new(), &N) }\n\
+         impl<'a> Ag<'a> { fn of(&self) -> (Cow<str>, &'static Byte<'static>) { (Cow::Borrowed(self.s), &N) } }\n", &[
+        ("pub fn f() { let s = String::new(); let r = cow(Ag { s: &s }); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let r = names(Ag { s: &s }); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let r = own(Ag { s: &s }); drop(s); r.1.count_ones(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let g = Ag { s: &s }; let r = g.of(); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let r = text(Ag { s: &s }); drop(s); r.0.len(); }", None),
+    ]);
+}
+
+/// `self: Box<Self>` of a default method takes the box of a Self, where a reference and the box implement the trait too
+#[test]
+fn a_default_method_with_a_boxed_receiver_is_of_what_the_box_holds() {
+    check_last_lines("fn main() {}\n\
+         pub trait Tr { fn unbox(self: Box<Self>) -> Self where Self: Sized { *self } } impl Tr for u8 {} impl Tr for Box<u8> {} impl Tr for &'static u8 {}\n\
+         pub trait Two { fn unbox2(self: Box<Self>) -> Self where Self: Sized { *self } } impl Two for u8 {} impl Two for &'static u8 {}\n", &[
+        ("pub fn f() -> u8 { let n = Box::new(7u8).unbox(); n + 1 }", None),
+        ("pub fn f() -> u8 { let f = |b: Box<u8>| b.unbox(); f(Box::new(3)) + 1 }", None),
+        ("pub fn f() -> u8 { let f = |b: Box<u8>| b.unbox2(); f(Box::new(3)) + 1 }", None),
+        ("pub fn f() -> bool { let n = Box::new(7u8).unbox(); n }", Some("expected `bool`, found `u8`")),
+    ]);
+}
+
+/// A closure's result holds what a value that it captured borrows only where it is made of it: the position read out of
+/// a moved cursor is a number
+#[test]
+fn a_closure_holds_of_a_captured_value_only_what_its_result_takes() {
+    check_last_lines("fn main() {}\n\
+         #[derive(Clone)] pub struct Co<'s> { s: &'s str, pos: usize }\n\
+         #[derive(Clone)] pub enum En<'s> { A(Co<'s>), B(Co<'s>) }\n", &[
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = Co { s: &g, pos: 1 }; Some(t).map(|t| { let c = c; (t, c.pos) }) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = Co { s: &g, pos: 1 }; Some(t).map(|t| match c { Co { pos, .. } => (t, pos) }) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = Co { s: &g, pos: 1 }; Some(t).map(move |t| (t, c.pos)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = En::A(Co { s: &g, pos: 1 }); Some(t).map(|t| match c { En::A(c) => (t, c.pos), En::B(c) => (t, c.pos) }) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = Some(Co { s: &g, pos: 1 }); Some(t).map(|t| { let Some(c) = c else { return (t, 1) }; (t, c.pos) }) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = vec![Co { s: &g, pos: 1 }]; Some(t).map(|t| (t, c.into_iter().map(|c| c.pos).sum::<usize>())) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = En::A(Co { s: &g, pos: 1 }); Some(t).map(|t| match c { En::A(c) => (c.s, c.pos), En::B(c) => (t, c.pos) }) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = vec![Co { s: &g, pos: 1 }]; Some(t).map(|t| { let mut n = t; for c in c { n = c.s; } n }) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let c = Co { s: &g, pos: 1 }; Some(t).map(move |t| if c.pos > 1 { t } else { c.s }) }; drop(r); }", Some("E0597")),
+    ]);
+}
+
+/// A closure that calls a trait's default method, a blanket impl's, a `dyn`'s or a number's holds of the receiver what
+/// the method's signature says its result borrows, as an inherent method's
+#[test]
+fn a_closure_that_calls_a_traits_method_holds_what_the_methods_signature_says() {
+    check_last_lines("fn main() {}\n\
+         use std::rc::Rc;\n\
+         pub struct Q<'s> { s: &'s str, n: u8 }\n\
+         pub trait Df<'s> { fn me(&self) -> &Q<'s>; fn arg<'t>(&self, t: &'t str) -> &'t str { t } fn own(&self) -> &str { \"\" } fn src(&self) -> &'s str { self.me().s } fn st(&self) -> &'static str { \"\" } fn opt<'t>(&self, t: &'t str) -> Option<&'t str> { Some(t) } fn both<'t>(&'t self, t: &'t str) -> &'t str { t } fn this(&self) -> &Self { self } fn any<T>(&self, t: T) -> T { t } }\n\
+         impl<'s> Df<'s> for Q<'s> { fn me(&self) -> &Q<'s> { self } }\n\
+         pub trait Bl { fn barg<'t>(&self, t: &'t str) -> &'t str; fn bown(&self) -> &str; }\n\
+         impl<X> Bl for X { fn barg<'t>(&self, t: &'t str) -> &'t str { t } fn bown(&self) -> &str { \"\" } }\n\
+         pub trait Dy { fn darg<'t>(&self, t: &'t str) -> &'t str { t } fn down(&self) -> &str { \"\" } } impl Dy for Q<'_> {} impl Dy for u8 {}\n", &[
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|t| v.arg(t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|t| v.any(v.n)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|_| v.st()) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).and_then(|t| v.opt(t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|t| v.this().arg(t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|t| Df::arg(&v, t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|t| <Q as Df>::arg(&v, t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|t| v.barg(t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; let f = |t| v.arg(t); f(t) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Rc::new(Q { s: &g, n: 1 }); Some(t).map(|t| v.arg(t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Box::new(Q { s: &g, n: 1 }); Some(t).map(|t| v.barg(t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Box::new(1u8) as Box<dyn Dy>; Some(t).map(|t| v.darg(t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = 1u8; Some(t).map(|t| v.darg(t)) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = String::new(); Some(t).map(|t| v.barg(t)) }; drop(r); }", None),
+        ("pub fn f<'t, T: Df<'t>>(v: T, t: &'t str) -> Option<&'t str> { Some(t).map(|t| v.arg(t)) }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|_| v.src()) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|_| v.own()) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|_| <Q as Df>::own(&v)) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|t| v.both(t)) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|_| v.this().n) }; drop(r); }", None),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Q { s: &g, n: 1 }; Some(t).map(|_| v.bown()) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Box::new(Q { s: &g, n: 1 }); Some(t).map(|_| v.src()) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = Box::new(1u8) as Box<dyn Dy>; Some(t).map(|_| v.down()) }; drop(r); }", Some("E0597")),
+        ("pub fn f() { let t = \"a\"; let r = { let g = String::new(); let v = 1u8; Some(t).map(|_| v.down()) }; drop(r); }", Some("E0597")),
+    ]);
+}
+
+/// What `c.mesh().format(&f)` stores is held by the chart at the chain's start only where the argument's lifetime is
+/// one of the chart's: the mesh's own 'b ends with the chain (plotters'
+/// `configure_mesh().y_label_formatter(&..).draw()`)
+#[test]
+fn what_a_chain_of_mut_self_calls_stores_reaches_the_start_by_its_lifetimes() {
+    check_last_lines("fn main() {}\n\
+         pub struct Chart<'a> { names: Vec<&'a str> }\n\
+         pub struct Mesh<'a, 'b> { f: Option<&'b dyn Fn(u8) -> u8>, t: &'b mut Chart<'a> }\n\
+         impl<'a> Chart<'a> { fn mesh(&mut self) -> Mesh<'a, '_> { Mesh { f: None, t: self } } fn series(&mut self) {} fn names(&mut self) -> &mut Vec<&'a str> { &mut self.names } fn me(&mut self) -> &mut Self { self } }\n\
+         impl<'a, 'b> Mesh<'a, 'b> { fn format(&mut self, f: &'b dyn Fn(u8) -> u8) -> &mut Self { self.f = Some(f); self } fn name(&mut self, n: &'a str) -> &mut Self { self.t.names.push(n); self } fn draw(&mut self) {} }\n", &[
+        ("pub fn f() { let data = String::new(); let mut c = Chart { names: vec![] }; c.mesh().format(&|v| data.len() as u8 + v).draw(); drop(data); c.series(); }", None),
+        ("pub fn f() { let data = String::new(); let mut c = Chart { names: vec![] }; c.me().mesh().name(\"a\").format(&|v| data.len() as u8 + v).draw(); drop(data); c.series(); }", None),
+        ("pub fn f() { let data = String::new(); let mut c = Chart { names: vec![] }; c.mesh().name(&data).draw(); drop(data); c.series(); }", Some("cannot move out of `data` because it is borrowed")),
+        ("pub fn f() { let data = String::new(); let mut c = Chart { names: vec![] }; c.mesh().format(&|v| v).name(&data).draw(); drop(data); c.series(); }", Some("cannot move out of `data` because it is borrowed")),
+        ("pub fn f() { let data = String::new(); let mut c = Chart { names: vec![] }; c.me().names().push(&data); drop(data); c.series(); }", Some("cannot move out of `data` because it is borrowed")),
+        ("pub fn f() { let data = String::new(); let mut c = Chart { names: vec![] }; let g = |v| data.len() as u8 + v; let mut m = c.mesh(); m.format(&g); drop(data); m.draw(); }", Some("cannot move out of `data` because it is borrowed")),
+    ]);
+}
+
+/// A default method of a generic trait, `fn all(&self) -> Vec<T>` of `trait Src<T>`, gives what the receiver's impl
+/// says T is, for Self the type that rustc's probe takes
+#[test]
+fn the_arguments_of_a_trait_that_gives_a_default_method_are_its_impls() {
+    check_last_lines("fn main() {}\n\
+         use std::rc::Rc;\n\
+         pub trait Src<T> { fn one(&self) -> T; fn pair(&self) -> (u8, T) { (1, self.one()) } fn all(&self) -> Vec<T> { vec![self.one()] } fn of(&self, t: T) -> Option<T> { Some(t) } fn by(self) -> Vec<T> where Self: Sized { vec![self.one()] } }\n\
+         #[derive(Clone, Copy)] pub struct Q(u8); impl Src<u16> for Q { fn one(&self) -> u16 { 1 } }\n\
+         pub struct W<X>(X); impl<X: Clone> Src<Option<X>> for W<X> { fn one(&self) -> Option<X> { Some(self.0.clone()) } }\n\
+         impl Src<bool> for String { fn one(&self) -> bool { true } } impl Src<i8> for &'static str { fn one(&self) -> i8 { 1 } } impl Src<char> for u8 { fn one(&self) -> char { 'a' } }\n\
+         impl Src<i64> for &u8 { fn one(&self) -> i64 { 1 } } impl<T: Copy, const N: usize> Src<T> for [T; N] { fn one(&self) -> T { self[0] } } impl<T: Clone> Src<T> for Vec<T> { fn one(&self) -> T { self[0].clone() } }\n\
+         pub fn given<T, U: Src<T>>(u: U) -> T { u.one() } pub fn u16s(_: Vec<u16>) {}\n", &[
+        ("pub fn f() { let f = || Q(1).all(); u16s(f()); }", None),
+        ("pub fn f() { let r = Some(1).map(|_| Q(1).pair()); let (_, n) = r.unwrap(); let _: u16 = n; }", None),
+        ("pub fn f() { Q(1).of(3); }", None),
+        ("pub fn f() { let v: Vec<_> = (0..2).map(|_| Q(1).by()).collect(); u16s(v.concat()); }", None),
+        ("pub fn f() { let f = || Rc::new(Q(1)).all(); u16s(f()); }", None),
+        ("pub fn f() { let f = || W(\"a\").all(); let _: Vec<Option<&str>> = f(); }", None),
+        ("pub fn f() { let s = String::new(); let f = || s.pair(); let (_, b) = f(); let _: bool = b; }", None),
+        ("pub fn f() { let f = || \"a\".pair(); let (_, b) = f(); let _: i8 = b; }", None),
+        ("pub fn f() { \"a\".of(1); }", None),
+        ("pub fn f() { let f = || \"a\".all(); let _: Vec<i8> = f(); }", None),
+        ("pub fn f() { let n = &1u8; let f = || n.pair(); let (_, b) = f(); let _: char = b; }", None),
+        ("pub fn f() { let n = &1u8; let f = || n.by(); let _: Vec<i64> = f(); }", None),
+        ("pub fn f() { let n = 1u8; let f = || n.by(); let _: Vec<char> = f(); }", None),
+        ("pub fn f() { let n = &1u8; let f = || (&n).pair(); let (_, b) = f(); let _: i64 = b; }", None),
+        ("pub fn f() { let a = [1, 2]; a.of(3u64); let _: u64 = a[0]; }", None),
+        ("pub fn f() { let a = [1, 2]; let r: u16 = given(a); let _: u16 = a[0].max(r); }", None),
+        ("pub fn f() { let v = vec![1, 2]; v.of(3u64); let _: u64 = v[0]; }", None),
+        ("pub fn f() { let f = || Q(1).pair(); let (_, n) = f(); let _: u8 = n; }", Some("mismatched types: expected `u8`, found `u16`")),
+        ("pub fn f() { let r: Vec<u8> = Q(1).all(); }", Some("the trait bound `Q: Src<u8>` is not satisfied (E0277)")),
+        ("pub fn f() { Q(1).of(\"a\"); }", Some("mismatched types: expected `u16`, found `&str`")),
+        ("pub fn f() { let n = &1u8; let _: Vec<char> = n.by(); }", Some("the trait bound `&u8: Src<char>` is not satisfied (E0277)")),
+    ]);
+}
+
+/// `s.span()` of a String is the blanket impl's where its trait is in scope, also by a glob, and not the default method
+/// of another trait that the String and the str have an impl of (bon-macros, beside quote's `IdentFragment`)
+#[test]
+fn a_strings_method_is_of_the_trait_in_scope_beside_a_default_method_of_another() {
+    check_last_lines("fn main() {}\n\
+         mod fragment { pub trait Fragment { fn n(&self) -> u8; fn span(&self) -> Option<u8> { Some(self.n()) } }\n\
+         impl Fragment for String { fn n(&self) -> u8 { 1 } } impl Fragment for str { fn n(&self) -> u8 { 2 } } }\n\
+         mod spanned { pub trait Tokens {} impl Tokens for String {} impl Tokens for str {} pub trait Spanned { fn span(&self) -> bool; }\n\
+         impl<T: ?Sized + Tokens> Spanned for T { fn span(&self) -> bool { true } } }\n\
+         mod all { pub use crate::spanned::Spanned; }\n", &[
+        ("pub fn f(s: String) -> bool { use crate::spanned::Spanned; s.span() }", None),
+        ("pub fn f(s: String) -> bool { use crate::all::*; s.span() }", None),
+        ("pub fn f(s: String) -> Option<u8> { use crate::fragment::Fragment; s.span() }", None),
+        ("pub fn f(s: Box<String>) -> Option<u8> { use crate::fragment::Fragment; s.span() }", None),
+        ("pub fn f(s: String) -> Option<u8> { use crate::spanned::Spanned; s.span() }", Some("mismatched types: expected `Option<u8>`, found `bool`")),
+        ("pub fn f(s: String) -> bool { use crate::fragment::Fragment; s.span() }", Some("mismatched types: expected `bool`, found `Option<u8>`")),
+    ]);
+}
+
+/// A result whose trait objects and written lifetimes are all `'static` holds nothing of a `&mut` argument or of self,
+/// nor of what they hold (rustls' `emit_server_kx(&mut flight, ..) -> Result<Box<dyn ActiveKeyExchange>, Error>`)
+#[test]
+fn a_result_of_static_objects_and_lifetimes_holds_nothing_of_what_is_passed() {
+    check_last_lines("fn main() {}\n\
+         use std::borrow::Cow; use std::error::Error;\n\
+         pub struct H(String); pub struct Fl<'a>(&'a mut H); impl<'a> Fl<'a> { fn new(h: &'a mut H) -> Self { Fl(h) } } pub struct W<'a>(&'a str);\n\
+         pub trait Kx { fn g(&self) -> u8 { 1 } } pub struct K0; impl Kx for K0 {} pub trait Kt<T> { fn g(&self) -> Option<T> { None } } impl<T> Kt<T> for K0 {} pub trait Kl<'a> { fn g(&self) -> Option<&'a u8> { None } } impl<'a> Kl<'a> for K0 {}\n\
+         pub type Res<T> = Result<T, Box<dyn Error>>; pub type Obj<'a> = Box<dyn Kx + 'a>;\n\
+         impl Fl<'_> { fn obj(&mut self) -> Box<dyn Kx> { Box::new(K0) } fn res(&mut self) -> Res<String> { Ok(self.0.0.clone()) } fn txt(&mut self) -> Cow<'static, str> { Cow::Borrowed(\"a\") } fn w(&mut self) -> W<'static> { W(\"a\") } fn both(&self) -> (Cow<'static, str>, W<'_>) { (Cow::Borrowed(\"a\"), W(&self.0.0)) }\n\
+         fn held(&self) -> Box<dyn Kx + '_> { Box::new(K0) } fn al(&self) -> Obj<'_> { Box::new(K0) } fn kt(&self) -> Box<dyn Kt<&u8>> { Box::new(K0) } fn kl(&self) -> Box<dyn Kl<'_>> { Box::new(K0) } fn cow(&self) -> Cow<'_, str> { Cow::Borrowed(&self.0.0) } }\n\
+         pub fn emit(_: &mut Fl<'_>, _: &'static str) -> Result<Box<dyn Kx>, u8> { Ok(Box::new(K0)) } pub fn run(_: &mut Fl<'_>) -> Res<u8> { Ok(1) } pub fn call(_: &Fl<'_>) -> Box<dyn Fn(&str) -> u8> { Box::new(|_| 1) } pub fn conv(_: &Fl<'_>) -> Box<dyn Kt<u8>> { Box::new(K0) } pub fn use_<T>(_: T) {}\n", &[
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = emit(&mut p, \"a\"); drop(h); use_(r); }", None),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = run(&mut p); drop(h); use_(r); }", None),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = call(&p); drop(h); use_(r); }", None),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = conv(&p); drop(h); use_(r); }", None),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.obj(); drop(h); use_(r); }", None),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.res(); drop(h); use_(r); }", None),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.txt(); drop(h); use_(r); }", None),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.w(); drop(h); use_(r); }", None),
+        ("pub fn f() -> Res<String> { let mut h = H(String::new()); let mut p = Fl::new(&mut h); p.res() }", None),
+        ("pub fn f() -> Result<Box<dyn Kx>, u8> { let mut h = H(String::new()); let mut p = Fl::new(&mut h); emit(&mut p, \"a\") }", None),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.both(); drop(h); use_(r); }", Some("cannot use `h` because it was mutably borrowed")),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.held(); drop(h); use_(r); }", Some("cannot use `h` because it was mutably borrowed")),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.al(); drop(h); use_(r); }", Some("cannot use `h` because it was mutably borrowed")),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.kt(); drop(h); use_(r); }", Some("cannot use `h` because it was mutably borrowed")),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.kl(); drop(h); use_(r); }", Some("cannot use `h` because it was mutably borrowed")),
+        ("pub fn f() { let mut h = H(String::new()); let mut p = Fl::new(&mut h); let r = p.cow(); drop(h); use_(r); }", Some("cannot use `h` because it was mutably borrowed")),
+    ]);
+}
+
+/// An alias with lifetimes, `DeTable<'i>` of `type DeTable<'i> = Map<Cow<'i, str>, DeValue<'i>>`, writes each region of
+/// the type it stands for (toml's `let doc = document(&mut input, source, errors); doc`)
+#[test]
+fn a_result_of_an_alias_with_lifetimes_holds_what_its_lifetimes_say() {
+    check_last_lines("fn main() {}\n\
+         use std::borrow::Cow; use std::collections::BTreeMap; pub type Ds<'i> = Cow<'i, str>; pub type Dt<'i> = BTreeMap<u8, (Ds<'i>, Dv<'i>)>; pub enum Dv<'i> { A(Cow<'i, str>), B(u8) } pub type Res<T> = Result<T, Box<dyn std::error::Error>>;\n\
+         #[derive(Clone, Copy)] pub struct Src<'i>(pub &'i str); pub struct Inp<'e>(pub &'e [u8]); pub fn use_<T>(_: T) {}\n\
+         pub fn doc<'i>(i: &mut Inp<'_>, s: Src<'i>) -> Option<Dt<'i>> { use_((i.0, s)); None } pub fn text<'i>(_: &mut Inp<'_>, s: Src<'i>) -> Ds<'i> { Cow::Borrowed(s.0) } pub fn of<'i>(_: Inp<'_>, s: Src<'i>) -> Option<Ds<'i>> { Some(Cow::Borrowed(s.0)) } pub fn two<'i>(_: &String, s: Src<'i>) -> (Dt<'i>, u8) { use_(s); (BTreeMap::new(), 1) } pub fn left<'i>(_: &String, s: Src<'i>) -> Res<Ds<'i>> { Ok(Cow::Borrowed(s.0)) }\n", &[
+        ("pub fn f<'i>(s: Src<'i>) -> Option<Dt<'i>> { let v = vec![1u8]; let mut i = Inp(&v); let r = doc(&mut i, s); r }", None),
+        ("pub fn f<'i>(s: Src<'i>) -> Ds<'i> { let v = vec![1u8]; let mut i = Inp(&v); let r = text(&mut i, s); r }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let v = vec![1u8]; let k = String::new(); let r = of(Inp(&v), Src(&s)); drop(v); use_((r, k)); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let v = vec![1u8]; let k = String::new(); let r = two(&k, Src(&s)); drop(k); use_((r, v)); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let v = vec![1u8]; let k = String::new(); let r = left(&k, Src(&s)); drop(k); use_((r, v)); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let v = vec![1u8]; let k = String::new(); let r = two(&k, Src(&s)); drop(s); use_((r, v)); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let v = vec![1u8]; let k = String::new(); let r = of(Inp(&v), Src(&s)); drop(s); use_((r, k)); }", Some("cannot move out of `s` because it is borrowed")),
+    ]);
+}
+
+/// An elided lifetime beside a type parameter in a method's result is the receiver's, also where the prelude's type does
+/// not show it (`(Cow<'_, str>, T)`)
+#[test]
+fn an_elided_lifetime_beside_a_type_parameter_is_the_receivers() {
+    let moved = Some("cannot move out of `x` because it is borrowed");
+    check_last_lines("fn main() {}\n\
+         use std::borrow::Cow; pub struct S(String, Vec<u8>); pub fn use_<T>(_: T) {} pub fn s() -> S { S(String::new(), vec![]) }\n\
+         impl S { fn pair<T>(&self, t: T) -> (Cow<'_, str>, T) { (Cow::Borrowed(&self.0), t) } fn opt<T>(&self, t: T) -> Option<(T, Cow<'_, [u8]>)> { Some((t, Cow::Borrowed(&self.1))) }\n\
+         fn err<T>(&self, t: T) -> Result<T, Cow<'_, str>> { if self.1.is_empty() { Ok(t) } else { Err(Cow::Borrowed(&self.0)) } } fn mu<T>(&mut self, t: T) -> Vec<(Cow<'_, str>, T)> { vec![(Cow::Borrowed(&self.0), t)] }\n\
+         fn of<'a, T>(&self, t: T, u: &'a str) -> (Cow<'a, str>, T) { (Cow::Borrowed(u), t) } fn fixed<T>(&self, t: T) -> (Cow<'static, str>, T) { (Cow::Borrowed(\"a\"), t) } fn own<T>(&self, t: T) -> (T, Option<u8>) { (t, None) } }\n", &[
+        ("pub fn f() { let x = s(); let r = x.pair(1u8); drop(x); use_(r); }", moved),
+        ("pub fn f() { let x = s(); let r = x.opt(1u8); drop(x); use_(r); }", moved),
+        ("pub fn f() { let x = s(); let r = x.err(1u8); drop(x); use_(r); }", moved),
+        ("pub fn f() { let mut x = s(); let r = x.mu(1u8); drop(x); use_(r); }", Some("cannot use `x` because it was mutably borrowed")),
+        ("pub fn f() { let x = s(); let r = x.of(1u8, \"a\"); drop(x); use_(r); }", None),
+        ("pub fn f() { let x = s(); let r = x.fixed(1u8); drop(x); use_(r); }", None),
+        ("pub fn f() { let x = s(); let r = x.own(1u8); drop(x); use_(r); }", None),
+    ]);
+}

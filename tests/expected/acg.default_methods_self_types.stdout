@@ -1,0 +1,16 @@
+(2, "String") (1, "String") (2, "&str") (101, "String")
+(1, "String") (2, "str") (2, "str")
+(2, "String") (2, "String")
+(3, "u8") (4, "&u8") (108, "&u8") (106, "u8")
+(6, "[u16; 2]") (5, "&[u16]")
+(53, "Vec<u8>") (151, "Vec<String>")
+[301, 301] 2
+(1, Some("a"))
+((1, false), (1, -6), (1, '\u{7}'), (1, -7))
+Some(['\u{7}']) Some([-7])
+[302, 302] [Some(1.5), Some(1.5)]
+Some(2) [[Some('a'), Some('a')]]
+Some(3) 8
+2 2
+Some(3) 1
+[u8; 2] true [u8; 2] false

@@ -3690,7 +3690,7 @@ fn mentions_in_value(e: &Expr, n: &str) -> bool {
 }
 
 /// e has a macro call, whose arguments `mentions` does not look into
-fn has_macro(e: &Expr) -> bool {
+pub(crate) fn has_macro(e: &Expr) -> bool {
     if matches!(e, Expr::Macro(..)) {
         return true;
     }
@@ -4670,6 +4670,11 @@ impl Cx<'_> {
         }
     }
 
+    /// What each of the fields of the struct owner in a local holds, of those it is known for
+    pub(crate) fn bk_known_fields(&self, local: u32, owner: u32) -> Option<&[(usize, Src)]> {
+        self.bk.local_fields.get(&local).filter(|known| !known.option && known.owner == owner).map(|known| known.fields.as_slice())
+    }
+
     fn bk_bind_call_fields(&mut self, local: u32, fields: CallFields) {
         let l = &self.bk.locals[local as usize];
         if !fields.shadow && l.mutable == Some(false) && !l.via_ref && (fields.option || l.ty == Ty::Struct(fields.owner)) {
@@ -5630,7 +5635,7 @@ impl Cx<'_> {
     /// The closure c, whose value is an rt, holds the reference `local` by value: a result that cannot hold the closure
     /// holds at most what is behind it, where the closure's value does (`let k = &self.config; .. |i| k.names[i]`)
     pub(crate) fn bk_confine_reference(&mut self, c: &Expr, local: u32, rt: Ty) {
-        let to = if self.bk_ty(rt).1 { self.bk_behind_capture(c, local, rt) } else { None };
+        let to = if self.bk_ty(rt).1 && !self.bk_leaves_contents(c, local, rt) { self.bk_behind_capture(c, local, rt) } else { None };
         if to != Some(local) {
             self.bk_confine_held(c as *const Expr as usize, local, to);
         }
@@ -6716,6 +6721,135 @@ impl Cx<'_> {
             && rs.slots.last().is_some_and(|ret| ret.iter().all(|&c| c == crate::types::R_STATIC))
     }
 
+    /// A program's own `&self` / `&mut self` method whose result is of type parameters that nothing in its signature
+    /// ties to the self type: `fn num<'any, V: Visitor<'any>>(&mut self, v: V) -> Result<V::Value, Error>` of an
+    /// `impl<'de, R: Read<'de>> Deserializer<R>` (serde_json). What self points to holds does not reach the result,
+    /// as it does with `V: Visitor<'de>`, whose `Value` can hold what R reads. (not a trait's method: the trait's
+    /// parameters are tied to Self)
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn bk_ret_apart_from_self(&self, id: u32) -> bool {
+        // (nothing in the type but its parameters and what they project can hold a reference)
+        fn of_params(prog: &Program, t: Ty, depth: u32) -> bool {
+            match t {
+                _ if depth > 16 => false,
+                Ty::Param(_) => true,
+                Ty::Assoc(a) => matches!(a.base, Ty::Param(_)) && !a.name.contains("#targs"),
+                Ty::Box(i) | Ty::Array(i, _) => of_params(prog, *i, depth + 1),
+                Ty::Struct(s) if !is_view(prog, s) && !prog.closure_of_struct.contains_key(&prog.base_of(s))
+                    && crate::program::adt_region_count(prog, prog.base_of(s)) == 0 =>
+                {
+                    prog.structs[s as usize].args.iter().all(|&a| of_params(prog, a, depth + 1))
+                }
+                t => !has_refs(prog, t, 0),
+            }
+        }
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if !prog.has_param(sig.ret) || !of_params(prog, sig.ret, 0) {
+            return false;
+        }
+        if !sig.has_self || sig.trait_of.is_some() || sig.impl_trait.is_some() || sig.ret_from & crate::types::OPAQUE_FROM != 0
+            || !prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
+            || prog.fn_preds.get(&id).is_some_and(|p| !p.is_empty())
+            // (an elided lifetime is the receiver's: that of `(Cow<'_, str>, T)`, which the prelude's type does not show)
+            || sig.ret_from & (1 << 63 | 1) == 1 << 63 | 1
+        {
+            return false;
+        }
+        self.names_apart_from_self(sig, sig.ret, &[])
+    }
+
+    /// The method id of a trait of the program's (a declaration's or a blanket impl's) ties its result by nothing to
+    /// what the type that implements it holds, nor to the borrow of `self`: `fn cut<'t>(&self, t: &'t str) -> &'t str`.
+    /// What the trait itself is parameterized over may be in that type
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn trait_ret_apart_from_self(&self, id: u32) -> bool {
+        use crate::types::{OPAQUE_FROM, R_ELIDED, R_ELIDED_ADT, R_STATIC};
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let by_ref = match sig.params.first() {
+            Some(Ty::Ref(_, Ty::Param(_))) => true,
+            Some(Ty::Param(_)) => false,
+            _ => return false,
+        };
+        if !sig.has_self || sig.ret_from & (1 << 63 | OPAQUE_FROM | 1) != 1 << 63 || prog.fn_preds.get(&id).is_some_and(|p| !p.is_empty()) {
+            return false;
+        }
+        let of_trait = sig.trait_of.as_deref().and_then(|t| prog.trait_ngen.get(t)).map_or(0, |&n| n as usize);
+        let mut outer: Vec<&str> = sig.generics.iter().take(of_trait).map(|g| g.0.as_str()).collect();
+        // (its own region is one that nothing names, and elision doesn't give it to the result; with no lifetime written
+        // every one is elided)
+        if let Some(rs) = sig.regions.as_deref() {
+            let known = |&c: &u8| c <= R_STATIC || c == R_ELIDED || c == R_ELIDED_ADT && self.no_lifetimes(sig.ret, 0);
+            if rs.slots.len() != sig.params.len() + 1 || !rs.ret_proj.is_empty() || by_ref && rs.slots[0] != [R_ELIDED]
+                || !rs.slots.last().is_some_and(|r| r.iter().all(known))
+            {
+                return false;
+            }
+            outer.extend(rs.lts.iter().take(rs.outer as usize).map(String::as_str));
+        }
+        self.names_apart_from_self(sig, sig.ret, &outer)
+    }
+
+    /// Nothing in the signature sig ties a parameter or a lifetime that its result of type ret names to the self type,
+    /// nor to one of outer
+    fn names_apart_from_self(&self, sig: &crate::program::FnSig, ret: Ty, outer: &[&str]) -> bool {
+        let prog = self.prog;
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+        let regions = sig.regions.as_deref();
+        // (the names two of which something relates: a bound's with its parameter, those of one parameter's type)
+        let mut ties: Vec<Vec<&str>> = vec![];
+        for (name, bounds) in &sig.generics {
+            let mut tie = vec![name.as_str()];
+            tie.extend(bounds.iter().flat_map(|b| b.split(|c: char| !word(c))).filter(|w| {
+                *w != "'static" && *w != "'_" && (w.starts_with('\'') || *w == "Self" || sig.generics.iter().any(|g| g.0 == *w))
+            }));
+            ties.push(tie);
+        }
+        // (a lifetime in a bound and none known of the signature: not told whose it is)
+        if regions.is_none() && ties.iter().flatten().any(|w| w.starts_with('\'')) {
+            return false;
+        }
+        let of_type = |t: Ty, slots: Option<&Vec<u8>>| -> Vec<&str> {
+            let params = sig.generics.iter().enumerate().filter(|(k, _)| prog.names_param(t, *k as u8)).map(|(_, g)| g.0.as_str());
+            let lifetimes = slots.into_iter().flatten().filter_map(|&c| regions?.lts.get(c as usize).map(String::as_str));
+            params.chain(lifetimes).collect()
+        };
+        for (i, &t) in sig.params.iter().enumerate() {
+            ties.push(of_type(t, regions.and_then(|r| r.slots.get(i))));
+        }
+        let mut reached = vec!["Self"];
+        reached.extend(outer);
+        reached.extend(ties[sig.generics.len()].iter());
+        if let Some(r) = regions {
+            let name = |c: u8| r.lts.get(c as usize).map(String::as_str);
+            reached.extend(r.self_slots.iter().filter_map(|&c| name(c)));
+            ties.extend(r.outlives.iter().chain(r.derived.iter().map(|d| (d.1, d.2)).collect::<Vec<_>>().iter())
+                .map(|&(a, b)| [a, b].into_iter().filter_map(name).collect()));
+            ties.extend(r.ty_outlives.iter().map(|(t, c)| (t, *c)).chain(r.derived_ty.iter().map(|d| (&d.1, d.2)))
+                .map(|(t, c)| std::iter::once(t.as_str()).chain(name(c)).collect()));
+        }
+        loop {
+            let n = reached.len();
+            for tie in &ties {
+                if tie.iter().any(|w| reached.contains(w)) {
+                    for &w in tie {
+                        if !reached.contains(&w) {
+                            reached.push(w);
+                        }
+                    }
+                }
+            }
+            if reached.len() == n {
+                break;
+            }
+        }
+        let result = of_type(ret, regions.and_then(|r| r.slots.last()));
+        !result.is_empty() && !result.iter().any(|w| reached.contains(w))
+    }
+
     /// of_params with no struct but `Poll` / `Option` / `Result` (nor a raw pointer): a prelude struct may hold a
     /// borrow its type does not show
     fn of_params_only(&self, t: Ty) -> bool {
@@ -7258,7 +7392,20 @@ impl Cx<'_> {
                 return true;
             }
         }
-        if !rc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT) || super::regionck::count(self.prog, sig.ret, 0) != Some(rc_named) {
+        if !rc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT) {
+            return false;
+        }
+        // (nor where a lifetime that an alias does not use is written for one that is left out, `(Cow<str>, &'b Byte<'b>)`
+        // of `type Byte<'a> = u8`)
+        if self.writes_unused_lifetimes(rc) {
+            return false;
+        }
+        let Some(regions) = super::regionck::count(self.prog, sig.ret, 0) else { return false };
+        let erased = self.erased_regions(sig.ret, 0);
+        // (an alias with lifetimes has one code for all that is in it, `DeTable<'i>` of `type DeTable<'i> = Map<Cow<'i,
+        // str>, DeValue<'i>>`: then no more types are written without a lifetime than have none)
+        let aliased = erased > 0 && regions == rc_named && rc.len() - rc_named <= self.unmarked_types(sig.ret, 0);
+        if regions + erased != rc_named && !aliased {
             return false;
         }
         if !pc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED || c == R_ELIDED_ADT) {
@@ -11331,7 +11478,7 @@ impl Cx<'_> {
         }
     }
 
-    fn bk_direct(&self, e: &Expr, out: &mut Vec<Src>) {
+    pub(crate) fn bk_direct(&self, e: &Expr, out: &mut Vec<Src>) {
         if let Some(&c) = self.bk.autoderef.get(&(e as *const Expr as usize)) {
             out.push(Src::Local(c));
             return;
@@ -11773,7 +11920,7 @@ impl Cx<'_> {
     /// A part of an aggregate whose type is want (bk_direct): `&x` of x a reference, where want is not a reference to
     /// x's type, is a deref coercion (`W { slice: &self }` with self: `&[T]`), which copies `*x`'s reference: it holds
     /// what x does, not a loan of x
-    fn bk_direct_part(&self, x: &Expr, want: Option<Ty>, out: &mut Vec<Src>) {
+    pub(crate) fn bk_direct_part(&self, x: &Expr, want: Option<Ty>, out: &mut Vec<Src>) {
         if let (Expr::Ref(_, inner), Some(w)) = (strip_paren(x), want) {
             if let Some(it @ Ty::Ref(..)) = self.peek(inner) {
                 if !matches!(w, Ty::Ref(_, i) if *i == it) {

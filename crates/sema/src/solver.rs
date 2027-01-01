@@ -5030,7 +5030,7 @@ impl<'p> Solver<'p> {
         }
         // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
         // of `F: Parser<I, O, E>`)
-        let known_subject = !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..) | Shape::Ref(..)))
+        let known_subject = !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..) | Shape::Ref(..) | Shape::Arr(..) | Shape::Slc(_)))
             || self.known_in_full_m::<true>(root, 0, &mut Default::default()));
         // A parser adapter can be the argument itself. Use its impl
         // bounds to relate it to the inner parser, whether the inner
@@ -5123,7 +5123,7 @@ impl<'p> Solver<'p> {
                 return true;
             }
         }
-        if !literal && !matches!(st, Ty::Struct(_) | Ty::Ptr(..) | Ty::Ref(..)) {
+        if !literal && !matches!(st, Ty::Struct(_) | Ty::Ptr(..) | Ty::Ref(..) | Ty::Array(..) | Ty::Slice(_)) {
             return false;
         }
         let mut vars = vec![None; *n];
