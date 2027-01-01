@@ -5,9 +5,96 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
-use std::ops::{AddAssign, BitXorAssign, Deref, DerefMut, MulAssign};
+use std::ops::{AddAssign, BitXorAssign, Deref, DerefMut, Index, IndexMut, MulAssign, RangeFrom};
 use std::rc::Rc;
 use std::sync::Mutex;
+
+trait Twice {
+    fn twice(&self) -> u8;
+}
+
+impl Twice for [u8; 2] {
+    fn twice(&self) -> u8 {
+        self[0] * 2
+    }
+}
+
+trait TwiceMut {
+    fn twice(&mut self) -> u8;
+    fn double(&mut self);
+}
+
+impl TwiceMut for [u8] {
+    fn twice(&mut self) -> u8 {
+        100
+    }
+    fn double(&mut self) {
+        for x in self {
+            *x *= 2;
+        }
+    }
+}
+
+/// Derefs to a text, and has ranges of its own, of its numbers
+struct Named {
+    name: String,
+    numbers: Vec<u8>,
+}
+
+impl Deref for Named {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Index<RangeFrom<usize>> for Named {
+    type Output = [u8];
+    fn index(&self, r: RangeFrom<usize>) -> &[u8] {
+        println!("index");
+        &self.numbers[r]
+    }
+}
+
+impl IndexMut<RangeFrom<usize>> for Named {
+    fn index_mut(&mut self, r: RangeFrom<usize>) -> &mut [u8] {
+        println!("index_mut");
+        &mut self.numbers[r]
+    }
+}
+
+struct Hook<F> {
+    hook: F,
+}
+
+trait Callback: Fn(u8) -> u8 {}
+
+impl<F: Fn(u8) -> u8> Callback for F {}
+
+fn both<F: FnMut(u8) -> u8 + Fn(u8) -> u8>(x: &B<Hook<F>>) -> u8 {
+    (x.hook)(1)
+}
+
+fn both_where<F>(x: &B<Hook<F>>) -> u8
+where
+    F: FnMut(u8) -> u8,
+    F: Fn(u8) -> u8,
+{
+    (x.hook)(2)
+}
+
+fn by_supertrait<F: Callback + FnMut(u8) -> u8>(x: &B<Hook<F>>) -> u8 {
+    (x.hook)(3)
+}
+
+fn by_mut<F: FnMut(u8) -> u8>(x: &mut B<Hook<F>>) -> u8 {
+    (x.hook)(4)
+}
+
+// (that nothing calls)
+fn both_unused<F: FnMut(u8) -> u8 + Fn(u8) -> u8>(x: &B<Hook<F>>, f: F, g: &F) -> u8 {
+    (x.hook)(1) + f(1) + g(1)
+}
 
 /// Derefs to a T, and says which way
 struct B<T> {
@@ -733,5 +820,40 @@ fn main() {
         let x = RefCell::new(b(held()));
         println!("{}", x.borrow().s.swap(5));
         println!("{}", x.borrow_mut().s.swap(6));
+    }
+    println!("== an array's own method before its slice's");
+    {
+        let x = b(([3u8, 4], 1));
+        println!("{}", x.0.twice());
+    }
+    {
+        let mut x = b(([3u8, 4], 1));
+        println!("{}", x.0.twice());
+        x.0.double();
+        println!("{:?}", x.zz);
+    }
+    println!("== ranges of a type's own that derefs to a text");
+    {
+        let mut x = Named { name: "abc".to_string(), numbers: vec![1, 2, 3] };
+        x[1..].double();
+        x[1..].reverse();
+        println!("{:?} {} {}", x.numbers, x[1..].len(), x.len());
+        let r = &mut x;
+        r[2..].double();
+        println!("{:?}", x.numbers);
+    }
+    println!("== an `FnMut` that is an `Fn` too");
+    {
+        let x = b(Hook { hook: |n: u8| n + 1 });
+        println!("{} {} {}", both(&x), both_where(&x), by_supertrait(&x));
+        let mut n = 0;
+        let mut x = b(Hook { hook: |k: u8| { n += k; n } });
+        println!("{} {}", by_mut(&mut x), by_mut(&mut x));
+    }
+    println!("== an index through nine pointers");
+    {
+        let x = Rc::new(Rc::new(Rc::new(Rc::new(Rc::new(Rc::new(Rc::new(Rc::new(Rc::new(vec![1])))))))));
+        let n: u8 = x[0];
+        println!("{} {}", n, std::mem::size_of_val(&x[0]));
     }
 }

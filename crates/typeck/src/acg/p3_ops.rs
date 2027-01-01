@@ -4134,7 +4134,7 @@ impl Cx<'_> {
 
     /// What a value of type t (through references) derefs to in one step, where that is or derefs to a str or a String
     fn text_step(&self, t: Ty) -> Option<Ty> {
-        self.deref_once(t).filter(|&target| self.derefs_to_text(target))
+        self.deref_once(t).filter(|&target| self.indexes_text(target))
     }
 
     /// What `*x` of an x: t (through references) is: what a Box holds, and the target of a struct's Deref. Not a Vec's

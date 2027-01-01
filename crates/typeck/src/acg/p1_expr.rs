@@ -10512,11 +10512,7 @@ impl Cx<'_> {
                     // nothing calls): the call is checked against the bound, its result a value of the bound's result
                     // type; `FnMut` borrows the callee mutably, `FnOnce` takes it. A bound of a program's trait whose
                     // supertrait is one (`C: Callback` of `trait Callback: Fn(u8) -> u8 {}`) is that one)
-                    let bound = self.prog.structs[sid as usize].placeholder.as_ref().and_then(|bs| {
-                        bs.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(k, _, _)| (k, b.clone()))).or_else(|| {
-                            bs.iter().find_map(|b| self.prog.callable_super_text(b)).and_then(|b| crate::ast_summary::parse_fn_bound(&b).map(|(k, _, _)| (k, b.into_owned())))
-                        })
-                    });
+                    let bound = self.prog.structs[sid as usize].placeholder.as_ref().and_then(|bs| self.callable_bound(bs));
                     if let (Some((kind, b)), true) = (bound, self.prog.is_placeholder(sid)) {
                         let (ps, ret) = self.dyn_fn_sig(&b).map_err(|e| self.at(SP, e))?;
                         // (the bound's arity and its parameters of primitive types. A placeholder's instance's type errors

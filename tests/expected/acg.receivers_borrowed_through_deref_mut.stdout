@@ -281,3 +281,27 @@ deref
 deref
 deref
 5
+== an array's own method before its slice's
+deref
+6
+deref
+6
+deref_mut
+([6, 8], 1)
+== ranges of a type's own that derefs to a text
+index_mut
+index_mut
+index
+[1, 6, 4] 2 3
+index_mut
+[1, 6, 8]
+== an `FnMut` that is an `Fn` too
+deref
+deref
+deref
+2 3 4
+deref_mut
+deref_mut
+4 8
+== an index through nine pointers
+1 1

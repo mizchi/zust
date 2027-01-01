@@ -5396,7 +5396,7 @@ impl Cx<'_> {
         }
         // (`v[1..].iter()`: 範囲の添字の受け手は参照にする (自動参照)。文字列は str のメソッドが受ける)
         if let Expr::Index(b, ix, _) = strip_paren(recv) {
-            if matches!(&**ix, Expr::Range(..)) && method != "try_into" && !self.peek(b).is_some_and(|t| self.derefs_to_text(t)) {
+            if matches!(&**ix, Expr::Range(..)) && method != "try_into" && !self.peek(b).is_some_and(|t| self.indexes_text(t)) {
                 // (`&mut` for a `&mut self` method of the slice: `v[1..].first_mut()`, `v.get_mut(a..b)` as `v[..].get_mut(a..b)`)
                 // (not when a trait the program implements for the slice has a `&self` method of the name, which the
                 // shared autoref reaches before the `&mut` one: `s[1..].first_mut()` with `impl Shared for [u8]`)
@@ -10042,6 +10042,22 @@ impl Cx<'_> {
         false
     }
 
+    /// `x[a..b]` of an x: t is a str: t derefs to one (derefs_to_text), with no Index of its own on the way
+    pub(crate) fn indexes_text(&self, mut t: Ty) -> bool {
+        if !self.derefs_to_text(t) {
+            return false;
+        }
+        for _ in 0..8 {
+            let Ty::Struct(sid) = self.strip_refs(t) else { break };
+            if self.std_struct_name(sid) != "String" && self.prog.std_method(sid, "index").is_some() {
+                return false;
+            }
+            let Some(target) = self.deref_once(t) else { break };
+            t = target;
+        }
+        true
+    }
+
     /// `&mut *x` of the String that x: ty (a Box, a guard or another pointer with a `DerefMut`, through `&mut`s) points to
     fn string_behind(&self, x: &Expr, mut ty: Ty) -> Option<Expr> {
         let at = expr_start(x);
@@ -10090,6 +10106,10 @@ impl Cx<'_> {
         if let Some(id) = self.prog.prim_self_method(t, m) {
             if matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))) {
                 return true;
+            }
+            // (an array's own comes before its slice's)
+            if matches!(t, Ty::Array(..)) {
+                return false;
             }
         }
         // (an array's, of a trait implemented for its slice: `p.pair.bump()` with `impl Bump for [u8]`)

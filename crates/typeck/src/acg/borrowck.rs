@@ -5873,10 +5873,14 @@ impl Cx<'_> {
                 // (what an `Index` with no `IndexMut` gives, `m[&k]`)
                 (Proj::Index, Ty::Struct(sid)) if i > 0 && proj[i - 1] == Proj::Over && self.shared_index(sid).is_some() => {
                     let of = &self.prog.structs[sid as usize].args;
-                    let Some(did) = self.prog.std_method(sid, "index") else { return of.get(1).copied() };
-                    let Ty::Ref(_, i) = self.prog.sigs[did as usize].ret else { return None };
-                    let args: Vec<Option<Ty>> = of.iter().map(|&a| Some(a)).collect();
-                    self.prog.partial_subst(*i, &args)
+                    match self.prog.std_method(sid, "index") {
+                        Some(did) => {
+                            let Ty::Ref(_, i) = self.prog.sigs[did as usize].ret else { return None };
+                            let args: Vec<Option<Ty>> = of.iter().map(|&a| Some(a)).collect();
+                            self.prog.partial_subst(*i, &args)
+                        }
+                        None => *of.get(1)?,
+                    }
                 }
                 // (an element of the prelude's `Vec` / `VecDeque`, which index to their element)
                 (Proj::Index, Ty::Struct(sid)) if matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "Vec" | "VecDeque") => *self.prog.structs[sid as usize].args.first()?,

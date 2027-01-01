@@ -8145,7 +8145,8 @@ impl Inf<'_> {
     /// an Arc's index is what it points to's (`tokens[i..]` of a `&mut Arc<Vec<T>>` is a `[T]`), and so are those of a
     /// program's type with a `Deref`, a guard, a `Cow`, a `Pin`
     fn indexed(&mut self, mut v: u32) -> u32 {
-        for _ in 0..8 {
+        // (as many as rustc's recursion limit)
+        for _ in 0..128 {
             if let Some(pointee) = self.rc_pointee(v) {
                 v = pointee;
                 continue;
