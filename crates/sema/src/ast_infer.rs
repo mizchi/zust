@@ -4288,8 +4288,14 @@ impl Inf<'_> {
         let mut res = None;
         let n = b.stmts.len();
         let told = self.told();
+        // (a closure among a call's arguments waits for the others, one in a statement of a block there for nothing:
+        // `Some({ let f = |o: &O| vec![o.n]; total(&owner.map(f).unwrap_or_default()) })`)
+        let defer = std::mem::take(&mut self.defer);
         for (i, st) in b.stmts.iter().enumerate() {
             self.forget_told(told);
+            if i + 1 == n && matches!(st, Stmt::Expr(_, false)) {
+                self.defer = defer;
+            }
             // (the operators of a sum whose S an earlier statement gave, before the uses of their results)
             if !self.sum_ops.is_empty() {
                 self.link_sum_ops(false);
@@ -4585,6 +4591,7 @@ impl Inf<'_> {
                 Stmt::Item(_) => {}
             }
         }
+        self.defer = defer;
         self.scopes.pop();
         res.unwrap_or_else(|| self.known(Ty::Unit))
     }
@@ -4594,6 +4601,7 @@ impl Inf<'_> {
         if sig.trait_of.is_some() {
             vars[0] = Some(recv);
             self.callable_default_args(id, vars);
+            self.default_method_trait_args(id, vars);
         } else if let Some(st) = sig.self_ty {
             let k = self.known_g(st, vars);
             self.unify(k, recv);
@@ -4624,6 +4632,23 @@ impl Inf<'_> {
             let p0 = sig.params[0];
             let k = self.known_g(p0, vars);
             self.unify(k, recv);
+        }
+    }
+
+    /// The arguments of the program's generic trait that gives the receiver its default method id, where one impl of it
+    /// fits the receiver: `v.all()` of `trait Src<T> { fn all(&self) -> Vec<T> { .. } }` and `impl Src<u16> for V` is a
+    /// `Vec<u16>`, and a literal given for a `T` a u16
+    #[inline]
+    fn default_method_trait_args(&mut self, id: u32, vars: &mut [Option<u32>]) {
+        let prog = self.prog;
+        let Some(tr) = prog.sigs[id as usize].trait_of.as_deref() else { return };
+        if let Some(&count) = prog.trait_ngen.get(tr)
+            && count > 1 && vars.len() >= count && prog.impl_targs.contains_key(tr) && prog.user_traits.contains(tr)
+            && let Some(recv) = vars[0]
+        {
+            let args: Vec<u32> = vars[1..count].iter_mut().map(|v| *v.get_or_insert_with(|| self.var())).collect();
+            let root = self.gen_root;
+            self.hint_impl_args(recv, tr, &args, root, 0);
         }
     }
 
@@ -13513,6 +13538,18 @@ impl Inf<'_> {
             return self.adt(vec, vec![item]);
         }
         let mut rv = self.deref_expr(r);
+        // (a trait's default method where a reference implements the trait: of the type rustc's probe takes)
+        if named_trait.is_none() && !self.prog.ref_impl_defaults(n).is_empty()
+            && self.known_in_full(r, 0)
+            && let Some((id, own)) = self.resolve(r).and_then(|t| self.prog.ref_default_self(t, n))
+        {
+            let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
+            let own = self.known(own);
+            self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
+            let result = self.apply_recv(Some(id), avs, own);
+            self.turbofish = None;
+            return result;
+        }
         if r != rv && named_trait.is_none()
             && let referent = self.find(rv)
             && matches!(self.shape[referent as usize], Some(Shape::Arr(..) | Shape::Known(Ty::Array(..))))

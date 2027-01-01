@@ -1544,8 +1544,13 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         // (self_lts only of an impl for a reference, whose `self` is the reference: a self type with lifetimes by value
         // (syn's `Cursor<'a>`, Copy) holds what it holds, which a receiver through a deref (`cursor.ident()` of a
         // `StepCursor`) would give as a borrow of the local)
-        ret_from: ret_from(sig, self_ty, &owner.filter(|o| !o.is_trait && matches!(o.self_ty, TySyn::Ref(..))).and_then(|o| o.regions.as_deref())
-            .map(|r| r.self_slots.iter().filter_map(|&c| r.lts.get(c as usize).cloned()).collect::<Vec<_>>()).unwrap_or_default()),
+        ret_from: {
+            let named = |o: &Owner| o.regions.as_deref()
+                .map(|r| r.self_slots.iter().filter_map(|&c| r.lts.get(c as usize).cloned()).collect::<Vec<_>>()).unwrap_or_default();
+            ret_from(sig, self_ty, &owner.filter(|o| !o.is_trait && matches!(o.self_ty, TySyn::Ref(..))).map(named).unwrap_or_default(), &|| {
+                owner.filter(|o| !o.is_trait).map(named).unwrap_or_default()
+            })
+        },
         opaque_static: match &sig.ret {
             Some(PTy::Impl(bs)) => crate::regions::opaque_static_code(bs),
             // (`-> &'a impl Trait` with no lifetime bound: Program::opaque_ref_captures, which its callers' region
@@ -4334,6 +4339,17 @@ fn names_self(t: &PTy, depth: u32) -> bool {
     }
 }
 
+/// Whether a type has `Self` itself in it (`Self`, `Option<Self>`, `(Self, u8)`; not `Self::Item`)
+fn holds_self(t: &PTy) -> bool {
+    match t {
+        PTy::Path(None, p) => matches!(p.segs.as_slice(), [s] if s.name == "Self")
+            || p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) if holds_self(t)))),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => holds_self(i),
+        PTy::Tuple(ts) => ts.iter().any(holds_self),
+        _ => false,
+    }
+}
+
 /// Whether a type has an `impl Trait`, a macro or `_` in it, whose lifetimes the written type does not show (`dyn
 /// Trait` shows its own)
 fn hides_type(t: &PTy) -> bool {
@@ -4451,8 +4467,9 @@ fn outlived_by(sig: &PSig, ls: &mut Vec<String>) {
 
 /// SigSyn::ret_from: the elision rules (`&self` methods return borrows of self, else the only argument with
 /// lifetimes) and named lifetimes (`fn f<'a>(x: &'a T, y: &U) -> &'a T` borrows from x only)
-/// (self_lts: the lifetimes an impl's self type names, `'a` of `impl<'a, T> IntoIterator for &'a Stack<T>`)
-fn ret_from(sig: &PSig, self_ty: Option<&TySyn>, self_lts: &[String]) -> u64 {
+/// (self_lts: the lifetimes an impl's self type names, `'a` of `impl<'a, T> IntoIterator for &'a Stack<T>`; of_self: those
+/// of any impl's, which a result written `Self` names, `fn new(s: &'a str) -> Self` of `impl<'a> P<'a>`)
+fn ret_from(sig: &PSig, self_ty: Option<&TySyn>, self_lts: &[String], of_self: &dyn Fn() -> Vec<String>) -> u64 {
     const KNOWN: u64 = 1 << 63;
     // (an `async fn`'s future holds its parameters, so it borrows what each of them borrows: `show(&s)` keeps `s`
     // borrowed while the future lives, as rustc's opaque future that captures every lifetime)
@@ -4492,6 +4509,9 @@ fn ret_from(sig: &PSig, self_ty: Option<&TySyn>, self_lts: &[String]) -> u64 {
     }
     if opaque {
         return opaque_from(sig);
+    }
+    if holds_self(ret) {
+        rl.extend(of_self().into_iter().filter(|l| l != "'_"));
     }
     // (a lifetime declared to outlive one of the result's may be the result's too: `fn f<'a, 'b: 'a>(x: &'b T) -> &'a T`)
     // (and so may one a parameter's projection implies to: `<&'a &'b () as Tr>::Type`)

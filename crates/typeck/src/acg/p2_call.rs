@@ -9870,13 +9870,16 @@ impl Cx<'_> {
             }
             if matches!(recv_ty, Ty::Ref(true, _)) {
                 self.retain_receiver_sources(id, &args, &mut srcs);
+                self.keep_tied_sources(id, &args, &mut srcs);
             }
             // (a `&self` receiver is used at the call, after the arguments: what it holds is live while they are
             // made, as rustc's reborrow of it is (a `&mut self` one's two-phase borrow is activated there))
             if matches!(recv_ty, Ty::Ref(false, _)) && recv_is_place {
                 self.bk_acc(recv, borrowck::Acc::Read);
             }
-            self.bk_flow_into(recv, &srcs);
+            if srcs.is_empty() || !matches!(strip_paren(recv), Expr::MethodCall(..)) || self.reaches_start_of_chain(recv, id) {
+                self.bk_flow_into(recv, &srcs);
+            }
         }
         // (the arguments' and the reservation's loans end at the call, before a `&mut self` borrow is taken)
         if bk_op_temp {
@@ -13535,8 +13538,7 @@ impl Cx<'_> {
         if self.bk_on()
             && matches!(recv_ty, Ty::Ref(..))
             && at.is_some()
-            && self.bk_ret_names_no_region(id)
-            && !self.static_result(&self.prog.sigs[id as usize])
+            && (self.bk_ret_names_no_region(id) && !self.static_result(&self.prog.sigs[id as usize]) || self.bk_ret_apart_from_self(id))
         {
             let at = at.unwrap();
             let srcs: Vec<borrowck::Src> = self.bk.frames[at].drain(recv_mark.1..).collect();
@@ -13547,6 +13549,9 @@ impl Cx<'_> {
             }
             let mut keep: Vec<borrowck::Src> = vec![];
             let mut seen: Vec<u32> = vec![];
+            if !srcs.is_empty() && self.bk_ret_apart_from_self(id) {
+                return Some(apart_t0);
+            }
             for s in &srcs {
                 let l = match *s {
                     borrowck::Src::Loan(l) => self.bk.loans[l as usize].place.local,
@@ -13610,6 +13615,15 @@ impl Cx<'_> {
             } else {
                 None
             }
+        } else if at.is_some() && matches!(recv_ty, Ty::Ref(true, _)) && split.is_none() && !self.bk_ret_from(id, 0)
+            && self.static_result(&self.prog.sigs[id as usize])
+        {
+            // (the frames after the receiver's are of what a `&mut self` method may store; its two-phase borrow is held
+            // until the call as above)
+            if let Some(frame) = at.and_then(|i| self.bk.frames.get_mut(i)) {
+                frame.truncate(recv_mark.1);
+            }
+            return Some(apart_t0);
         } else {
             None
         };
@@ -19962,8 +19976,10 @@ impl Cx<'_> {
                     Some(("HashMap" | "BTreeMap", "get" | "get_mut" | "get_key_value" | "__get_by_borrow" | "__get_mut_by_borrow")));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
                 && (lookup_key || iterator_predicate || by_projection || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
-                    && ((!top_ref && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
-                        || self.elided_argument_apart(id, &sig0, i + skip, pt)))
+                    // (a result of `'static` objects alone holds nothing of a `&mut x` either, nor of what x holds:
+                    // `fn emit(flight: &mut Flight<'_>) -> Result<Box<dyn Exchange>, E>`, rustls')
+                    && ((!top_ref && (self.arg_apart(&sig0, pt, &fb) || self.elided_argument_apart(id, &sig0, i + skip, pt)))
+                        || self.static_result(&sig0)
                         // A fully described argument's regions can be independent of the result even with an
                         // explicit borrow, as in `read(&mut events, source)` returning a view of source.
                         || (!ref_self && self.bk_arg_apart(id, i + skip)))));
@@ -25492,6 +25508,18 @@ pub(crate) fn placeholder_shown(prog: &Program, sid: u32) -> String {
 }
 
 impl Cx<'_> {
+    /// Whether a trait that the struct sid has an impl of gives it a default method of the name, and no blanket impl of
+    /// another that may be in scope one
+    pub(crate) fn own_default_method(&self, sid: u32, name: &str) -> bool {
+        let prog = self.prog;
+        let in_scope = |id: u32| {
+            let sig = &prog.sigs[id as usize];
+            sig.trait_of.as_deref().or(sig.impl_trait.as_deref()).is_none_or(|tr| !prog.struct_trait_hidden(tr.split('<').next().unwrap_or(tr).trim()))
+        };
+        prog.impl_default_method(sid, name).is_some_and(in_scope)
+            && !prog.blanket_method(name).into_iter().chain(prog.blanket_all.get(name).into_iter().flatten().copied()).any(in_scope)
+    }
+
     /// Whether id is a blanket impl's method (`impl<T: Bound> Tr for T`) whose bounds hold of t
     pub(crate) fn blanket_holds_of(&self, id: u32, t: Ty) -> bool {
         let prog = self.prog;
@@ -25688,7 +25716,8 @@ impl Cx<'_> {
             let arg = instantiate(param, input);
             let result = instantiate(sig.ret, output);
             return arg.is_some_and(|slots| slots == [elided])
-                && result.is_some_and(|slots| slots.iter().all(|r| *r == regionck::STATIC || named.contains(r)));
+                && result.is_some_and(|slots| slots.iter().all(|r| *r == regionck::STATIC || named.contains(r)))
+                && !self.hides_a_region(sig.ret, output);
         }
         if inputs.len() != sig.params.len() || !matches!(param, Ty::Struct(_))
             || !input.contains(&crate::types::R_ELIDED) || sig.ret_from & crate::types::OPAQUE_FROM != 0
@@ -25718,12 +25747,29 @@ impl Cx<'_> {
         instantiate(&mut state, param, input).is_some_and(|slots| !slots.is_empty() && slots.iter().all(|&r| r == elided))
             && instantiate(&mut state, sig.ret, output)
                 .is_some_and(|slots| slots.iter().all(|r| *r == regionck::STATIC || named.contains(r)))
+            // (`Box<dyn Conv<&u8>>`: the region its object's trait names has no slot)
+            && !self.object_elides(sig.ret, 0)
+            && !self.hides_a_region(sig.ret, output)
     }
 
     /// A result whose written references are all independent of local loans.
     pub(crate) fn static_result(&self, sig: &crate::program::FnSig) -> bool {
+        if self.static_objects_result(sig) {
+            return true;
+        }
         let Some(regions) = &sig.regions else { return false };
         let Some(slots) = regions.slots.get(sig.params.len()) else { return false };
+        // (`Cow<'static, str>`, `Chars<'static>`: the prelude's types do not declare the lifetime that is written)
+        let erased = self.erased_regions(sig.ret, 0);
+        if erased > 0 {
+            use crate::types::{R_DYN_DEFAULT, R_ELIDED_ADT, R_STATIC};
+            let written = slots.iter().filter(|&&c| c == R_STATIC).count();
+            return sig.ret_from & crate::types::OPAQUE_FROM == 0
+                && slots.iter().all(|&c| matches!(c, R_STATIC | R_ELIDED_ADT | R_DYN_DEFAULT))
+                && !self.prog.has_param(sig.ret)
+                && self.default_objects(sig.ret, 0) != Some(false)
+                && regionck::count(self.prog, sig.ret, 0).is_some_and(|count| count + erased == written + self.objects(sig.ret, 0));
+        }
         let default_object = slots.contains(&crate::types::R_DYN_DEFAULT);
         if !slots.contains(&crate::types::R_STATIC) && !default_object
             || sig.ret_from & crate::types::OPAQUE_FROM != 0
@@ -25738,6 +25784,140 @@ impl Cx<'_> {
         let type_args = if self.prog.has_param(sig.ret) { vec![None; sig.generics.len()] } else { Vec::new() };
         state.instantiate(self.prog, sig.ret, Some(slots), &named, &type_args, &mut regionck::RgSt::var)
             .is_some_and(|result| !result.is_empty() && result.iter().all(|&region| region == regionck::STATIC))
+    }
+
+    /// A result whose only references may be trait objects of the default lifetime, each `'static` by what its type
+    /// says: `type Result<T> = std::result::Result<T, Box<dyn Error>>`, `Box<dyn Fn(&str) -> u8>`, `Box<dyn Conv<u8>>`.
+    /// An alias's own lifetimes and a written one have codes of their own (`type Obj<'a> = Box<dyn Tr + 'a>`)
+    fn static_objects_result(&self, sig: &crate::program::FnSig) -> bool {
+        use crate::types::{R_DYN_DEFAULT, R_ELIDED_ADT, R_STATIC};
+        self.default_objects(sig.ret, 0) == Some(true)
+            && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && sig.regions.as_deref().is_none_or(|r| {
+                r.slots.len() == sig.params.len() + 1
+                    && r.slots.last().is_some_and(|s| s.iter().all(|&c| matches!(c, R_DYN_DEFAULT | R_ELIDED_ADT | R_STATIC)))
+            })
+            && !self.prog.has_param(sig.ret)
+            && !borrowck::has_refs_with(self.prog, sig.ret, true)
+    }
+
+    /// How many of std's types with a lifetime that the prelude leaves out are written in a type
+    pub(crate) fn erased_regions(&self, ty: Ty, depth: usize) -> usize {
+        match ty {
+            Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner) | Ty::Array(inner, _) | Ty::Slice(inner) if depth < 16 => {
+                self.erased_regions(*inner, depth + 1)
+            }
+            Ty::Struct(id) if depth < 16 => {
+                self.erased_region(id) + self.prog.structs[id as usize].args.iter().map(|&arg| self.erased_regions(arg, depth + 1)).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
+    fn erased_region(&self, id: u32) -> usize {
+        ((matches!(self.std_struct_name(id), "__CowStr" | "__CowSized" | "Cow") || borrowck::is_view(self.prog, id))
+            && crate::program::adt_region_count(self.prog, self.prog.base_of(id)) == 0) as usize
+    }
+
+    /// Whether a signature's result leaves out the lifetime of one of std's types that the prelude does not give one
+    /// (`-> Cow<str>`): codes has one for each region that is written
+    fn hides_a_region(&self, ret: Ty, codes: &[u8]) -> bool {
+        use crate::types::{R_DYN_ARGS, R_DYN_DEFAULT, R_ELIDED_ADT, R_FN, R_STATIC};
+        let erased = self.erased_regions(ret, 0);
+        if erased == 0 {
+            return false;
+        }
+        let (mut written, mut named, mut plain, mut at) = (0, 0, 0, 0);
+        while let Some(&code) = codes.get(at) {
+            at += 1;
+            match code {
+                R_DYN_ARGS => at += 1 + codes.get(at).copied().unwrap_or(0) as usize,
+                R_ELIDED_ADT => plain += 1,
+                R_FN => {}
+                _ => written += 1,
+            }
+            named += (code <= R_STATIC) as usize;
+        }
+        // (an alias with lifetimes, `DeTable<'i>` of `type DeTable<'i> = Map<Cow<'i, str>, DeValue<'i>>`, has one code
+        // for all that is in it: its `Map` has none)
+        if named > 0 && plain < self.unmarked_types(ret, 0) {
+            return false;
+        }
+        // (an alias's own object: `type Result<T> = std::result::Result<T, Box<dyn Error>>`)
+        if !codes.contains(&R_DYN_DEFAULT) && self.default_objects(ret, 0) == Some(true) {
+            written += self.objects(ret, 0);
+        }
+        regionck::count(self.prog, ret, 0).is_none_or(|count| count + erased > written)
+    }
+
+    /// How many types without a lifetime are in a type: each has a code of its own where it is written, and none where an
+    /// alias stands for it
+    pub(crate) fn unmarked_types(&self, ty: Ty, depth: usize) -> usize {
+        match ty {
+            Ty::Box(inner) if depth < 16 => 1 + self.unmarked_types(*inner, depth + 1),
+            Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Array(inner, _) | Ty::Slice(inner) if depth < 16 => self.unmarked_types(*inner, depth + 1),
+            Ty::Struct(id) if depth < 16 => {
+                let own = !self.prog.is_tuple(id) && self.erased_region(id) == 0 && crate::program::adt_region_count(self.prog, self.prog.base_of(id)) == 0;
+                own as usize + self.prog.structs[id as usize].args.iter().map(|&arg| self.unmarked_types(arg, depth + 1)).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
+    /// How many trait objects are written in a type
+    fn objects(&self, ty: Ty, depth: usize) -> usize {
+        match ty {
+            Ty::Dyn(_) => 1,
+            Ty::Ref(_, inner) | Ty::Ptr(_, inner) | Ty::Box(inner) | Ty::Array(inner, _) | Ty::Slice(inner) if depth < 16 => self.objects(*inner, depth + 1),
+            Ty::Struct(id) if depth < 16 => self.prog.structs[id as usize].args.iter().map(|&arg| self.objects(arg, depth + 1)).sum(),
+            _ => 0,
+        }
+    }
+
+    /// Whether the trait objects in a type have what their default lifetime makes `'static`: None where there is none
+    fn default_objects(&self, ty: Ty, depth: usize) -> Option<bool> {
+        match ty {
+            _ if depth > 16 => Some(false),
+            Ty::Dyn(object) => Some(self.names_no_elided_region(object)),
+            Ty::Box(inner) | Ty::Array(inner, _) | Ty::Slice(inner) => self.default_objects(*inner, depth + 1),
+            Ty::Struct(id) => {
+                let found = self.prog.structs[id as usize].args.iter().filter_map(|&arg| self.default_objects(arg, depth + 1)).reduce(|a, b| a && b)?;
+                Some(found && crate::program::adt_region_count(self.prog, self.prog.base_of(id)) == 0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a trait object in a type names a region that its signature elides
+    fn object_elides(&self, ty: Ty, depth: usize) -> bool {
+        match ty {
+            _ if depth > 16 => true,
+            Ty::Dyn(object) => !self.names_no_elided_region(object),
+            Ty::Ref(_, inner) | Ty::Box(inner) | Ty::Array(inner, _) | Ty::Slice(inner) => self.object_elides(*inner, depth + 1),
+            Ty::Struct(id) => self.prog.structs[id as usize].args.iter().any(|&arg| self.object_elides(arg, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// An object's text without a region that the signature it is written in elides: a `&` with no lifetime, or a name
+    /// of a type or a trait whose lifetimes are left out. Those of an `Fn(..)` are bound by it
+    fn names_no_elided_region(&self, object: &str) -> bool {
+        let (text, _, _) = crate::types::dyn_autos(object);
+        let text = text.trim_start();
+        let text = text.strip_prefix("for").filter(|t| t.trim_start().starts_with('<')).and_then(|t| t.split_once('>')).map_or(text, |t| t.1);
+        let words = || text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).filter(|w| !w.is_empty());
+        if matches!(words().next(), Some("Fn" | "FnMut" | "FnOnce")) {
+            return true;
+        }
+        let owner = text.split('<').next().unwrap_or(text).trim();
+        let elides = |word: &str| {
+            self.prog.alias_lts.contains_key(word)
+                || self.prog.struct_index.get(word).is_some_and(|&id| crate::program::adt_region_count(self.prog, id) != 0)
+        };
+        (text.contains('\'') || self.prog.trait_lt_supers.get(owner).is_none_or(|(lifetimes, _)| lifetimes.is_empty()))
+            && !words().any(|word| word == "'_")
+            && text.split('&').skip(1).all(|rest| rest.trim_start().starts_with("'static"))
+            && !words().skip(1).any(elides)
     }
 
     fn has_plain_object_defaults(&self, ty: Ty, depth: usize) -> bool {

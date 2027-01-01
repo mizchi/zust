@@ -6972,8 +6972,14 @@ impl Cx<'_> {
                                 self.bk.confined_as.insert(ln, local);
                             }
                         }
+                        let Some(&local) = self.bk.confined_as.get(&ln) else { continue };
+                        // (nothing of what the capture holds, `|x| (x, token.len)`)
+                        let var = self.bk.loans[ln as usize].place.local;
+                        if self.bk_leaves_contents(c, var, rt) {
+                            self.bk.confined_as.remove(&ln);
+                            self.bk_confine_held(c as *const Expr as usize, var, None);
                         // (and out of what a captured reference points to, `|_| k.names[0]`)
-                        if let Some(&local) = self.bk.confined_as.get(&ln) && matches!(self.bk.locals[local as usize].ty, Ty::Ref(..)) {
+                        } else if matches!(self.bk.locals[local as usize].ty, Ty::Ref(..)) {
                             let behind = self.bk_behind_capture(c, local, rt);
                             if behind != Some(local) {
                                 match behind {
@@ -7017,6 +7023,8 @@ impl Cx<'_> {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
                         } else if matches!(lt, Ty::Ref(false, _)) {
                             self.bk_confine_reference(c, local, rt);
+                        } else if self.bk_leaves_contents(c, local, rt) {
+                            self.bk_confine_held(c as *const Expr as usize, local, None);
                         }
                     }
                 }

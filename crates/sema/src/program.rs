@@ -16,6 +16,7 @@ use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
 
 mod caller_impls;
+mod ref_defaults;
 mod std_bounds;
 mod std_impls;
 mod trait_signatures;

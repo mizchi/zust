@@ -153,13 +153,23 @@ struct Var {
     result: Option<Held>,
 }
 
+/// What of a capture is followed in a closure's body
+#[derive(Clone, Copy, PartialEq)]
+enum Follow {
+    /// Borrows of the place that the closure borrows
+    Place,
+    /// And of what a reference to the place that the variable holds points to, `*k` of `k: &Config`
+    Behind,
+    /// What the variable holds: each value that is made of it, where its type may hold a reference
+    Contents,
+}
+
 /// The body of a closure as its values are followed
 struct Body<'a> {
     /// The variable that the closure captures, and the place it borrows of it
     name: &'a str,
     place: BPlace,
-    /// Also what a reference to the place that the variable holds points to, `*k` of `k: &Config`
-    through: bool,
+    follow: Follow,
     vars: Vec<Var>,
     /// What `return` and `?` give, and `break`
     out: Held,
@@ -196,17 +206,18 @@ impl Body<'_> {
 /// What a method or a fn that is called says of its result
 enum Callee {
     Std,
-    Program(u32),
+    /// The program's fn, and the type it is called on as a method
+    Program(u32, Option<Ty>),
     Unknown,
 }
 
 impl Cx<'_> {
-    /// What the value of the closure c, of type rt, may hold of a place of a capture (`through`: Body's)
+    /// What the value of the closure c, of type rt, may hold of a place of a capture
     #[cold]
-    fn closure_value_held(&self, c: &Expr, place: BPlace, through: bool, rt: Ty) -> Held {
+    fn closure_value_held(&self, c: &Expr, place: BPlace, follow: Follow, rt: Ty) -> Held {
         let Expr::Closure(_, params, _, body, _) = c else { return Held::any() };
         let name = self.bk.locals[place.local as usize].name.clone();
-        let mut b = Body { name: &name, place, through, vars: vec![], out: Held::default(), broke: Held::default(), params: 0, stored: false, escaped: false };
+        let mut b = Body { name: &name, place, follow, vars: vec![], out: Held::default(), broke: Held::default(), params: 0, stored: false, escaped: false };
         params.iter().for_each(|(p, _)| b.bind(p, &Held::default()));
         b.params = b.vars.len();
         let h = self.value(body, &mut b).and(&b.out);
@@ -233,7 +244,7 @@ impl Cx<'_> {
     /// holds
     pub(crate) fn bk_copies_out_of_capture(&self, c: &Expr, ln: u32, rt: Ty) -> bool {
         let lo = &self.bk.loans[ln as usize];
-        lo.capture && self.closure_value_held(c, lo.place.clone(), false, rt).only_in_closures()
+        lo.capture && self.closure_value_held(c, lo.place.clone(), Follow::Place, rt).only_in_closures()
     }
 
     /// The value of the closure c, of type rt, may hold what the captured local holds: only what is behind it, for a
@@ -242,10 +253,16 @@ impl Cx<'_> {
     pub(crate) fn bk_behind_capture(&mut self, c: &Expr, local: u32, rt: Ty) -> Option<u32> {
         let Ty::Ref(m, inner) = self.bk.locals[local as usize].ty else { return Some(local) };
         let place = BPlace { local, proj: vec![super::borrowck::ref_deref(m)] };
-        if !self.closure_value_held(c, place, true, rt).only_in_closures() {
+        if !self.closure_value_held(c, place, Follow::Behind, rt).only_in_closures() {
             return Some(local);
         }
         (self.bk_ty(*inner).1 || !borrowck::holds_no_closure(self.prog, *inner)).then(|| self.bk_copy_out_of(local, *inner))
+    }
+
+    /// Whether the value of the closure c, of type rt, surely holds nothing of what the captured local holds: `(x, n)` of
+    /// `|x| { let Token { len: n, .. } = token; (x, n) }`
+    pub(crate) fn bk_leaves_contents(&self, c: &Expr, local: u32, rt: Ty) -> bool {
+        self.closure_value_held(c, BPlace { local, proj: vec![] }, Follow::Contents, rt).none()
     }
 
     /// Whether the value of the callback c, of type t, may be or hold another closure that captures the place of its
@@ -253,7 +270,7 @@ impl Cx<'_> {
     pub(crate) fn bk_keeps_capture(&self, c: &Expr, ln: u32, t: Option<Ty>) -> bool {
         let lo = &self.bk.loans[ln as usize];
         t.and_then(|t| self.closure_sig(t)).is_some_and(|(_, out)| self.keeps_closure(out)
-            && !(lo.capture && self.closure_value_held(c, lo.place.clone(), false, out).none()))
+            && !(lo.capture && self.closure_value_held(c, lo.place.clone(), Follow::Place, out).none()))
     }
 
     /// bk_keeps_capture, of what the reference that c holds by value (as the local alias) points to
@@ -262,7 +279,7 @@ impl Cx<'_> {
         let Ty::Ref(m, _) = self.bk.locals[alias as usize].ty else { return true };
         let Some(&local) = self.bk.aliases.get(&alias) else { return true };
         let place = BPlace { local, proj: vec![super::borrowck::ref_deref(m)] };
-        !self.closure_value_held(c, place, true, out).none()
+        !self.closure_value_held(c, place, Follow::Behind, out).none()
     }
 
     /// Of what h points into, what a value of type t can
@@ -528,6 +545,7 @@ impl Cx<'_> {
         };
         let held = match name.and_then(|n| b.var(n)) {
             Some(i) => b.vars[i].held.clone(),
+            None if name == Some(b.name) && b.follow == Follow::Contents => return Held::any(),
             None if name == Some(b.name) => {
                 let Some((p, t)) = self.bk_place(e) else { return if by_ref { Held::of(self.peek(e)) } else { Held::default() } };
                 let len = b.place.proj.len();
@@ -542,7 +560,7 @@ impl Cx<'_> {
                     };
                 }
                 // (behind a `&` that it holds: not borrowed. And a value taken out of it points out of it)
-                return if !by_ref || apart || p.proj.get(if b.through { len } else { 0 }..).is_some_and(|r| r.contains(&Proj::Shr)) {
+                return if !by_ref || apart || p.proj.get(if b.follow == Follow::Behind { len } else { 0 }..).is_some_and(|r| r.contains(&Proj::Shr)) {
                     Held::default()
                 } else {
                     Held::of(self.peek(e).or(t))
@@ -848,7 +866,7 @@ impl Cx<'_> {
         if is_ctor_path(self.prog, f) {
             return hs.iter().fold(of_f, |h, x| h.and(&x.1));
         }
-        let of_a_trait = matches!(f, Expr::Path(None, p) if matches!(p.segs.as_slice(), [.., t, _] if self.names_a_trait(&t.name)));
+        let of_a_trait = matches!(f, Expr::Path(_, p) if matches!(p.segs.as_slice(), [.., t, _] if self.names_a_trait(&t.name)));
         // (`Arc::clone(&place)`)
         if let (Expr::Path(None, p), [(_, h)]) = (f, hs.as_slice())
             && p.segs.len() > 1
@@ -857,9 +875,14 @@ impl Cx<'_> {
         {
             return self.out_of(h.clone(), t);
         }
-        let id = self.fn_item(f).filter(|_| !of_a_trait);
+        // (`Tr::m(&place, x)`, `<T as Tr>::m(&place, x)` of the program's trait Tr: as its declaration says)
+        let id = match f {
+            Expr::Path(_, p) if of_a_trait && let [t, m] = p.segs.as_slice() => self.prog.traits.get(&t.name)
+                .and_then(|ds| ds.iter().copied().find(|&d| self.of_the_program(d) && self.prog.names[d as usize].rsplit("::").next() == Some(m.name.as_str()))),
+            _ => self.fn_item(f).filter(|_| !of_a_trait),
+        };
         let callee = match (id, f) {
-            (Some(id), _) if self.of_the_program(id) => Callee::Program(id),
+            (Some(id), _) if self.of_the_program(id) => Callee::Program(id, None),
             // (of std's own types: `Box::new(&place)`, `str::from_utf8(&place)`. `Into::into`, `T::from` may be the
             // program's)
             (_, Expr::Path(None, p)) if p.segs.last().is_some_and(|s| !goes_through(&s.name))
@@ -888,9 +911,14 @@ impl Cx<'_> {
         let mut id = None;
         for _ in 0..16 {
             match t {
-                Some(Ty::Struct(sid)) => id = self.prog.method(sid, m),
-                None | Some(Ty::Dyn(_)) => break,
-                _ => {}
+                Some(Ty::Struct(sid)) => id = self.prog.method(sid, m).or_else(|| self.by_a_trait(sid, m)),
+                Some(Ty::Dyn(object)) => {
+                    id = self.of_an_object(object, m);
+                    break;
+                }
+                Some(t) if self.in_a_program_trait(m) => id = self.prog.prim_self_method(t, m).filter(|&id| self.of_the_program(id)),
+                Some(_) => {}
+                None => break,
             }
             if id.is_some() {
                 break;
@@ -898,12 +926,12 @@ impl Cx<'_> {
             t = t.and_then(|t| self.deref_once(t)).map(|t| self.strip_refs(t));
         }
         let callee = match id {
-            Some(id) if self.of_the_program(id) => Callee::Program(id),
+            Some(id) if self.of_the_program(id) => Callee::Program(id, t),
             _ if own.is_none() || goes_through(m) || id.is_none() && self.in_a_program_trait(m) => Callee::Unknown,
             _ => Callee::Std,
         };
         // (a method of a trait object's is given that object, which may be behind a reference that the place holds)
-        let on = if let (Callee::Unknown, Some(Ty::Dyn(_)), false) = (&callee, t, goes_through(m)) { self.points_at(on, t) } else { on };
+        let on = if let (Callee::Unknown | Callee::Program(..), Some(Ty::Dyn(_)), false) = (&callee, t, goes_through(m)) { self.points_at(on, t) } else { on };
         // (its items may be given by reference, `.inspect(|x| last = **x)`)
         let mut given = on.items().clone();
         let mut item = None;
@@ -990,7 +1018,7 @@ impl Cx<'_> {
         let t = self.peek(e);
         let all = args.iter().fold(of_f, |h, x| h.and(&x.1));
         // (`mem::swap(&mut a, &mut b)`)
-        if !matches!(callee, Callee::Program(_)) {
+        if !matches!(callee, Callee::Program(..)) {
             let refs = |x: &Expr| self.peek(x).map_or(!matches!(callee, Callee::Std), |t| matches!(t, Ty::Ref(true, i) if has_refs(self.prog, *i, 0)));
             for (x, _) in args.iter().filter(|(x, _)| !all.none() && refs(x)) {
                 self.store(x, &self.made(all.clone(), self.peek(x)), b);
@@ -1003,13 +1031,13 @@ impl Cx<'_> {
                 let own = matches!(m, "into" | "try_into" | "collect" | "sum" | "product" | "parse") && t.is_none_or(|t| self.names_a_program_type(t, 0));
                 if own { self.made(all, t) } else { all }
             }
-            Callee::Program(id) => self.program_result(e, id, args, b),
+            Callee::Program(id, of) => self.program_result(e, id, of, args, b),
         }
     }
 
     /// The program's fn id is given args: its result may hold any reference that its signature ties to one of them,
     /// `fn name(&self) -> &str { "a" }`
-    fn program_result(&self, e: &Expr, id: u32, args: &[(&Expr, Held)], b: &mut Body) -> Held {
+    fn program_result(&self, e: &Expr, id: u32, of: Option<Ty>, args: &[(&Expr, Held)], b: &mut Body) -> Held {
         let sig = &self.prog.sigs[id as usize];
         // What it is given, as the types of its parameters tell: `f(&&place)` of an `f(&str)` is given the str
         let args: Vec<(usize, &Expr, Held)> = args.iter().enumerate().map(|(i, (x, h))| {
@@ -1019,9 +1047,19 @@ impl Cx<'_> {
         // The region of the i-th parameter's reference, where all that it is given is a borrow of a place of the
         // capture's: what that place itself refers to is not in the capture (`fn src(&self) -> &'a str` of a `Cfg<'a>`)
         let slots = sig.regions.as_ref().filter(|r| r.slots.len() == sig.params.len() + 1).map(|r| r.slots.as_slice());
-        let borrow = |i: usize, h: &Held| match (sig.params.get(i), slots.and_then(|s| s[i].first())) {
-            (Some(Ty::Ref(false, t)), Some(&region)) if !h.any && h.captured.is_empty() && h.local.is_empty()
-                && !self.prog.has_param(**t) && h.from.iter().all(|&f| self.holds_itself(f, **t)) => Some(region),
+        // (`&self` of a trait's method, of the type it is called on)
+        let pointee = |i: usize| match sig.params.get(i) {
+            Some(Ty::Ref(false, t)) if !self.prog.has_param(**t) => Some(**t),
+            Some(Ty::Ref(false, Ty::Param(_))) if i == 0 && sig.has_self => of.or_else(|| match self.peek(args.first()?.1)? {
+                Ty::Ref(_, t) => Some(*t),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let elided = (sig.regions.is_none() && sig.ret_from & (1 << 63 | crate::types::OPAQUE_FROM) == 1 << 63).then_some(crate::types::R_ELIDED);
+        let borrow = |i: usize, h: &Held| match (pointee(i), slots.and_then(|s| s[i].first().copied()).or(elided)) {
+            (Some(t), Some(region)) if !h.any && h.captured.is_empty() && h.local.is_empty()
+                && h.from.iter().all(|&f| self.holds_itself(f, t)) => Some(region),
             _ => None,
         };
         // What it may store into: `list.add(&place)`, `this.register(&cell)` of a `&RefCell<..>`
@@ -1036,7 +1074,7 @@ impl Cx<'_> {
         }
         let t = self.peek(e);
         let tied: Vec<_> = args.iter().filter(|(i, _, h)| {
-            !h.none() && self.ties_result(id, *i) && (self.bk_ret_from(id, *i) || borrow(*i, h) != Some(crate::types::R_ELIDED))
+            !h.none() && self.ties_result(id, *i) && !(*i == 0 && self.trait_ret_apart_from_self(id)) && (self.bk_ret_from(id, *i) || borrow(*i, h) != Some(crate::types::R_ELIDED))
         }).collect();
         let all = tied.iter().fold(Held::default(), |h, x| h.and(&x.2));
         if all.none() || t.is_some_and(|t| !has_refs(self.prog, t, 0) && !self.keeps_closure(t)) || self.static_result(sig) {
@@ -1097,6 +1135,23 @@ impl Cx<'_> {
         }
     }
 
+    /// The method m that a trait of the program's gives the struct sid without an impl of its own: a default one, a
+    /// blanket impl's, or that of a bound of the type parameter
+    fn by_a_trait(&self, sid: u32, m: &str) -> Option<u32> {
+        if !self.in_a_program_trait(m) {
+            return None;
+        }
+        self.prog.applicable_self_default_method(sid, m).or_else(|| self.placeholder_method(sid, m)).filter(|&id| self.of_the_program(id))
+    }
+
+    /// The method m of the trait object, or of a supertrait of its trait
+    fn of_an_object(&self, object: &str, m: &str) -> Option<u32> {
+        if !self.in_a_program_trait(m) {
+            return None;
+        }
+        self.prog.dyn_methods(super::p1_expr::dyn_base(object)).into_iter().find(|&d| self.prog.sigs[d as usize].has_self && self.prog.names[d as usize].rsplit("::").next() == Some(m))
+    }
+
     /// A trait of the program's has a method m
     fn in_a_program_trait(&self, m: &str) -> bool {
         let prog = self.prog;
@@ -1147,7 +1202,7 @@ impl Cx<'_> {
         }
     }
 
-    fn no_lifetimes(&self, t: Ty, depth: u32) -> bool {
+    pub(crate) fn no_lifetimes(&self, t: Ty, depth: u32) -> bool {
         match t {
             Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.no_lifetimes(*i, depth),
             Ty::Struct(sid) => {
