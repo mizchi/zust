@@ -30201,3 +30201,265 @@ fn items_beside_a_wrong_operator() {
         assert!(found.len() == errors, "{body} {found:?}");
     }
 }
+
+/// What an overloaded `Deref` with no `DerefMut` and an `Index` with no `IndexMut` reach is shared (E0596, E0594), and it
+/// is borrowed from the pointer or the map itself, which cannot be moved, assigned or dropped meanwhile
+#[test]
+fn places_through_shared_derefs_and_indexes() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let table = "#![allow(warnings)]\n\
+                 use std::cell::{RefCell, Ref}; use std::collections::{BTreeMap, HashMap}; use std::ops::{Deref, DerefMut, Index}; use std::rc::Rc; use std::sync::{Arc, Mutex, RwLock};\n\
+                 #[derive(Clone, Default)] struct P { y: Vec<u8>, z: [Vec<u8>; 1], n: u8, m: HashMap<u8, Vec<u8>> }\n\
+                 struct R<T>(T); impl<T> Deref for R<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\n\
+                 struct B<T>(T); impl<T> Deref for B<T> { type Target = T; fn deref(&self) -> &T { &self.0 } } impl<T> DerefMut for B<T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }\n\
+                 struct Ix(Vec<Vec<u8>>); impl Index<u8> for Ix { type Output = Vec<u8>; fn index(&self, i: u8) -> &Vec<u8> { &self.0[i as usize] } }\n\
+                 fn u<T>(_: T) {} fn v() -> Vec<Vec<u8>> { vec![vec![1]] } fn p() -> P { P::default() }\n\
+                 #[derive(Default)] struct Bd<'a> { v: Vec<&'a str> } impl<'a> Bd<'a> { fn new() -> Self { Bd { v: vec![] } } fn val(mut self, s: &'a str) -> Self { self.v.push(s); self } }\n";
+    for (body, wrong) in [
+        ("let r = Rc::new(v()); r[0].push(1);", "cannot borrow data in an `Rc` as mutable (E0596)"),
+        ("let r = Rc::new(v()); r[0] = vec![];", "cannot assign to data in an `Rc` (E0594)"),
+        ("let r = Rc::new(v()); r[0][0] = 1;", "E0596"),
+        ("let r = Rc::new(v()); r[0][0] += 1;", "E0596"),
+        ("let r = Rc::new(v()); let q = &mut r[0]; q.push(1);", "E0596"),
+        ("let r = Arc::new([1u8, 2]); r[0] = 1;", "cannot assign to data in an `Arc` (E0594)"),
+        ("let r = Rc::new(p()); r.z[0].push(1);", "E0596"),
+        ("let r = Rc::new(p()); r.y = vec![];", "E0594"),
+        ("let r = Rc::new(p()); r.m[&1].push(1);", "cannot borrow data in an index of `HashMap` as mutable (E0596)"),
+        ("let r: Rc<[u8]> = Rc::from(vec![1u8]); r[0] = 1;", "E0594"),
+        ("let mut m: HashMap<u8, Vec<u8>> = HashMap::new(); m[&1].push(1);", "E0596"),
+        ("let mut m: HashMap<u8, u8> = HashMap::new(); m[&1] = 1;", "cannot assign to data in an index of `HashMap` (E0594)"),
+        ("let mut m: BTreeMap<u8, u8> = BTreeMap::new(); m[&1] += 1;", "E0594"),
+        ("let mut m: HashMap<u8, P> = HashMap::new(); m[&1].n = 1;", "E0594"),
+        ("let mut x = Ix(v()); x[0].push(1);", "cannot borrow data in an index of `Ix` as mutable (E0596)"),
+        ("let mut x = R(v()); x[0].push(1);", "E0596"),
+        ("let mut x = R(p()); x.n = 1;", "cannot assign to data in dereference of `R` (E0594)"),
+        ("let mut x = R(p()); x.z[0].push(1);", "E0596"),
+        ("let c = RefCell::new(v()); c.borrow()[0].push(1);", "cannot borrow data in dereference of `Ref` as mutable (E0596)"),
+        ("let c = RefCell::new(v()); let g = c.borrow(); g[0].push(1);", "E0596"),
+        ("let c = RwLock::new(p()); c.read().unwrap().y.push(1);", "E0596"),
+        ("let c = RwLock::new(p()); let g = c.read().unwrap(); g.n = 1;", "E0594"),
+        ("let c = Mutex::new(Rc::new(v())); c.lock().unwrap()[0].push(1);", "cannot borrow data in an `Rc` as mutable (E0596)"),
+        ("let c = Mutex::new(HashMap::from([(1u8, v())])); let mut g = c.lock().unwrap(); g[&1].push(vec![]);", "cannot borrow data in an index of `HashMap` as mutable (E0596)"),
+        ("let mut x = B(Rc::new(p())); x.y.push(1);", "E0596"),
+        ("let mut x = B(HashMap::from([(1u8, 1u8)])); x[&1] = 2;", "E0594"),
+        ("let w = vec![1u8, 2]; let mut x = B(&w); x[0] = 1;", "cannot borrow data in dereference of `B<&Vec<u8>>` as mutable (E0596)"),
+        ("let w = vec![1u8, 2]; let mut x = B(&w); x[1..].reverse();", "E0596"),
+        ("let w = String::from(\"abc\"); let mut x = B(&w); x[1..].make_ascii_uppercase();", "E0596"),
+        ("let w = vec![1u8, 2]; let mut x = B(&w); x.push(1);", "E0596"),
+        ("let r = Rc::new(p()); let f = || r.y.push(1); f();", "E0596"),
+        ("let r = Rc::new(p()); let f = move || r.z[0].push(1); f();", "E0596"),
+        ("let r = Rc::new(String::from(\"abc\")); r.make_ascii_uppercase();", "E0596"),
+        ("let x = B(vec![1u8]); x[0] = 2;", "`x` is not declared as mutable"),
+        ("let x = B(String::from(\"abc\")); x.make_ascii_uppercase();", "`x` is not declared as mutable"),
+        ("let mut x = B(P::default()); let mut m = x.m.clone(); m[&1][0] = 1;", "data in an index of `HashMap`"),
+        ("let r = Rc::new(vec![(vec![1u8], 1u8)]); r[0].0.push(1);", "E0596"),
+        ("let r = Rc::new(p()); let f = || r.m[&1].push(1); f();", "E0596"),
+        ("let r = Rc::new(p()); let q = &r.y; drop(r); u(q);", "cannot move out of `r` because it is borrowed"),
+        ("let r = Rc::new(v()); let q = &r[0]; drop(r); u(q);", "cannot move out of `r` because it is borrowed"),
+        ("let mut r = Rc::new(v()); let q = &r[0]; r = Rc::new(vec![]); u(q);", "E0506"),
+        ("let r = Rc::new(v()); let q = r[0].iter(); drop(r); u(q);", "cannot move out of `r`"),
+        ("let c = RefCell::new(v()); let r = c.borrow(); let q = &r[0]; drop(r); u(q);", "cannot move out of `r`"),
+        ("let r = R(p()); let q = &r.z[0]; drop(r); u(q);", "cannot move out of `r`"),
+        ("let mut m = HashMap::from([(1u8, vec![1u8])]); let q = &m[&1]; m.insert(2, vec![]); u(q);", "E0502"),
+        ("let mut m = HashMap::from([(1u8, vec![1u8])]); let q = &m[&1][0]; m.clear(); u(q);", "E0502"),
+        ("let mut r = Rc::new(p()); let f = || r.y.len(); r = Rc::new(p()); f();", "E0506"),
+        ("let r = Rc::new(p()); let f = || r.z[0].len(); drop(r); f();", "cannot move out of `r`"),
+        ("let q; { let r = Rc::new(v()); q = &r[0]; } u(q);", "E0597"),
+        ("fn f<'a>() -> &'a Vec<u8> { let r = Rc::new(v()); &r[0] }", "E0515"),
+        ("fn f<'a>(r: Rc<P>) -> &'a Vec<u8> { &r.y }", "E0515"),
+        ("fn f<'a>(m: HashMap<u8, Vec<u8>>) -> &'a Vec<u8> { &m[&1] }", "E0515"),
+        ("fn f<'a>() -> Bd<'a> { let s = String::from(\"a\"); Bd::new().val(&s) }", "E0515"),
+        ("fn f<'a>() -> Option<&'a u8> { let s = 1u8; None.or(Some(&s)) }", "E0515"),
+        ("let c = RwLock::new(p()); let r = c.read().unwrap(); let q = &r.y; drop(r); u(q);", "cannot move out of `r` because it is borrowed"),
+        ("let c = RefCell::new(p()); let g = c.borrow(); let f = || g.y.len(); drop(g); f();", "cannot move out of `g`"),
+        ("let mut r = Rc::new(p()); let f = || r.z[0].len(); let q = &mut r; f(); u(q);", "E0502"),
+        ("let r = Rc::new(vec![(vec![1u8], 1u8)]); let q = r[0].0; u(q);", "cannot move out of"),
+        ("let v = vec![1u8, 2]; let r: Vec<Option<&u8>> = v.iter().map(|x| { let k = *x; None.or(Some(&k)) }).collect();", "E0515"),
+    ] {
+        let errors = check(&format!("{table}fn main() {{\n{body}\n}}\n"));
+        assert!(errors.len() == 1 && errors[0].line == 10 && errors[0].msg.contains(wrong), "{body} {errors:?}");
+    }
+}
+
+/// What a closure of `Some(..).map(..)` or of an iterator gives holds of its captures only what its body says: a
+/// `&'static str`, an `Arc` or a `Result<_, Box<dyn Error>>` made of a captured place does not borrow that place, nor
+/// what a captured reference points to
+#[test]
+fn values_of_closures_and_what_they_capture() {
+    let table = "#![allow(warnings)]\n\
+                 use std::collections::HashMap; use std::error::Error; use std::ops::Deref; use std::rc::Rc; use std::sync::Arc;\n\
+                 trait Hd { fn nm(&self) -> &str { \"h\" } } struct H1; impl Hd for H1 {}\n\
+                 struct Item { label: &'static str, text: String }\n\
+                 struct Cfg { n: u8, s: &'static str, st: String, w: Vec<&'static str>, t: Vec<String>, items: Vec<Item>, m: HashMap<&'static str, &'static str>, o: Option<String>, hs: Vec<Arc<dyn Hd>>, h: &'static dyn Hd }\n\
+                 impl Cfg { fn name(&self) -> &str { &self.st } fn lab(&self) -> &'static str { self.s } fn check(&self, x: u8) -> Result<u8, Box<dyn Error>> { if x > self.n { Err(\"big\".into()) } else { Ok(x) } } }\n\
+                 struct Sv { a: Arc<Cfg>, c: Cfg, b: Box<Cfg>, k: u8 }\n\
+                 impl Sv { fn m(&mut self) { self.k += 1; } }\n\
+                 fn q() -> Sv { todo!() } fn u<T>(_: T) {} fn id<T>(t: T) -> T { t }\n";
+    let fine = [
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.s); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.s).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.s)); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.lab()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.lab()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.lab())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.w[0]); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.w[0]).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.w[0])); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.items[0].label); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.items[0].label).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.items[0].label)); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.items.iter().find(|i| i.text == s.a.st).map(|i| i.label)); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.items.iter().find(|i| i.text == s.c.st).map(|i| i.label)).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.items.iter().find(|i| i.text == s.b.st).map(|i| i.label))); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.w.iter().copied().max()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.w.iter().copied().max()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.w.iter().copied().max())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.m.get(\"a\").copied()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.m.get(\"a\").copied()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.m.get(\"a\").copied())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.hs[0].clone()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.hs[0].clone()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.hs[0].clone())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.hs.iter().find(|h| h.nm() == \"a\").cloned()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.hs.iter().find(|h| h.nm() == \"a\").cloned()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.hs.iter().find(|h| h.nm() == \"a\").cloned())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.h); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.h).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.h)); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.a.check(x)); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.c.check(x)).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.b.check(x))); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| { let c = &s.a; c.w.first().copied() }); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| { let c = &s.c; c.w.first().copied() }).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some({ let c = &s.b; c.w.first().copied() })); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| { let mut v = vec![s.a.s]; v.push(s.a.w[1]); v }); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| { let mut v = vec![s.c.s]; v.push(s.c.w[1]); v }).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some({ let mut v = vec![s.b.s]; v.push(s.b.w[1]); v })); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| match &s.a.o { Some(o) => o.len(), None => 0 }); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| match &s.c.o { Some(o) => o.len(), None => 0 }).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(match &s.b.o { Some(o) => o.len(), None => 0 })); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| (s.a.st.clone(), s.a.s)); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| (s.c.st.clone(), s.c.s)).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some((s.b.st.clone(), s.b.s))); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| { u(&s.a.st); id::<&str> }); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| { u(&s.c.st); id::<&str> }).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some({ u(&s.b.st); id::<&str> })); s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| k.s) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| k.lab()).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).and_then(|x| Some(k.w[0])) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| k.items[0].label) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| k.items.iter().find(|i| i.text == k.st).map(|i| i.label)).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).and_then(|x| Some(k.w.iter().copied().max())) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| k.m.get(\"a\").copied()) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| k.hs[0].clone()).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).and_then(|x| Some(k.hs.iter().find(|h| h.nm() == \"a\").cloned())) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| k.h) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| k.check(x)).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).and_then(|x| Some({ let c = &k; c.w.first().copied() })) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| { let mut v = vec![k.s]; v.push(k.w[1]); v }) }; s.m(); u(r);",
+        "let mut s = q(); let r = (1..3u8).map(|x| s.a.check(x)).collect::<Result<Vec<_>, _>>(); s.m(); u(r);",
+        "let mut s = q(); let r = (1..3u8).map(|x| s.c.check(x)).collect::<Result<Vec<_>, Box<dyn Error>>>(); s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; let f = |x| k.check(x); (1..3u8).map(f).collect::<Result<Vec<_>, _>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; let it = (1..3u8).map(|x| k.check(x)); it.collect::<Result<Vec<_>, _>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = Vec::from_iter((1..3u8).map(|x| s.c.check(x).is_ok())); s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; let l = &k.n; (1..3u8).filter(|x| x > l).map(|x| k.w[x as usize]).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = Some(\"a\").and_then(|n| s.a.hs.iter().find(|h| h.nm() == n).cloned()); s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; let f = |_: u8| k.s; f(1) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let l = s.c.st.as_str(); [\"a\", \"b\"].into_iter().filter(|x| *x == l).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let l = s.c.st.as_str(); let f = |x: &&str| x.len() > l.len(); [\"a\", \"b\"].into_iter().filter(f).last() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let l = s.c.st.as_str(); Some(\"a\").map(|x| (x, x.len() + l.len())) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let z = &s.c; Some(1u8).map(|x| { let k = &z; k.s }) }; s.m(); u(r);",
+    ];
+    // (`s` is changed while what the closure gave borrows it)
+    let borrowed = [
+        "let mut s = q(); let r = Some(1u8).map(|x| s.c.st.as_str()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.b.st.as_str()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.a.st.as_str())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.c.name()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.b.name()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.a.name())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| &s.c.items[0]); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| &s.b.items[0]).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(&s.a.items[0])); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.c.t.iter().next()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.b.t.iter().next()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.a.t.iter().next())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.c.o.as_deref()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.b.o.as_deref()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.a.o.as_deref())); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.c.items.iter().find(|i| i.label == \"a\")); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.b.items.iter().find(|i| i.label == \"a\")).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.a.items.iter().find(|i| i.label == \"a\"))); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| &*s.c.hs[0]); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| &*s.b.hs[0]).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(&*s.a.hs[0])); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| { let c = &s.c; c.t[0].as_str() }); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| { let c = &s.b; c.t[0].as_str() }).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some({ let c = &s.a; c.t[0].as_str() })); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| { let mut v = vec![s.c.s]; v.push(s.c.name()); v }); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| { let mut v = vec![s.b.s]; v.push(s.b.name()); v }).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some({ let mut v = vec![s.a.s]; v.push(s.a.name()); v })); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).map(|x| s.c.w.first()); s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| s.b.w.first()).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = Some(1u8).and_then(|x| Some(s.a.w.first())); s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| k.st.as_str()).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).and_then(|x| Some(k.name())) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| &k.items[0]) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| k.t.iter().next()).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).and_then(|x| Some(k.o.as_deref())) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| k.items.iter().find(|i| i.label == \"a\")) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| &*k.hs[0]).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).and_then(|x| Some({ let c = &k; c.t[0].as_str() })) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| { let mut v = vec![k.s]; v.push(k.name()); v }) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| k.w.first()).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).and_then(|x| Some(move || k.st.len())) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; Some(1u8).map(|x| move || k.n) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| { move || k.n + x }).collect::<Vec<_>>() }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; let f = |x: u8| { move || k.n + x }; f(1) }; s.m(); u(r);",
+        "let mut s = q(); let r = (0..3u8).map(|x| Box::new(|y: u8| y + s.c.n) as Box<dyn Fn(u8) -> u8>).collect::<Vec<_>>(); s.m(); u(r);",
+        "let mut s = q(); let r = { let z = &s.c; Some(1u8).map(|x| { let k = &z; k.st.as_str() }) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let z = &s.c; Some(1u8).map(|x| { let k = &z; let f = || k.name(); f() }) }; s.m(); u(r);",
+        "let mut s = q(); let r = { let k = &s.c; (0..3u8).map(|x| k.check(x)) }; s.m(); u(r.count());",
+        "let mut s = q(); let mut r = (0..3u8).map(|x| s.a.check(x)); s.m(); u(r.next());",
+        "let mut s = q(); let mut r = (0..3u8).map(|x| s.c.check(x)).peekable(); let p = r.peek().is_some(); s.m(); u(r);",
+    ];
+    let mut src = table.to_string();
+    for (i, body) in fine.iter().chain(&borrowed).enumerate() {
+        src += &format!("fn t{i}() {{ {body} }}\n");
+    }
+    src += "fn main() {}\n";
+    let errors = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(&src);
+    let first = table.lines().count() + 1;
+    for (i, body) in fine.iter().enumerate() {
+        assert!(errors.iter().all(|e| e.line != first + i), "{body} {:?}", errors.iter().find(|e| e.line == first + i));
+    }
+    for (i, body) in borrowed.iter().enumerate() {
+        assert!(errors.iter().any(|e| e.line == first + fine.len() + i && e.msg.contains("(E0502)")), "{body}");
+    }
+    assert_eq!(errors.len(), borrowed.len(), "{errors:?}");
+}
+
+/// Whether a closure's value may hold a closure or lead to other variables is asked of each type once: with ten enums
+/// that all name each other (a syntax tree's, cpp_demangle's and pest_meta's) going through them by every path did not
+/// end
+#[test]
+fn values_of_closures_with_types_that_name_each_other() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let names = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+    let mut src = String::from("#![allow(warnings)]\n");
+    for name in names {
+        let variants: Vec<String> = names.iter().map(|other| format!("{other}s(Box<{other}>, Option<Box<{name}>>), {other}(Box<{other}>, String)")).collect();
+        src += &format!("#[derive(Clone)] enum {name} {{ None, {} }}\n", variants.join(", "));
+    }
+    src += "struct Tree { names: Vec<A>, all: Vec<(B, C)> }\n\
+            impl Tree {\n\
+            fn first(&mut self) -> Option<A> { let r = self.names.get(0).map(|a| a.clone()); self.names.clear(); r }\n\
+            fn pairs(&mut self) -> Vec<(C, B)> { let r = (0..2).filter_map(|i| self.all.get(i).map(|x| (x.1.clone(), x.0.clone()))).collect(); self.all.clear(); r }\n\
+            fn last(&mut self) -> Option<&(B, C)> { let r = Some(1).and_then(|i| self.all.get(i)); self.all.clear(); r }\n\
+            }\n\
+            fn main() { let mut t = Tree { names: vec![A::None], all: vec![] }; t.first(); t.pairs(); }\n";
+    let errors = check(&src);
+    let line = src.lines().position(|l| l.contains("fn last")).unwrap() + 1;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].line == line && errors[0].msg.contains("(E0502)"), "{errors:?}");
+}

@@ -7144,7 +7144,7 @@ fn expand_joined(
                         let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
                         return Err(format!("{line}:{col}: pin! expects one expression"));
                     }
-                    const PREFIX: &str = "(::core::pin::Pin { pointer: &mut { ";
+                    const PREFIX: &str = "(::core::pin::Pin{__pointer: &mut { ";
                     let replacement = format!("{PREFIX}{arg} }} }})");
                     let start = toks[start].1;
                     let mut marks = Vec::new();
@@ -7869,7 +7869,7 @@ fn expand_joined(
         for (a, e, rep, mut editions, context) in reps {
             let nl = text[a..e].bytes().filter(|&c| c == b'\n').count();
             let mut r = rep;
-            let preserved = if r.starts_with("(::core::pin::Pin { pointer: &mut {") {
+            let preserved = if r.starts_with("(::core::pin::Pin{__pointer: &mut {") {
                 r.bytes().filter(|&c| c == b'\n').count()
             } else {
                 0

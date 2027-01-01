@@ -315,7 +315,7 @@ impl Cx<'_> {
     // but give it a single opaque inhabited value. The prelude lives
     // outside the source scope table, including Pin's private pointer.
     fn visible_field_type(&self, sid: u32, field: &str, ty: Ty) -> Ty {
-        if field == "pointer" && self.std_struct_name(sid) == "Pin"
+        if field == "__pointer" && self.std_struct_name(sid) == "Pin"
             || self.prog.inaccessible_field(sid, field, None).is_some()
         {
             Ty::Unit

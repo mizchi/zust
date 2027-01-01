@@ -15347,7 +15347,8 @@ fn main() {}
     let borrowed = source.replace("session.value()", "session.local()");
     let errors = check(&borrowed);
     assert_eq!(errors.len(), 3, "{errors:?}");
-    assert!(errors.iter().all(|(_, message)| message.contains("borrows `session`") || message.contains("`state` does not live long enough")), "{errors:?}");
+    assert!(errors[..2].iter().all(|(_, message)| message.contains("borrows `session`")), "{errors:?}");
+    assert!(errors[2].1.contains("`state` is dropped when the function returns (E0515)"), "{errors:?}");
 
     let errors = check(r#"
 use std::ops::Deref;

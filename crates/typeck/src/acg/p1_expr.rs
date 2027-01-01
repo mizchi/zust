@@ -755,7 +755,10 @@ impl Cx<'_> {
         self.bk.place_depth += 1;
         let held = self.held.len();
         self.hold_base(e);
+        let pm = self.bk.place_mut;
+        self.bk.place_mut |= self.is_mut_recv(e);
         let r = self.place_inner(e, expected).map_err(|m| self.at(err_pos(e), m));
+        self.bk.place_mut = pm;
         self.held.truncate(held);
         self.bk.place_depth -= 1;
         if outer && r.is_ok() {
@@ -1269,8 +1272,11 @@ impl Cx<'_> {
                     base_expr = strip_paren(inner);
                 }
                 // (the index is a value, not the place `&raw` takes: reading a static in it still needs unsafe)
+                // (nor is what it reads written to: `a[d.n] = 1` takes d's `deref`)
                 let raw = std::mem::take(&mut self.raw_ref);
+                let pm = std::mem::take(&mut self.bk.place_mut);
                 let r = self.expr(index, Some(Ty::Usize));
+                self.bk.place_mut = pm;
                 self.raw_ref = raw;
                 if held {
                     self.bk_call_temps_end(t0);
@@ -2424,7 +2430,13 @@ impl Cx<'_> {
             }
             // Calls can recurse through long chains of nested constructors. Leave
             // the larger expression lowering frame off those recursive calls.
-            Expr::Call(..) => self.call(e, expected),
+            // (its arguments are values, also in a place written to: `*f(&mut x, d.n) = 1`)
+            Expr::Call(..) => {
+                let pm = std::mem::take(&mut self.bk.place_mut);
+                let r = self.call(e, expected);
+                self.bk.place_mut = pm;
+                r
+            }
             _ => self.expr_noncall(e, expected),
         }
     }
@@ -2996,32 +3008,8 @@ impl Cx<'_> {
                         }
                     }
                 }
-                // (`*{ x = z; &mut *y } = x`: a place with a block in it runs after the right side, which reads the
-                // old x. The value goes to a temporary first, an aggregate copied out of where it is)
-                if place_has_block(left) {
-                    if let Some(t) = self.peek(left) {
-                        let (v, rt) = self.expr_with_fixed_type(right, t)?;
-                        if rt == Ty::Never {
-                            return Ok((None, Ty::Never));
-                        }
-                        self.same(SP, rt, t)?;
-                        let v = match v {
-                            Some(a) if t.is_agg() => {
-                                let tmp = self.temp(t);
-                                self.copy(tmp, a, t);
-                                Some(tmp)
-                            }
-                            v => v,
-                        };
-                        let p = self.place(left)?;
-                        let refill = if self.needs_drop(t) { self.drop_before_assign(left, p, v) } else { None };
-                        self.write(p, v);
-                        if let Some(f) = refill {
-                            let one = self.b.ins().iconst(types::I8, 1);
-                            self.b.ins().stack_store(one, f, 0);
-                        }
-                        return Ok((None, Ty::Unit));
-                    }
+                if self.value_goes_first(left, right) && let Some(t) = self.peek(left) {
+                    return self.assign_value_first(left, right, t);
                 }
                 let (blk0, ev0) = (self.b.live_block(), self.bk.evs.len());
                 self.bk.place_depth += 1;
@@ -5067,7 +5055,11 @@ impl Cx<'_> {
                         Ty::Ref(_, p) | Ty::Box(p) => *p,
                         _ => unreachable!(),
                     };
-                    let (v, _) = self.read_no_move(inner)?;
+                    // (`&mut **d` of a `D<Box<[u8]>>`: the Box is reached by `deref_mut`)
+                    let pm = std::mem::replace(&mut self.bk.place_mut, m);
+                    let read = self.read_no_move(inner);
+                    self.bk.place_mut = pm;
+                    let (v, _) = read?;
                     // (of a Box: a borrow of what the box owns, as `&*b` of a `Box<T>` (E0505 when b is moved while
                     // it lives, E0515 when it is returned))
                     // (a method call's auto-ref (`b.iter_mut()`) is made with no position: the box's)
@@ -5467,7 +5459,7 @@ impl Cx<'_> {
             if let Some((true, target)) = expected.and_then(|t| self.prog.pinned_reference(t))
                 && matches!(path.segs.as_slice(), [root, module, pin] if root.name == "core" && module.name == "pin" && pin.name == "Pin")
                 && let Expr::Struct(_, fields, None) = e
-                && let [(name, Expr::Ref(true, tmp))] = fields.as_slice() && name == "pointer"
+                && let [(name, Expr::Ref(true, tmp))] = fields.as_slice() && name == "__pointer"
                 && let Expr::Block(None, _, body) = &**tmp
                 && let [Stmt::Expr(operand, false)] = body.stmts.as_slice()
                 && let Some(actual @ Ty::Ref(_, inner)) = self.peek(operand)
@@ -5710,6 +5702,8 @@ impl Cx<'_> {
                 }
                 // An initializer that diverges makes the struct update diverge even
                 // though the synthetic tail still has to be type checked.
+                // (what the fields' values borrow of temporaries, a guard too, lives while the base is evaluated)
+                self.one_expr_block = block as *const crate::parse::Block as usize;
                 let result = self.lower_block(block, expected, true);
                 self.bk_use_block_value(block, ne);
                 return result;
@@ -6173,6 +6167,7 @@ impl Cx<'_> {
         }
         let mut caps = vec![];
         let mut copy_caps = vec![];
+        self.bk.capture_from = self.bk_mark();
         let mut capture_modes = Vec::with_capacity(cd.captures.len());
         let first_marker = ng - 1 - cd.owning_fields.len();
         let mut projected = cd.owning_fields.iter().enumerate().peekable();
@@ -6599,6 +6594,11 @@ impl Cx<'_> {
                     if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
                         for ln in ls {
                             self.bk.confined.insert(ln, sid);
+                            // (nor what a captured reference holds, `|x| x > least` with `least = &self.config.least`)
+                            let local = self.bk.loans[ln as usize].place.local;
+                            if self.bk.locals[local as usize].refs {
+                                self.bk_confine_held(c as *const Expr as usize, local, None);
+                            }
                         }
                     }
                 } else if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
@@ -6620,7 +6620,7 @@ impl Cx<'_> {
                     };
                     // (a result that may hold a reference: not one to a capture of a type that holds none, which the
                     // body only reads as a value (`o.map(|i| &s[i..end])` with `end: usize`))
-                    for ln in ls {
+                    for &ln in &ls {
                         let Some(lo) = self.bk.loans.get(ln as usize) else { continue };
                         // (one used only as the receiver of calls whose value goes nowhere, with arguments that cannot be
                         // given a borrow: the closure's value is made of none of it, also through a reference (`this.used`
@@ -6961,14 +6961,42 @@ impl Cx<'_> {
                             }
                         }
                     }
+                    // (what the body copies out of a capture, `|_| self.config.names[0]`)
+                    for ln in ls {
+                        if !self.bk.confined.contains_key(&ln) && !self.bk.eager_callback_loans.contains(&ln)
+                            && self.bk_copies_out_of_capture(c, ln, rt)
+                        {
+                            self.bk.confined.insert(ln, sid);
+                            let local = self.bk.loans[ln as usize].place.local;
+                            if self.bk.locals[local as usize].refs {
+                                self.bk.confined_as.insert(ln, local);
+                            }
+                        }
+                        // (and out of what a captured reference points to, `|_| k.names[0]`)
+                        if let Some(&local) = self.bk.confined_as.get(&ln) && matches!(self.bk.locals[local as usize].ty, Ty::Ref(..)) {
+                            let behind = self.bk_behind_capture(c, local, rt);
+                            if behind != Some(local) {
+                                match behind {
+                                    Some(b) => self.bk.confined_as.insert(ln, b),
+                                    None => self.bk.confined_as.remove(&ln),
+                                };
+                                self.bk_confine_held(c as *const Expr as usize, local, behind);
+                            }
+                        }
+                    }
                 }
                 // (what it holds by value (a closure the call consumes, `|| f(core, context)`): a pinned future it only
                 // polls, or a reference it only passes where the fn's callable parameter takes an elided reference)
-                if self.bk_ty(rt).1 && let Some(held) = self.bk.cap_held.get(&(c as *const Expr as usize)).cloned() {
+                let refs = self.bk_ty(rt).1;
+                if let Some(held) = self.bk.cap_held.get(&(c as *const Expr as usize)).cloned() {
                     for local in held {
                         let Some(l) = self.bk.locals.get(local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
                         if name.starts_with('<') || !cd.captures.contains(&name) {
+                            continue;
+                        }
+                        if !refs {
+                            self.bk_confine_reference(c, local, rt);
                             continue;
                         }
                         if self.bk_called_capture(c, local, &name, None, sid) { continue; }
@@ -6987,6 +7015,8 @@ impl Cx<'_> {
                             }))
                         {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
+                        } else if matches!(lt, Ty::Ref(false, _)) {
+                            self.bk_confine_reference(c, local, rt);
                         }
                     }
                 }
@@ -10389,8 +10419,11 @@ impl Cx<'_> {
             let ty = self.prog.subst(self.prog.consts[ci as usize].ty, &[owner]);
             self.const_value(func, ci, Some(ty))?
         } else if is_place_expr(func) && !matches!(&**func, Expr::Path(..) if self.fn_item(func).is_some()) {
-            let p = self.place(func)?;
-            self.read(p)
+            let callee = self.mut_callee_of(func);
+            let mut_recv = std::mem::replace(&mut self.mut_recv, callee);
+            let p = self.place(func);
+            self.mut_recv = mut_recv;
+            self.read(p?)
         } else {
             // An immediately called closure has argument types even if a
             // parameter never occurs in its body.
@@ -11124,7 +11157,12 @@ impl Cx<'_> {
             return r;
         }
         self.bk.last_call = None;
+        let from_iter = matches!(c, Expr::Call(f, _) if matches!(&**f, Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name == "from_iter")));
+        let frame = self.bk.frames.last().filter(|_| from_iter).map(|f| (self.bk.frames.len(), f.len()));
         let result = self.call_bound(c, expected);
+        if let (Ok((_, t)), Some(at)) = (&result, frame) {
+            self.bk_call_items(c, *t, at);
+        }
         if let Ok((_, ty)) = result { self.bk_record_call_fields(c, ty); }
         result
     }
@@ -14203,16 +14241,6 @@ fn mentions_self(prog: &crate::program::Program, t: Ty) -> bool {
         Ty::Ref(_, x) | Ty::Ptr(_, x) | Ty::Array(x, _) | Ty::Slice(x) | Ty::Box(x) => mentions_self(prog, *x),
         Ty::Struct(sid) => prog.structs[sid as usize].symbolic && prog.structs[sid as usize].args.iter().any(|&a| mentions_self(prog, a)),
         Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| mentions_self(prog, a)),
-        _ => false,
-    }
-}
-
-/// whether a place expression runs a block on the way (`*{ x = z; &mut *y }`)
-fn place_has_block(e: &Expr) -> bool {
-    match e {
-        Expr::Block(..) => true,
-        Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Field(x, _, _) => place_has_block(x),
-        Expr::Index(b, i, _) => place_has_block(b) || place_has_block(i),
         _ => false,
     }
 }

@@ -698,7 +698,7 @@ impl Cx<'_> {
                     }
                     if names.iter().any(|n| n.starts_with(|c: char| c.is_lowercase() || c == '_')) {
                         for (i, x) in sp.proj.iter().enumerate() {
-                            if matches!(x, borrowck::Proj::Deref(_) | borrowck::Proj::Shr) {
+                            if matches!(x, borrowck::Proj::Deref(_) | borrowck::Proj::Shr | borrowck::Proj::Over) {
                                 gs.push((borrowck::BPlace { local: sp.local, proj: sp.proj[..i].to_vec() }, false));
                             }
                         }

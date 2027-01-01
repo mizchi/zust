@@ -728,7 +728,12 @@ impl Cx<'_> {
         let mut dyn_writer = None;
         let f = match &dest {
             Some(d) => {
-                let (v, t) = self.read_no_move(d)?;
+                // (`write!(x.s, ..)` is `x.s.write_fmt(..)`, which borrows x.s mutably)
+                let through = !self.prog.deref_mut_of.is_empty() && self.through_deref_mut(d);
+                let mut_recv = std::mem::replace(&mut self.mut_recv, if through { strip_paren(d) as *const Expr as usize } else { 0 });
+                let read = self.read_no_move(d);
+                self.mut_recv = mut_recv;
+                let (v, t) = read?;
                 let v = v.ok_or("expected a destination")?;
                 if !is_place_expr(d) {
                     self.own_temp(v, t);
@@ -1425,7 +1430,7 @@ impl Cx<'_> {
                     // (and what a reference the place is reached through holds, or the place's value holds: the
                     // reference to it keeps that borrowed, `let r = &v; println!("{:?} {}", r, { v.push(1); 1 })`, `*r`)
                     let mut srcs = vec![borrowck::Src::Loan(ln)];
-                    let through = p.proj.iter().any(|x| matches!(x, borrowck::Proj::Shr | borrowck::Proj::Deref(false)));
+                    let through = p.proj.iter().any(|x| matches!(x, borrowck::Proj::Shr | borrowck::Proj::Over | borrowck::Proj::Deref(false)));
                     if self.bk.locals[p.local as usize].refs && (through || pt.is_some_and(|t| self.bk_ty(t).1)) {
                         srcs.push(borrowck::Src::Local(p.local));
                     }

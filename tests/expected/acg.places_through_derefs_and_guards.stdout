@@ -1,0 +1,71 @@
+== what an index gives
+ba
+ba
+ba
+ba
+ba
+ba
+ba
+ba
+ba
+ba
+ba
+ba
+ba
+ba
+[[1]]
+[Some(1)]
+1
+1.5
+bb
+== through pointers and guards
+1
+2 1
+2
+[[7]] [2]
+[RefCell { value: 2 }]
+{1: RefCell { value: [1, 2] }}
+[5, 2]
+3
+2
+2
+1
+1
+== a branch that returns
+9 1
+9 1
+0 18
+[0] [9]
+[1] []
+== fields of the guarded value
+F { p: 1, m: 8, l: 2, poisoned: 3, panicking: 4, pointer: 0, value: 0, val: 0, v: [1], len: 0, cap: 0, ptr: 0, lock: 1, poison: 5, inner: 0, data: 0, state: 0, cell: 0, init: 0, heap: 0 } 1 8 3 4
+F { p: 1, m: 8, l: 2, poisoned: 3, panicking: 4, pointer: 0, value: 0, val: 0, v: [1], len: 0, cap: 0, ptr: 0, lock: 1, poison: 5, inner: 0, data: 0, state: 0, cell: 0, init: 0, heap: 0 } 1 8 3 4
+0 7 0 0 0 0
+0 7 0 0 0 0
+0 7 0 0 0 0
+1 7 0 4 0 0
+1 7 0 4 0 0
+1 7 0 4 0 0
+1 7 0 4 0 0
+0 7 0 0 0 0
+0 7 0 0 0 0
+2 7 0 1 0 0
+[F { p: 2, m: 7, l: 0, poisoned: 0, panicking: 0, pointer: 0, value: 0, val: 0, v: [], len: 0, cap: 0, ptr: 0, lock: 0, poison: 0, inner: 0, data: 0, state: 0, cell: 0, init: 0, heap: 1 }]
+0 7 0 0 0 0
+0 7 0 0 0 0
+0 7 0 0 0 0
+0 0
+3
+0
+7
+F { p: 3, m: 3, l: 0, poisoned: 0, panicking: 0, pointer: 0, value: 0, val: 0, v: [], len: 0, cap: 0, ptr: 0, lock: 0, poison: 0, inner: 0, data: 0, state: 0, cell: 0, init: 0, heap: 0 }
+0 7
+0 7
+F { p: 5, m: 3, l: 0, poisoned: 0, panicking: 0, pointer: 0, value: 0, val: 0, v: [], len: 0, cap: 0, ptr: 0, lock: 0, poison: 0, inner: 0, data: 0, state: 0, cell: 0, init: 0, heap: 0 }
+3 4
+3 4
+7
+7
+8
+8
+0 0

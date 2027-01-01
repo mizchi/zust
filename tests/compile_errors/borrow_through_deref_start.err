@@ -1,0 +1,1 @@
+7:16: `b` does not live long enough (dropped while still borrowed) (E0597)

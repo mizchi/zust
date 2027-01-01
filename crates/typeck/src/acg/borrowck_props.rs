@@ -162,7 +162,7 @@ fn join_is_the_union_and_reports_changes() {
 
 /// All paths of up to `max` projections
 fn all_paths(max: usize) -> Vec<Vec<Proj>> {
-    let alpha = [Proj::Field("a".into()), Proj::Field("b".into()), Proj::Deref(true), Proj::Deref(false), Proj::Shr, Proj::Index];
+    let alpha = [Proj::Field("a".into()), Proj::Field("b".into()), Proj::Deref(true), Proj::Deref(false), Proj::Shr, Proj::Over, Proj::Index];
     let mut out = vec![vec![]];
     let mut last = vec![vec![]];
     for _ in 0..max {
