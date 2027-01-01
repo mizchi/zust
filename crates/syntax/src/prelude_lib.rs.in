@@ -17420,7 +17420,7 @@ fn __rc_off(align: usize) -> usize {
 // (the value's address, as std's: a pointer to an unsized value (`Rc<dyn Tr>`, `Rc<str>`, `Rc<[T]>`) is the pair,
 // and the counts are before the value (__bx))
 pub struct Rc<T: ?Sized> {
-    p: *mut T,
+    __p: *mut T,
 }
 
 impl<T> Rc<T> {
@@ -17435,7 +17435,7 @@ impl<T> Rc<T> {
         unsafe {
             b.write(__RcBox { strong: 1, weak: 1, val: v });
         }
-        Rc { p: unsafe { &mut (*b).val as *mut T } }
+        Rc { __p: unsafe { &mut (*b).val as *mut T } }
     }
     // (the value, when this is the one Rc: the box is freed without dropping the value)
     pub fn try_unwrap(this: Rc<T>) -> Result<T, Rc<T>> {
@@ -17443,7 +17443,7 @@ impl<T> Rc<T> {
         if unsafe { (*h).strong } != 1 {
             return Err(this);
         }
-        let v = unsafe { this.p.read() };
+        let v = unsafe { this.__p.read() };
         // (no strong one is left: Weak pointers see the value as gone, and the box goes with the last of them)
         unsafe {
             (*h).strong = 0;
@@ -17473,12 +17473,12 @@ impl<T: Default> Default for Rc<T> {
 // (and std's `impl Default for Rc<str>` and `impl<T> Default for Rc<[T]>`: an empty string's or slice's allocation)
 impl Default for Rc<str> {
     fn default() -> Rc<str> {
-        Rc { p: __rc_str("") }
+        Rc { __p: __rc_str("") }
     }
 }
 impl<T> Default for Rc<[T]> {
     fn default() -> Rc<[T]> {
-        Rc { p: __rc_vec(Vec::new()) }
+        Rc { __p: __rc_vec(Vec::new()) }
     }
 }
 
@@ -17499,29 +17499,29 @@ impl<T: ?Sized> Rc<T> {
     fn __bx(&self) -> *mut __RcHead {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
-        let a = core::mem::align_of_val(unsafe { &*self.p });
-        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
+        let a = core::mem::align_of_val(unsafe { &*self.__p });
+        unsafe { (self.__p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     pub fn clone(&self) -> Rc<T> {
         unsafe {
             (*self.__bx()).strong += 1;
         }
-        Rc { p: self.p }
+        Rc { __p: self.__p }
     }
     pub fn strong_count(this: &Rc<T>) -> usize {
         unsafe { (*this.__bx()).strong }
     }
     // (the values' addresses, whatever their metadata, as std's)
     pub fn ptr_eq(a: &Rc<T>, b: &Rc<T>) -> bool {
-        a.p as *mut u8 == b.p as *mut u8
+        a.__p as *mut u8 == b.__p as *mut u8
     }
     pub fn as_ref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
     // (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す; in this impl, one header
     // fewer to parse)
     pub fn deref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
 }
 
@@ -17533,29 +17533,29 @@ impl<T: ?Sized> Rc<T> {
 impl<T: ?Sized> Rc<T> {
     pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T> {
         let h = this.__bx();
-        if unsafe { (*h).strong == 1 && (*h).weak == 1 } { Some(unsafe { &mut *this.p }) } else { None }
+        if unsafe { (*h).strong == 1 && (*h).weak == 1 } { Some(unsafe { &mut *this.__p }) } else { None }
     }
     pub fn as_ptr(this: &Rc<T>) -> *const T {
-        this.p as *const T
+        this.__p as *const T
     }
     pub fn into_raw(this: Rc<T>) -> *const T {
-        let ptr = this.p as *const T;
+        let ptr = this.__p as *const T;
         __core_forget(this);
         ptr
     }
     // The pointer must own a strong reference previously transferred by Rc::into_raw.
     pub unsafe fn from_raw(ptr: *const T) -> Rc<T> {
-        Rc { p: ptr as *mut T }
+        Rc { __p: ptr as *mut T }
     }
     // Each call adds or consumes one strong reference to a live raw Rc.
     pub unsafe fn increment_strong_count(ptr: *const T) {
-        let a = Rc { p: ptr as *mut T };
+        let a = Rc { __p: ptr as *mut T };
         let b = a.clone();
         __core_forget(a);
         __core_forget(b);
     }
     pub unsafe fn decrement_strong_count(ptr: *const T) {
-        drop(Rc { p: ptr as *mut T });
+        drop(Rc { __p: ptr as *mut T });
     }
 }
 
@@ -17563,10 +17563,10 @@ impl<T: Clone> Rc<T> {
     pub fn make_mut(this: &mut Rc<T>) -> &mut T {
         let h = this.__bx();
         if unsafe { (*h).strong } != 1 {
-            let v = unsafe { (*this.p).clone() };
+            let v = unsafe { (*this.__p).clone() };
             *this = Rc::new(v);
         } else if unsafe { (*h).weak } != 1 {
-            let v = unsafe { this.p.read() };
+            let v = unsafe { this.__p.read() };
             unsafe {
                 (*h).strong = 0;
                 (*h).weak -= 1;
@@ -17576,21 +17576,21 @@ impl<T: Clone> Rc<T> {
                 (this as *mut Rc<T>).write(n);
             }
         }
-        unsafe { &mut *this.p }
+        unsafe { &mut *this.__p }
     }
 }
 
 impl<T: ?Sized> Drop for Rc<T> {
     fn drop(&mut self) {
         // (a null pointer is a moved-out Rc: codegen zeroes a value moved out of a closure's captures)
-        if self.p as *mut u8 as usize == 0 {
+        if self.__p as *mut u8 as usize == 0 {
             return;
         }
         unsafe {
             let b = self.__bx();
             (*b).strong -= 1;
             if (*b).strong == 0 {
-                __exr_drop_in_place(self.p);
+                __exr_drop_in_place(self.__p);
                 // (the strong ones' own weak count: the box stays while a Weak points to it)
                 (*b).weak -= 1;
                 if (*b).weak == 0 {
@@ -17663,7 +17663,7 @@ impl<T: ?Sized> Debug for Rc<T> {
 
 impl<T: ?Sized> Pointer for Rc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        Pointer::fmt(&self.p, f)
+        Pointer::fmt(&self.__p, f)
     }
 }
 
@@ -17680,7 +17680,7 @@ impl<T: ?Sized> Display for Rc<T> {
 // stronger than std's Relaxed / Release + an Acquire fence)
 // (ポインタは型を消して持つ: `Arc<RefCell<Node>>` を Node が持つとき、レイアウトが中身を辿らないように)
 pub struct Arc<T: ?Sized> {
-    p: *mut T,
+    __p: *mut T,
 }
 
 // (as Rc's: a new box, not a zero-filled Arc (#1338))
@@ -17692,12 +17692,12 @@ impl<T: Default> Default for Arc<T> {
 // (and std's `impl Default for Arc<str>` and `impl<T> Default for Arc<[T]>`, as Rc's)
 impl Default for Arc<str> {
     fn default() -> Arc<str> {
-        Arc { p: __rc_str("") }
+        Arc { __p: __rc_str("") }
     }
 }
 impl<T> Default for Arc<[T]> {
     fn default() -> Arc<[T]> {
-        Arc { p: __rc_vec(Vec::new()) }
+        Arc { __p: __rc_vec(Vec::new()) }
     }
 }
 
@@ -17713,7 +17713,7 @@ impl<T> Arc<T> {
         unsafe {
             b.write(__RcBox { strong: 1, weak: 1, val: v });
         }
-        Arc { p: unsafe { &mut (*b).val as *mut T } }
+        Arc { __p: unsafe { &mut (*b).val as *mut T } }
     }
     // (the value, when this is the one Arc: the box is freed without dropping the value)
     pub fn try_unwrap(this: Arc<T>) -> Result<T, Arc<T>> {
@@ -17722,7 +17722,7 @@ impl<T> Arc<T> {
         if __exr_atomic_cas(this.__strong(), 1, 0) != 1 {
             return Err(this);
         }
-        let v = unsafe { this.p.read() };
+        let v = unsafe { this.__p.read() };
         // (the strong ones' own weak count: the box goes with the last weak one)
         if __exr_atomic_xadd(unsafe { &mut (*h).weak as *mut usize }, 18446744073709551615) == 1 {
             unsafe {
@@ -17738,7 +17738,7 @@ impl<T> Arc<T> {
         // (the counts' address first: once this count is given up, another owner may free the box)
         let h = this.__bx();
         let last = __exr_atomic_xadd(unsafe { &mut (*h).strong as *mut usize }, 18446744073709551615) == 1;
-        let p = this.p;
+        let p = this.__p;
         __core_forget(this);
         if !last {
             return None;
@@ -17760,18 +17760,18 @@ impl<T: Clone> Arc<T> {
         let weak = unsafe { &raw mut (*h).weak };
         // Reserving the last strong reference makes a concurrent Weak upgrade fail.
         if __exr_atomic_cas(strong, 1, 0) != 1 {
-            let value = unsafe { (*this.p).clone() };
+            let value = unsafe { (*this.__p).clone() };
             *this = Arc::new(value);
         } else if __exr_atomic_load(weak) != 1 {
-            let replacement = Arc::new(unsafe { this.p.read() });
+            let replacement = Arc::new(unsafe { this.__p.read() });
             // Transfer the old allocation's implicit weak count to its drop glue.
-            let old = __ArcWeak { p: this.p };
+            let old = __ArcWeak { __p: this.__p };
             unsafe { (this as *mut Arc<T>).write(replacement); }
             drop(old);
         } else {
             __exr_atomic_store(strong, 1);
         }
-        unsafe { &mut *this.p }
+        unsafe { &mut *this.__p }
     }
 }
 
@@ -17791,29 +17791,29 @@ impl Arc<dyn Any + Send + Sync> {
 impl<T: ?Sized> Arc<T> {
     // (the value's address, a pair for an unsized one; the count stays, for from_raw to take back) (#265)
     pub fn into_raw(this: Arc<T>) -> *const T {
-        let v = this.p as *const T;
+        let v = this.__p as *const T;
         __core_forget(this);
         v
     }
     pub unsafe fn from_raw(ptr: *const T) -> Arc<T> {
-        Arc { p: ptr as *mut T }
+        Arc { __p: ptr as *mut T }
     }
     // (a count more / less for the Arc that into_raw gave: as std's, through one taken back and forgotten)
     pub unsafe fn increment_strong_count(ptr: *const T) {
-        let a = Arc { p: ptr as *mut T };
+        let a = Arc { __p: ptr as *mut T };
         let b = a.clone();
         __core_forget(a);
         __core_forget(b);
     }
     pub unsafe fn decrement_strong_count(ptr: *const T) {
-        let a = Arc { p: ptr as *mut T };
+        let a = Arc { __p: ptr as *mut T };
         drop(a);
     }
     fn __bx(&self) -> *mut __RcHead {
         // (the counts of the value: its box's start, by the value's alignment, a trait object's from its vtable)
         // (past the two counts, at the value's alignment: __rc_off, written out so no fn of its own is compiled)
-        let a = core::mem::align_of_val(unsafe { &*self.p });
-        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
+        let a = core::mem::align_of_val(unsafe { &*self.__p });
+        unsafe { (self.__p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     fn __strong(&self) -> *mut usize {
         unsafe { &mut (*self.__bx()).strong as *mut usize }
@@ -17823,14 +17823,14 @@ impl<T: ?Sized> Arc<T> {
         if __exr_atomic_xadd(self.__strong(), 1) > 9223372036854775807 {
             unsafe { __exr_abort() };
         }
-        Arc { p: self.p }
+        Arc { __p: self.__p }
     }
     pub fn strong_count(this: &Arc<T>) -> usize {
         __exr_atomic_load(this.__strong())
     }
     // (the values' addresses, whatever their metadata, as std's)
     pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool {
-        a.p as *mut u8 == b.p as *mut u8
+        a.__p as *mut u8 == b.__p as *mut u8
     }
     // `&mut T` only while this is the one Arc and no Weak points to the value (CVE-2018-25008 was this check, too
     // weakly synchronized: the operations are sequentially consistent, so the other Arcs' drops, and what their threads
@@ -17843,31 +17843,31 @@ impl<T: ?Sized> Arc<T> {
         }
         let one = __exr_atomic_load(this.__strong()) == 1;
         __exr_atomic_store(w, 1);
-        if one { Some(unsafe { &mut *this.p }) } else { None }
+        if one { Some(unsafe { &mut *this.__p }) } else { None }
     }
     pub fn as_ref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
     pub fn as_ptr(this: &Arc<T>) -> *const T {
-        this.p as *const T
+        this.__p as *const T
     }
     // (Deref の代わりに固有メソッド: codegen はメソッドが見つからないとき `deref` を探す)
     pub fn deref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
 }
 
 impl<T: ?Sized> Drop for Arc<T> {
     fn drop(&mut self) {
         // (a null pointer is a moved-out Arc: codegen zeroes a value moved out of a closure's captures)
-        if self.p as *mut u8 as usize == 0 {
+        if self.__p as *mut u8 as usize == 0 {
             return;
         }
         // (the thread that takes the count from 1 to 0 is the last: it drops the value)
         if __exr_atomic_xadd(self.__strong(), 18446744073709551615) == 1 {
             unsafe {
                 let b = self.__bx();
-                __exr_drop_in_place(self.p);
+                __exr_drop_in_place(self.__p);
                 // (the strong ones' own weak count: the thread that takes the weak count to 0 frees the box)
                 if __exr_atomic_xadd(&mut (*b).weak as *mut usize, 18446744073709551615) == 1 {
                     __exr_free(b as *mut u8);
@@ -17881,12 +17881,12 @@ impl<T: ?Sized> Drop for Arc<T> {
 // does not keep the value alive. `Weak::new()` points nowhere (usize::MAX, as std's); a null one is moved out, as an
 // Rc's is
 pub struct __RcWeak<T: ?Sized> {
-    p: *mut T,
+    __p: *mut T,
 }
 
 impl<T> __RcWeak<T> {
     pub fn new() -> __RcWeak<T> {
-        __RcWeak { p: 18446744073709551615usize as *mut T }
+        __RcWeak { __p: 18446744073709551615usize as *mut T }
     }
 }
 
@@ -17898,14 +17898,14 @@ impl<T> Default for __RcWeak<T> {
 
 impl<T: ?Sized> __RcWeak<T> {
     fn __none(&self) -> bool {
-        let a = self.p as *mut u8 as usize;
+        let a = self.__p as *mut u8 as usize;
         a == 0 || a == 18446744073709551615
     }
     fn __bx(&self) -> *mut __RcHead {
         // (the box's start by the value's alignment, a trait object's from its vtable: read of the pointer, not of
         // the value, which may be gone)
-        let a = unsafe { core::mem::align_of_val_raw(self.p as *const T) };
-        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
+        let a = unsafe { core::mem::align_of_val_raw(self.__p as *const T) };
+        unsafe { (self.__p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     pub fn upgrade(&self) -> Option<Rc<T>> {
         if self.__none() {
@@ -17918,7 +17918,7 @@ impl<T: ?Sized> __RcWeak<T> {
             }
             (*h).strong += 1;
         }
-        Some(Rc { p: self.p })
+        Some(Rc { __p: self.__p })
     }
     pub fn strong_count(&self) -> usize {
         if self.__none() { 0 } else { unsafe { (*self.__bx()).strong } }
@@ -17932,10 +17932,10 @@ impl<T: ?Sized> __RcWeak<T> {
         unsafe { if (*h).strong == 0 { 0 } else { (*h).weak - 1 } }
     }
     pub fn ptr_eq(&self, other: &__RcWeak<T>) -> bool {
-        self.p as *mut u8 == other.p as *mut u8
+        self.__p as *mut u8 == other.__p as *mut u8
     }
     pub fn as_ptr(&self) -> *const T {
-        self.p as *const T
+        self.__p as *const T
     }
     pub fn clone(&self) -> __RcWeak<T> {
         if !self.__none() {
@@ -17943,7 +17943,7 @@ impl<T: ?Sized> __RcWeak<T> {
                 (*self.__bx()).weak += 1;
             }
         }
-        __RcWeak { p: self.p }
+        __RcWeak { __p: self.__p }
     }
 }
 
@@ -17974,7 +17974,7 @@ impl<T: ?Sized> Rc<T> {
         unsafe {
             (*this.__bx()).weak += 1;
         }
-        __RcWeak { p: this.p }
+        __RcWeak { __p: this.__p }
     }
     pub fn weak_count(this: &Rc<T>) -> usize {
         unsafe { (*this.__bx()).weak - 1 }
@@ -17983,12 +17983,12 @@ impl<T: ?Sized> Rc<T> {
 
 // `std::sync::Weak` (`sync::Weak`): an Arc's, its counts changed by atomic instructions
 pub struct __ArcWeak<T: ?Sized> {
-    p: *mut T,
+    __p: *mut T,
 }
 
 impl<T> __ArcWeak<T> {
     pub fn new() -> __ArcWeak<T> {
-        __ArcWeak { p: 18446744073709551615usize as *mut T }
+        __ArcWeak { __p: 18446744073709551615usize as *mut T }
     }
 }
 
@@ -18000,12 +18000,12 @@ impl<T> Default for __ArcWeak<T> {
 
 impl<T: ?Sized> __ArcWeak<T> {
     fn __none(&self) -> bool {
-        let a = self.p as *mut u8 as usize;
+        let a = self.__p as *mut u8 as usize;
         a == 0 || a == 18446744073709551615
     }
     fn __bx(&self) -> *mut __RcHead {
-        let a = unsafe { core::mem::align_of_val_raw(self.p as *const T) };
-        unsafe { (self.p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
+        let a = unsafe { core::mem::align_of_val_raw(self.__p as *const T) };
+        unsafe { (self.__p as *mut u8).sub((core::mem::size_of::<__RcHead>() + a - 1) / a * a) as *mut __RcHead }
     }
     // (one more strong count unless it is 0: never from 0, where the value is being or has been dropped)
     pub fn upgrade(&self) -> Option<Arc<T>> {
@@ -18022,7 +18022,7 @@ impl<T: ?Sized> __ArcWeak<T> {
                 unsafe { __exr_abort() };
             }
             if __exr_atomic_cas(s, n, n + 1) == n {
-                return Some(Arc { p: self.p });
+                return Some(Arc { __p: self.__p });
             }
         }
     }
@@ -18040,10 +18040,10 @@ impl<T: ?Sized> __ArcWeak<T> {
         if s == 0 { 0 } else if w == 18446744073709551615 { 0 } else { w - 1 }
     }
     pub fn ptr_eq(&self, other: &__ArcWeak<T>) -> bool {
-        self.p as *mut u8 == other.p as *mut u8
+        self.__p as *mut u8 == other.__p as *mut u8
     }
     pub fn as_ptr(&self) -> *const T {
-        self.p as *const T
+        self.__p as *const T
     }
     pub fn clone(&self) -> __ArcWeak<T> {
         if !self.__none() {
@@ -18051,7 +18051,7 @@ impl<T: ?Sized> __ArcWeak<T> {
                 unsafe { __exr_abort() };
             }
         }
-        __ArcWeak { p: self.p }
+        __ArcWeak { __p: self.__p }
     }
 }
 
@@ -18086,7 +18086,7 @@ impl<T: ?Sized> Arc<T> {
                 continue;
             }
             if __exr_atomic_cas(w, cur, cur + 1) == cur {
-                return __ArcWeak { p: this.p };
+                return __ArcWeak { __p: this.__p };
             }
         }
     }
@@ -18148,25 +18148,25 @@ fn __rc_vec<T>(v: Vec<T>) -> *mut [T] {
 
 impl From<&str> for Rc<str> {
     fn from(s: &str) -> Rc<str> {
-        Rc { p: __rc_str(s) }
+        Rc { __p: __rc_str(s) }
     }
 }
 
 impl From<String> for Rc<str> {
     fn from(s: String) -> Rc<str> {
-        Rc { p: __rc_str(&s) }
+        Rc { __p: __rc_str(&s) }
     }
 }
 
 impl<T: Clone> From<&[T]> for Rc<[T]> {
     fn from(s: &[T]) -> Rc<[T]> {
-        Rc { p: __rc_slice_clone(s) }
+        Rc { __p: __rc_slice_clone(s) }
     }
 }
 
 impl<T> From<Vec<T>> for Rc<[T]> {
     fn from(v: Vec<T>) -> Rc<[T]> {
-        Rc { p: __rc_vec(v) }
+        Rc { __p: __rc_vec(v) }
     }
 }
 
@@ -18177,31 +18177,31 @@ impl<T, const N: usize> From<[T; N]> for Rc<[T]> {
         for x in a {
             v.push(x);
         }
-        Rc { p: __rc_vec(v) }
+        Rc { __p: __rc_vec(v) }
     }
 }
 
 impl From<&str> for Arc<str> {
     fn from(s: &str) -> Arc<str> {
-        Arc { p: __rc_str(s) }
+        Arc { __p: __rc_str(s) }
     }
 }
 
 impl From<String> for Arc<str> {
     fn from(s: String) -> Arc<str> {
-        Arc { p: __rc_str(&s) }
+        Arc { __p: __rc_str(&s) }
     }
 }
 
 impl<T: Clone> From<&[T]> for Arc<[T]> {
     fn from(s: &[T]) -> Arc<[T]> {
-        Arc { p: __rc_slice_clone(s) }
+        Arc { __p: __rc_slice_clone(s) }
     }
 }
 
 impl<T> From<Vec<T>> for Arc<[T]> {
     fn from(v: Vec<T>) -> Arc<[T]> {
-        Arc { p: __rc_vec(v) }
+        Arc { __p: __rc_vec(v) }
     }
 }
 
@@ -18211,7 +18211,7 @@ impl<T, const N: usize> From<[T; N]> for Arc<[T]> {
         for x in a {
             v.push(x);
         }
-        Arc { p: __rc_vec(v) }
+        Arc { __p: __rc_vec(v) }
     }
 }
 
@@ -18235,20 +18235,20 @@ fn __rc_from_box<T: ?Sized>(b: Box<T>) -> *mut T {
 
 impl<T: ?Sized> From<Box<T>> for Rc<T> {
     fn from(b: Box<T>) -> Rc<T> {
-        Rc { p: __rc_from_box(b) }
+        Rc { __p: __rc_from_box(b) }
     }
 }
 
 impl<T: ?Sized> From<Box<T>> for Arc<T> {
     fn from(b: Box<T>) -> Arc<T> {
-        Arc { p: __rc_from_box(b) }
+        Arc { __p: __rc_from_box(b) }
     }
 }
 
 impl<T> __FromIter for Rc<[T]> {
     fn __from_iter<I: Iterator>(it: I) -> Rc<[T]> {
         let values = <Vec<T> as __FromIter>::__from_iter(it);
-        Rc { p: __rc_vec(values) }
+        Rc { __p: __rc_vec(values) }
     }
 }
 
@@ -18508,19 +18508,19 @@ impl<T> From<[T; 12]> for (T, T, T, T, T, T, T, T, T, T, T, T) {
 impl<T> __FromIter for Arc<[T]> {
     fn __from_iter<I: Iterator>(it: I) -> Arc<[T]> {
         let values = <Vec<T> as __FromIter>::__from_iter(it);
-        Arc { p: __rc_vec(values) }
+        Arc { __p: __rc_vec(values) }
     }
 }
 
 impl<T: ?Sized> AsRef<T> for Rc<T> {
     fn as_ref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
 }
 
 impl<T: ?Sized> AsRef<T> for Arc<T> {
     fn as_ref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
 }
 
@@ -18528,7 +18528,7 @@ impl<T: ?Sized> AsRef<T> for Arc<T> {
 impl<T: ?Sized> Option<Rc<T>> {
     pub fn as_deref(&self) -> Option<&T> {
         match self {
-            Some(r) => Some(unsafe { &*r.p }),
+            Some(r) => Some(unsafe { &*r.__p }),
             None => None,
         }
     }
@@ -18537,7 +18537,7 @@ impl<T: ?Sized> Option<Rc<T>> {
 impl<T: ?Sized> Option<Arc<T>> {
     pub fn as_deref(&self) -> Option<&T> {
         match self {
-            Some(r) => Some(unsafe { &*r.p }),
+            Some(r) => Some(unsafe { &*r.__p }),
             None => None,
         }
     }
@@ -18552,7 +18552,7 @@ impl<T: ?Sized> Debug for Arc<T> {
 
 impl<T: ?Sized> Pointer for Arc<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        Pointer::fmt(&self.p, f)
+        Pointer::fmt(&self.__p, f)
     }
 }
 
@@ -21535,7 +21535,7 @@ impl<T> __Sndr<T> {
 impl<T> Drop for __Sndr<T> {
     fn drop(&mut self) {
         // (a null Arc: this end was moved out of a closure's captures, which codegen zeroes)
-        if self.c.p as usize == 0 {
+        if self.c.__p as usize == 0 {
             return;
         }
         __exr_chan_sender(&self.c, -1);
@@ -21557,7 +21557,7 @@ impl<T> __SyncSndr<T> {
 
 impl<T> Drop for __SyncSndr<T> {
     fn drop(&mut self) {
-        if self.c.p as usize == 0 {
+        if self.c.__p as usize == 0 {
             return;
         }
         __exr_chan_sender(&self.c, -1);
@@ -21631,7 +21631,7 @@ impl<T> Iterator for __RecvIntoIter<T> {
 // (the receiver gone: a send fails, and a sender waiting on a full sync_channel wakes to fail)
 impl<T> Drop for __Rcvr__<T> {
     fn drop(&mut self) {
-        if self.c.p as usize == 0 {
+        if self.c.__p as usize == 0 {
             return;
         }
         let p = __exr_chan_p(&self.c);
@@ -21714,27 +21714,27 @@ impl<T: Clone> Clone for ManuallyDrop<T> {
 /// `std::pin::Pin` (no executor: nothing moves values behind the program's back, so a Pin is the pointer)
 #[derive(Clone, Copy)]
 pub struct Pin<P> {
-    pointer: P,
+    __pointer: P,
 }
 
 // (as std's: what the pointer prints)
 impl<P: Debug> Debug for Pin<P> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        __exr_debug(&self.pointer, f);
+        __exr_debug(&self.__pointer, f);
         Ok(())
     }
 }
 
 impl<P: Display> Display for Pin<P> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        __exr_display(&self.pointer, f);
+        __exr_display(&self.__pointer, f);
         Ok(())
     }
 }
 // (and `{:p}`: the pointer's address, as std's `impl<P: Pointer> Pointer for Pin<P>`)
 impl<P: Pointer> Pointer for Pin<P> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        Pointer::fmt(&self.pointer, f)
+        Pointer::fmt(&self.__pointer, f)
     }
 }
 
@@ -22335,7 +22335,7 @@ pub fn __exr_async_from<F: Future>(f: F) -> __AsyncFut<F::Output> {
 }
 // (`Box::pin(x)`)
 pub fn __exr_box_pin<T>(x: T) -> Pin<Box<T>> {
-    Pin { pointer: Box::new(x) }
+    Pin { __pointer: Box::new(x) }
 }
 impl<F: Future> Pin<Box<F>> {
     // Convert a pinned boxed future into the representation of an opaque future result.
@@ -22409,94 +22409,94 @@ impl<'a, F: Future + ?Sized> Future for Pin<&'a mut F> {
 
 impl<P> Pin<P> {
     pub fn new(pointer: P) -> Pin<P> {
-        Pin { pointer }
+        Pin { __pointer: pointer }
     }
     pub unsafe fn new_unchecked(pointer: P) -> Pin<P> {
-        Pin { pointer }
+        Pin { __pointer: pointer }
     }
     pub fn into_inner(pin: Pin<P>) -> P {
-        pin.pointer
+        pin.__pointer
     }
     pub unsafe fn into_inner_unchecked(pin: Pin<P>) -> P {
-        pin.pointer
+        pin.__pointer
     }
     pub fn get_ref(self) -> P {
-        self.pointer
+        self.__pointer
     }
     pub fn get_mut(self) -> P {
-        self.pointer
+        self.__pointer
     }
     pub unsafe fn get_unchecked_mut(self) -> P {
-        self.pointer
+        self.__pointer
     }
     pub fn deref(&self) -> &P {
-        &self.pointer
+        &self.__pointer
     }
     pub fn deref_mut(&mut self) -> &mut P {
-        &mut self.pointer
+        &mut self.__pointer
     }
 }
 
 // (a pinned `&mut T`'s own: the reborrow a poll loop takes (`f.as_mut().poll(cx)`), `set`, and the projections)
 impl<'a, T: ?Sized> Pin<&'a mut T> {
     pub fn as_mut(&mut self) -> Pin<&mut T> {
-        Pin { pointer: &mut *self.pointer }
+        Pin { __pointer: &mut *self.__pointer }
     }
     pub fn as_ref(&self) -> Pin<&T> {
-        Pin { pointer: &*self.pointer }
+        Pin { __pointer: &*self.__pointer }
     }
     pub fn into_ref(self) -> Pin<&'a T> {
-        Pin { pointer: &*self.pointer }
+        Pin { __pointer: &*self.__pointer }
     }
     pub unsafe fn map_unchecked_mut<U: ?Sized, F: FnOnce(&mut T) -> &mut U>(self, f: F) -> Pin<&'a mut U> {
-        Pin { pointer: f(self.pointer) }
+        Pin { __pointer: f(self.__pointer) }
     }
 }
 impl<'a, T> Pin<&'a mut T> {
     pub fn set(&mut self, value: T) {
-        *self.pointer = value;
+        *self.__pointer = value;
     }
 }
 // (std's `Option::as_pin_mut` / `as_pin_ref`, whose receiver is `self: Pin<&mut Self>`: here a pinned Option's
 //  own, which is how they are called, `self.project().timer.as_pin_mut()`)
 impl<'a, T: ?Sized> Pin<&'a mut Pin<Box<T>>> {
     pub fn as_deref_mut(self) -> Pin<&'a mut T> {
-        self.pointer.as_mut()
+        self.__pointer.as_mut()
     }
 }
 impl<'a, 'b, T: ?Sized> Pin<&'a mut Pin<&'b mut T>> {
     pub fn as_deref_mut(self) -> Pin<&'a mut T> {
-        self.pointer.as_mut()
+        self.__pointer.as_mut()
     }
 }
 
 impl<'a, T> Pin<&'a mut Option<T>> {
     pub fn as_pin_mut(self) -> Option<Pin<&'a mut T>> {
-        match self.pointer {
-            Some(v) => Some(Pin { pointer: v }),
+        match self.__pointer {
+            Some(v) => Some(Pin { __pointer: v }),
             None => None,
         }
     }
 }
 impl<'a, T> Pin<&'a Option<T>> {
     pub fn as_pin_ref(self) -> Option<Pin<&'a T>> {
-        match self.pointer {
-            Some(v) => Some(Pin { pointer: v }),
+        match self.__pointer {
+            Some(v) => Some(Pin { __pointer: v }),
             None => None,
         }
     }
 }
 impl<'a, T: ?Sized> Pin<&'a T> {
     pub fn as_ref(&self) -> Pin<&T> {
-        Pin { pointer: self.pointer }
+        Pin { __pointer: self.__pointer }
     }
     pub unsafe fn map_unchecked<U: ?Sized, F: FnOnce(&T) -> &U>(self, f: F) -> Pin<&'a U> {
-        Pin { pointer: f(self.pointer) }
+        Pin { __pointer: f(self.__pointer) }
     }
 }
 impl<T: ?Sized> From<Box<T>> for Pin<Box<T>> {
     fn from(pointer: Box<T>) -> Self {
-        Pin { pointer }
+        Pin { __pointer: pointer }
     }
 }
 
@@ -22508,10 +22508,10 @@ impl<T> Pin<Box<T>> {
 
 impl<T: ?Sized> Pin<Box<T>> {
     pub fn as_mut(&mut self) -> Pin<&mut T> {
-        Pin { pointer: &mut *self.pointer }
+        Pin { __pointer: &mut *self.__pointer }
     }
     pub fn as_ref(&self) -> Pin<&T> {
-        Pin { pointer: &*self.pointer }
+        Pin { __pointer: &*self.__pointer }
     }
 }
 
@@ -22987,10 +22987,10 @@ pub struct Mutex<T: ?Sized> {
 }
 
 pub struct MutexGuard<T: ?Sized> {
-    p: *mut T,
-    m: *mut u32,
-    poisoned: *mut u32,
-    panicking: bool,
+    __p: *mut T,
+    __m: *mut u32,
+    __poisoned: *mut u32,
+    __panicking: bool,
 }
 
 fn __exr_lock(m: *mut u32) {
@@ -23067,7 +23067,7 @@ impl<T: ?Sized> Mutex<T> {
     pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> {
         let m = self.__m();
         __exr_lock(m);
-        __exr_lock_result(self.is_poisoned(), MutexGuard { p: &self.val as *const T as *mut T, m: m, poisoned: &self.poisoned as *const u32 as *mut u32, panicking: __core_panicking() })
+        __exr_lock_result(self.is_poisoned(), MutexGuard { __p: &self.val as *const T as *mut T, __m: m, __poisoned: &self.poisoned as *const u32 as *mut u32, __panicking: __core_panicking() })
     }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> {
         __exr_lock_result(self.is_poisoned(), &mut self.val)
@@ -23115,13 +23115,13 @@ impl<T> Display for PoisonError<T> {
 impl<T: ?Sized> Deref for MutexGuard<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
 }
 
 impl<T: ?Sized> MutexGuard<T> {
     pub fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.p }
+        unsafe { &mut *self.__p }
     }
 }
 
@@ -23142,10 +23142,10 @@ impl<T: Display> Display for MutexGuard<T> {
 impl<T: ?Sized> Drop for MutexGuard<T> {
     fn drop(&mut self) {
         // A guard acquired by a destructor during unwinding did not cross a panic.
-        if !self.panicking && __core_panicking() {
-            __exr_atomic_store(self.poisoned, 1);
+        if !self.__panicking && __core_panicking() {
+            __exr_atomic_store(self.__poisoned, 1);
         }
-        __exr_unlock(self.m);
+        __exr_unlock(self.__m);
     }
 }
 
@@ -23174,15 +23174,15 @@ impl Condvar {
     }
     pub fn wait<T>(&self, guard: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> {
         let n = __exr_atomic_load(self.__p());
-        __exr_unlock(guard.m);
+        __exr_unlock(guard.__m);
         __exr_futex_wait(self.__p(), n);
-        __exr_lock(guard.m);
-        __exr_lock_result(__exr_atomic_load(guard.poisoned) != 0, guard)
+        __exr_lock(guard.__m);
+        __exr_lock_result(__exr_atomic_load(guard.__poisoned) != 0, guard)
     }
     pub fn wait_while<T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<T>, condition: F) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> {
         let mut g = guard;
         let mut condition = condition;
-        while condition(unsafe { &mut *g.p }) {
+        while condition(unsafe { &mut *g.__p }) {
             g = self.wait(g)?;
         }
         Ok(g)
@@ -23190,13 +23190,13 @@ impl Condvar {
     // (one wait of at most dur, as std's: it may return early; timed out when the monotonic clock says so)
     pub fn wait_timeout<T>(&self, guard: MutexGuard<T>, dur: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>> {
         let n = __exr_atomic_load(self.__p());
-        __exr_unlock(guard.m);
+        __exr_unlock(guard.__m);
         let ts = [if dur.secs > 9223372036854775807 { 9223372036854775807 } else { dur.secs as i64 }, dur.nanos as i64];
         // (timed out by the wait's own outcome, before the mutex is taken again: a notified wait that relocks late is
         // not a timeout)
         let timed_out = __exr_futex_wait_timed_out(self.__p(), n, &ts);
-        __exr_lock(guard.m);
-        __exr_lock_result(__exr_atomic_load(guard.poisoned) != 0, (guard, WaitTimeoutResult(timed_out)))
+        __exr_lock(guard.__m);
+        __exr_lock_result(__exr_atomic_load(guard.__poisoned) != 0, (guard, WaitTimeoutResult(timed_out)))
     }
     pub fn notify_one(&self) {
         __exr_atomic_xadd(self.__p(), 1);
@@ -23292,14 +23292,14 @@ pub struct RwLock<T: ?Sized> {
 }
 
 pub struct RwLockReadGuard<T: ?Sized> {
-    p: *const T,
-    l: *mut __RwState,
+    __p: *const T,
+    __l: *mut __RwState,
 }
 
 pub struct RwLockWriteGuard<T: ?Sized> {
-    p: *mut T,
-    l: *mut __RwState,
-    panicking: bool,
+    __p: *mut T,
+    __l: *mut __RwState,
+    __panicking: bool,
 }
 
 // (wait for the lock to be free for a reader (or a writer) once; the caller tries again)
@@ -23365,7 +23365,7 @@ impl<T: ?Sized> RwLock<T> {
             }
             __exr_rw_wait(l, false);
         }
-        __exr_lock_result(self.is_poisoned(), RwLockReadGuard { p: &self.val as *const T, l: l })
+        __exr_lock_result(self.is_poisoned(), RwLockReadGuard { __p: &self.val as *const T, __l: l })
     }
     pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError<RwLockWriteGuard<T>>> {
         let l = self.__l();
@@ -23373,7 +23373,7 @@ impl<T: ?Sized> RwLock<T> {
         while __exr_atomic_cas(st, 0, 4294967295) != 0 {
             __exr_rw_wait(l, true);
         }
-        __exr_lock_result(self.is_poisoned(), RwLockWriteGuard { p: &self.val as *const T as *mut T, l: l, panicking: __core_panicking() })
+        __exr_lock_result(self.is_poisoned(), RwLockWriteGuard { __p: &self.val as *const T as *mut T, __l: l, __panicking: __core_panicking() })
     }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> {
         __exr_lock_result(self.is_poisoned(), &mut self.val)
@@ -23383,41 +23383,41 @@ impl<T: ?Sized> RwLock<T> {
 impl<T: ?Sized> Deref for RwLockReadGuard<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
 }
 
 impl<T: ?Sized> Drop for RwLockReadGuard<T> {
     fn drop(&mut self) {
         unsafe {
-            __exr_atomic_xadd(&mut (*self.l).st as *mut u32, 4294967295);
+            __exr_atomic_xadd(&mut (*self.__l).st as *mut u32, 4294967295);
         }
-        __exr_rw_wake(self.l);
+        __exr_rw_wake(self.__l);
     }
 }
 
 impl<T: ?Sized> Deref for RwLockWriteGuard<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        unsafe { &*self.p }
+        unsafe { &*self.__p }
     }
 }
 
 impl<T: ?Sized> RwLockWriteGuard<T> {
     pub fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.p }
+        unsafe { &mut *self.__p }
     }
 }
 
 impl<T: ?Sized> Drop for RwLockWriteGuard<T> {
     fn drop(&mut self) {
         unsafe {
-            if !self.panicking && __core_panicking() {
-                __exr_atomic_store(&mut (*self.l).poisoned as *mut u32, 1);
+            if !self.__panicking && __core_panicking() {
+                __exr_atomic_store(&mut (*self.__l).poisoned as *mut u32, 1);
             }
-            __exr_atomic_store(&mut (*self.l).st as *mut u32, 0);
+            __exr_atomic_store(&mut (*self.__l).st as *mut u32, 0);
         }
-        __exr_rw_wake(self.l);
+        __exr_rw_wake(self.__l);
     }
 }
 
@@ -34792,7 +34792,7 @@ impl<T: Hash> Hash for BTreeSet<T> {
 // (a Pin hashes what its pointer points to: `Pin<P>` of a program's `P: Deref<Target = u8>` is Hash without P)
 impl<P: Deref> Hash for Pin<P> where P::Target: Hash {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (*self.pointer).hash(state);
+        (*self.__pointer).hash(state);
     }
 }
 impl<T: Hash> Hash for ManuallyDrop<T> {
@@ -38927,7 +38927,7 @@ impl<T: ?Sized> Mutex<T> {
         if __exr_atomic_cas(m, 0, 1) != 0 {
             return Err(TryLockError::WouldBlock);
         }
-        __exr_try_lock_result(self.is_poisoned(), MutexGuard { p: &self.val as *const T as *mut T, m: m, poisoned: &self.poisoned as *const u32 as *mut u32, panicking: __core_panicking() })
+        __exr_try_lock_result(self.is_poisoned(), MutexGuard { __p: &self.val as *const T as *mut T, __m: m, __poisoned: &self.poisoned as *const u32 as *mut u32, __panicking: __core_panicking() })
     }
 }
 
@@ -38945,7 +38945,7 @@ impl<T: ?Sized> RwLock<T> {
                 break;
             }
         }
-        __exr_try_lock_result(self.is_poisoned(), RwLockReadGuard { p: &self.val as *const T, l: l })
+        __exr_try_lock_result(self.is_poisoned(), RwLockReadGuard { __p: &self.val as *const T, __l: l })
     }
     // (a writer or a reader holds it: WouldBlock)
     pub fn try_write(&self) -> Result<RwLockWriteGuard<T>, TryLockError<RwLockWriteGuard<T>>> {
@@ -38954,7 +38954,7 @@ impl<T: ?Sized> RwLock<T> {
         if __exr_atomic_cas(st, 0, 4294967295) != 0 {
             return Err(TryLockError::WouldBlock);
         }
-        __exr_try_lock_result(self.is_poisoned(), RwLockWriteGuard { p: &self.val as *const T as *mut T, l: l, panicking: __core_panicking() })
+        __exr_try_lock_result(self.is_poisoned(), RwLockWriteGuard { __p: &self.val as *const T as *mut T, __l: l, __panicking: __core_panicking() })
     }
 }
 
@@ -42930,23 +42930,23 @@ impl<T: Clone> Arc<T> {
 
 impl<T> __RcWeak<T> {
     pub fn into_raw(self) -> *const T {
-        let p = self.p as *const T;
+        let p = self.__p as *const T;
         __core_forget(self);
         p
     }
     pub unsafe fn from_raw(ptr: *const T) -> __RcWeak<T> {
-        __RcWeak { p: ptr as *mut T }
+        __RcWeak { __p: ptr as *mut T }
     }
 }
 
 impl<T> __ArcWeak<T> {
     pub fn into_raw(self) -> *const T {
-        let p = self.p as *const T;
+        let p = self.__p as *const T;
         __core_forget(self);
         p
     }
     pub unsafe fn from_raw(ptr: *const T) -> __ArcWeak<T> {
-        __ArcWeak { p: ptr as *mut T }
+        __ArcWeak { __p: ptr as *mut T }
     }
 }
 
@@ -43494,7 +43494,7 @@ impl Condvar {
         let mut g = guard;
         let mut condition = condition;
         loop {
-            if !condition(unsafe { &mut *g.p }) {
+            if !condition(unsafe { &mut *g.__p }) {
                 return Ok((g, WaitTimeoutResult(false)));
             }
             let now = __exr_mono_ns();

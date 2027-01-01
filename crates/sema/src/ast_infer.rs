@@ -7099,6 +7099,12 @@ impl Inf<'_> {
                 match els {
                     Some(otherwise) => {
                         let x = self.expr_expected_var(otherwise, expected);
+                        // (`let n: u8 = if done { return 1 } else { double(9) };`: the other branch's alone, which what
+                        // follows can still tell)
+                        let root = self.find(t);
+                        if matches!(self.shape[root as usize], Some(Shape::Known(Ty::Never))) {
+                            return x;
+                        }
                         let mut meeting = Meeting::default();
                         let met = self.meet_branch(otherwise, t, x, &mut meeting);
                         self.record_meeting(e, met, &meeting);
@@ -7834,11 +7840,8 @@ impl Inf<'_> {
     }
 
     fn index(&mut self, base: &Expr, ix: &Expr) -> u32 {
-        let mut b = self.expr(base);
-        // (an Rc's or an Arc's index is what it points to's: `tokens[i..]` of a `&mut Arc<Vec<T>>` is a `[T]`)
-        while let Some(pointee) = self.rc_pointee(b) {
-            b = pointee;
-        }
+        let b = self.expr(base);
+        let b = self.indexed(b);
         // (a Range value, `s[r.clone()]` with `r: Range<usize>` (quick-xml, #304), indexes as the written range does)
         // (of a sequence or a string only: a type of the program's indexed by a Range is its own Index impl's)
         let mut pre_i = None;
@@ -8136,6 +8139,40 @@ impl Inf<'_> {
         let k = self.known(Ty::Usize);
         self.unify(i, k);
         self.elem_of(b).unwrap_or_else(|| self.var())
+    }
+
+    /// What `x[i]` and `x[a..b]` index: x (v), or what it derefs to where its type has no Index of its own. An Rc's or
+    /// an Arc's index is what it points to's (`tokens[i..]` of a `&mut Arc<Vec<T>>` is a `[T]`), and so are those of a
+    /// program's type with a `Deref`, a guard, a `Cow`, a `Pin`
+    fn indexed(&mut self, mut v: u32) -> u32 {
+        // (as many as rustc's recursion limit)
+        for _ in 0..128 {
+            if let Some(pointee) = self.rc_pointee(v) {
+                v = pointee;
+                continue;
+            }
+            let at = self.deref_expr(v);
+            let root = self.find(at);
+            let sid = match self.shape[root as usize] {
+                Some(Shape::Known(Ty::Struct(sid))) => sid,
+                Some(Shape::Adt(base, ..)) => base,
+                _ => break,
+            };
+            let prog = self.prog;
+            let base = prog.base_of(sid);
+            if self.is_vec(base) || prog.struct_index.get("String") == Some(&base)
+                || prog.std_method(sid, "deref").is_none() || prog.std_method(sid, "index").is_some()
+            {
+                break;
+            }
+            let target = self.deref_var(at);
+            let target_root = self.find(target);
+            if target_root == root || self.shape[target_root as usize].is_none() {
+                break;
+            }
+            v = target;
+        }
+        v
     }
 
     fn only_bound_pair_index(&self, base: Ty, key: Ty) -> bool {

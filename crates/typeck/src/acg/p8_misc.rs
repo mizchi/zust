@@ -551,12 +551,17 @@ impl Cx<'_> {
             }
             // (`w.clone()` of a type with no Clone that derefs, `W: Deref<Target = String>` or std's LazyLock: rustc's
             // probe goes on to the target, whose clone it is (a `String`), `(*w).clone()`)
-            if let (Ty::Struct(sid), true, None) = (pt, self.user_code, &self.explicit_trait) {
+            // (also from a `&mut W`, which has no Clone either)
+            let (mut value, mut refs) = (pt, 0);
+            while let Ty::Ref(true, i) = value {
+                (value, refs) = (*i, refs + 1);
+            }
+            if let (Ty::Struct(sid), true, None) = (value, self.user_code, &self.explicit_trait) {
                 let b = self.prog.base_of(sid);
                 let lazy = matches!(self.prog.structs[b as usize].name.as_str(), "LazyLock" | "LazyCell") && self.prog.struct_item.get(b as usize).is_some_and(|&ii| ii >= self.prog.prelude_from);
                 if let Some(target) = self.deref_target(sid).or_else(|| self.deref_target(b))
                     && !user_clone(sid)
-                    && (lazy || self.prog.unwind_safe == Some(b) || self.not_clone(pt, 0))
+                    && (lazy || self.prog.unwind_safe == Some(b) || self.not_clone(value, 0))
                 {
                     // (a target with no Clone either: the probe goes on through the target's own Deref, `W: Deref<Target
                     // = U>`, `U: Deref<Target = String>`, to the first step that has a clone, `(**w).clone()`; with none,
@@ -570,9 +575,9 @@ impl Cx<'_> {
                     }
                     if self.not_clone(step, 0) {
                         let what = if self.prog.structs[b as usize].is_enum { "enum" } else { "struct" };
-                        return err(SP, format!("no method named `clone` found for {what} `{}` in the current scope (E0599)", self.prog.tn(pt)));
+                        return err(SP, format!("no method named `clone` found for {what} `{}` in the current scope (E0599)", self.prog.tn(value)));
                     }
-                    let place = (0..derefs).fold(receiver.clone(), |r, _| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), r, Default::default())))));
+                    let place = (0..refs + derefs).fold(receiver.clone(), |r, _| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), r, Default::default())))));
                     let d = self.keep_expr(mcall(*place, "clone", vec![]));
                     return self.expr(d, None).map(Some);
                 }

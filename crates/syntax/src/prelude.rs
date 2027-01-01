@@ -7160,10 +7160,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("From");
         need.extend(["__io_from_kind", "from"]);
     }
-    if need.contains("Mutex") {
+    // (or a guard alone, a parameter's type: `fn f(mut g: MutexGuard<Vec<u8>>)` of a library)
+    if need.contains("Mutex") || need.contains("MutexGuard") {
         need.extend(["MutexGuard", "Deref", "deref", "deref_mut", "Result"]);
     }
-    if need.contains("RwLock") {
+    if need.contains("RwLock") || need.contains("RwLockReadGuard") || need.contains("RwLockWriteGuard") {
         need.extend(["RwLockReadGuard", "RwLockWriteGuard", "Deref", "deref", "deref_mut", "Drop", "drop", "Result"]);
     }
     // (BinaryHeap's peek_mut returns a guard too)
@@ -7171,7 +7172,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["PeekMut", "deref", "deref_mut", "Drop", "drop"]);
     }
     // (RefCell's borrow / borrow_mut return guards: their types and deref / drop)
-    if need.contains("RefCell") {
+    if need.contains("RefCell") || (need.contains("RefMut") || need.contains("Ref")) && sc.has("cell::") {
         need.extend(["Ref", "RefMut", "deref", "deref_mut", "Drop", "drop"]);
     }
     if op_impls.contains(&"IntoIterator") {

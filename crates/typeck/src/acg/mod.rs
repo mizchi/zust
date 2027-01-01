@@ -24,6 +24,8 @@ pub mod regionck;
 pub mod clif;
 pub use crate::lit;
 mod adt_bounds;
+mod assign;
+mod closure_results;
 mod extend;
 pub use adt_bounds::adt_bound_unmet;
 mod p1_expr;
@@ -39,6 +41,7 @@ mod p9_inline;
 mod reflection;
 mod exhaust;
 mod held;
+mod mut_recv;
 mod simd;
 pub use p9_inline::{inline_candidate, Inline, MAX_TOKENS};
 #[allow(unused_imports)]
@@ -1212,6 +1215,8 @@ impl<'p> Cx<'p> {
             c_scalar_return: None,
             fresh: Default::default(),
             held: vec![],
+            one_expr_block: 0,
+            mut_recv: 0,
             env_rigid: false,
             projections_rigid: false,
             const_depth: 0,
@@ -3028,6 +3033,10 @@ pub struct Cx<'p> {
     pub fresh: crate::fxhash::FxMap<u32, StackSlot>,
     /// The operands (by address) whose values are copied as they are read (held.rs)
     pub(crate) held: Vec<usize>,
+    /// The address of the block lowered next, when it is written for one expression (block_stmts)
+    pub(crate) one_expr_block: usize,
+    /// The address of the receiver that the call being lowered borrows mutably through a program's DerefMut (mut_recv_of)
+    pub(crate) mut_recv: usize,
     /// The type parameters' placeholders have only the bounds written on them: the fn has no where clause but on its
     /// type parameters (which their placeholders' bounds hold), it is no method (whose impl's where clauses may bound
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
@@ -6700,12 +6709,14 @@ impl Cx<'_> {
             let nb: &'static crate::parse::Block = Box::leak(Box::new(crate::parse::Block { stmts, spos }));
             return self.block_stmts(nb, expected, propagate_divergence);
         }
+        // (a block written for one expression: its temporaries live to the end of the statement the expression is in)
+        let one_expr = std::mem::take(&mut self.one_expr_block) == blk as *const crate::parse::Block as usize;
         let mut hint = self.bk.block_hint.take();
         let hint_lbl = self.bk.block_hint_lbl.take();
         self.scopes.push(vec![]);
         // (`println!(..)` at the end without a `;` too: what its arguments make goes away in the macro's own block)
-        let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024
-            || matches!(blk.stmts.last(), Some(Stmt::Expr(tail, false)) if drops_its_temps(tail));
+        let narrow_tail = !one_expr && (macro_edition.unwrap_or(self.edition()) >= 2024
+            || matches!(blk.stmts.last(), Some(Stmt::Expr(tail, false)) if drops_its_temps(tail)));
         let lint_tail = !narrow_tail && self.prog.deny_tail_expr_drop_order && self.user_code && self.bk_on();
         // In older editions the tail's temporaries outlive the block's locals.
         let mut tail_t0: Option<usize> = None;
@@ -6737,7 +6748,9 @@ impl Cx<'_> {
                 Stmt::Let(_, None, Some(Expr::Struct(p, ..)), None, _) | Stmt::Expr(Expr::Struct(p, ..), true) if p.segs.last().is_some_and(|s| !s.args.is_empty()) => self.lifetime_lit(st).unwrap_or(st),
                 st => st,
             };
-            self.bk_temps_end(bk_mark);
+            if !one_expr {
+                self.bk_temps_end(bk_mark);
+            }
             let last = k + 1 == n;
             let t0 = self.temps.len();
             self.stmt_i = i;
@@ -7817,7 +7830,8 @@ impl Cx<'_> {
                     // zustc does not see yet. A RefCell guard in `let n = *c.borrow();` must not outlive the let, nor
                     // a Mutex guard in `let job = jobs.lock().unwrap().pop();` of `Box<dyn FnOnce() + Send>` jobs
                     // (extend_temps_but_guards))
-                    if extends_temps(init) || self.bk_ty(ty).1 && borrowck::has_refs_with(self.prog, ty, true) {
+                    if one_expr {
+                    } else if extends_temps(init) || self.bk_ty(ty).1 && borrowck::has_refs_with(self.prog, ty, true) {
                         self.extend_temps(t0);
                     } else if self.bk_ty(ty).1 {
                         self.extend_temps_but_guards(t0);
@@ -8144,7 +8158,7 @@ impl Cx<'_> {
         self.pop_scope();
         // A tail emitted by an older macro can borrow its temporaries through
         // the containing expression. Keep their drop flags with that statement.
-        if macro_edition.is_none() && let Some(t0) = tail_t0 {
+        if macro_edition.is_none() && !one_expr && let Some(t0) = tail_t0 {
             self.drop_tail_temps(t0, result);
         }
         self.dead_stmt = dead0;

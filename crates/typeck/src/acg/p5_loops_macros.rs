@@ -1675,7 +1675,11 @@ impl Cx<'_> {
             if borrows {
                 self.bk_frame();
             }
-            let base = self.indexable(if sub { e } else { base_e });
+            let base_of = if sub { e } else { base_e };
+            let mutably = !self.prog.deref_mut_of.is_empty() && (by_ref == Some(true) || adapters.iter().any(|a| a == "iter_mut")) && self.through_deref_mut(base_of);
+            let mut_recv = std::mem::replace(&mut self.mut_recv, if mutably { strip_paren(base_of) as *const Expr as usize } else { 0 });
+            let base = self.indexable(base_of);
+            self.mut_recv = mut_recv;
             if borrows {
                 let mut sources = self.bk_frame_end_quiet();
                 if base.is_ok() && self.bk_for_hold(&sources) {

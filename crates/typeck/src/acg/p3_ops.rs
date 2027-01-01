@@ -1266,7 +1266,8 @@ impl Cx<'_> {
             // (for primitive operands the right side is evaluated first, then the place on the left (as rustc does:
             // `{ log(L); x }.0 += { log(R); 0 }` logs R, L))
             // (in a generic fn, `x += y` with x of a type parameter is a call of `add_assign` (left first), even when
-            // the instance's type is primitive)
+            // the instance's type is primitive. So is one of an associated type of it, `v[0] += 1` of a `v: &mut
+            // [T::Item]`, unless its bounds say which type that is)
             // (a left side whose type is not known ahead (`(*r.borrow_mut()).y`) is placed first: its type is the
             // hint for a literal on the right. One of only a variable and fields has no effects: placing it first is
             // not observable, and needs no type lookup ahead)
@@ -1277,11 +1278,13 @@ impl Cx<'_> {
                 root = strip_paren(x);
             }
             plain &= matches!(root, Expr::Path(..));
-            let lt0 = if plain { None } else { self.peek(left) };
-            let generic = lt0.is_some_and(|t| self.env.params.iter().any(|(_, pt)| *pt == t));
+            // (`n += &m` is a call of `add_assign` (left first))
+            let first = self.value_goes_first(left, right) && !matches!(self.peek(right), Some(Ty::Ref(..)));
+            let lt0 = if plain && !first { None } else { self.peek(left) };
+            let generic = !self.env.params.is_empty() && lt0.is_some_and(|t| self.opaque_place(left, op, t));
             let mut lhs = None;
-            let simple = matches!(root, Expr::Path(..) | Expr::Block(..));
-            if receiver_first || plain || generic || lt0.is_none() || !simple {
+            let simple = matches!(root, Expr::Path(..) | Expr::Block(..)) && (first || super::assign::only_read(right));
+            if receiver_first || generic || lt0.is_none() || !first && (plain || !simple) {
                 let pm = std::mem::replace(&mut self.bk.place_mut, true);
                 let p = self.place(left);
                 self.bk.place_mut = pm;
@@ -4112,6 +4115,43 @@ impl Cx<'_> {
             && self.deref_target(sid).is_some_and(|target| !target.is_unsized() && self.range_through_deref(target, depth + 1))
     }
 
+    /// The error of a mutable borrow through a struct whose Deref target is itself a `&`, `d[0] = 1` of a `D<&Vec<u8>>`
+    fn shared_target(&self, sid: u32, range: bool) -> Option<String> {
+        if self.prog.deref_mut_of.is_empty() && self.guard_of(Ty::Struct(sid)).is_none() {
+            return None;
+        }
+        let mut target = self.deref_once(Ty::Struct(sid))?;
+        while let Ty::Box(i) = target {
+            target = *i;
+        }
+        let Ty::Ref(false, shared) = target else { return None };
+        // (`*d[0] = 1` of a slice of pointers writes what the element points to, not the slice)
+        if !range && matches!(shared, Ty::Slice(Ty::Ptr(..) | Ty::Ref(..)) | Ty::Array(Ty::Ptr(..) | Ty::Ref(..), _)) {
+            return None;
+        }
+        Some(format!("cannot borrow data in dereference of `{}` as mutable (E0596)", self.prog.tn(Ty::Struct(sid))))
+    }
+
+    /// What a value of type t (through references) derefs to in one step, where that is or derefs to a str or a String
+    fn text_step(&self, t: Ty) -> Option<Ty> {
+        self.deref_once(t).filter(|&target| self.indexes_text(target))
+    }
+
+    /// What `*x` of an x: t (through references) is: what a Box holds, and the target of a struct's Deref. Not a Vec's
+    /// or a String's
+    pub(crate) fn deref_once(&self, t: Ty) -> Option<Ty> {
+        match self.strip_refs(t) {
+            Ty::Box(i) => Some(*i),
+            // (the prelude's `Pin<P>` derefs to P, std's to what P points to)
+            Ty::Struct(sid) if self.std_struct_name(sid) == "Pin" => match self.prog.structs[sid as usize].args.first()? {
+                Ty::Box(i) | Ty::Ref(_, i) => Some(**i),
+                _ => self.deref_target(sid),
+            },
+            Ty::Struct(sid) if self.vec_fields(sid).is_none() && self.std_struct_name(sid) != "String" => self.deref_target(sid),
+            _ => None,
+        }
+    }
+
     pub(crate) fn builtin_string(&self, t: Ty) -> bool {
         matches!(t, Ty::Struct(sid) if self.std_struct_name(sid) == "String")
     }
@@ -4216,6 +4256,14 @@ impl Cx<'_> {
     /// A diverging base has already transferred control, before evaluation
     /// of either range bound. In particular an array element can break.
     fn try_indexable_as(&mut self, e: &Expr, expected_element: Option<Ty>) -> R<Option<(Value, Value, Ty)>> {
+        if self.is_mut_recv(e) {
+            let at = std::mem::take(&mut self.mut_recv);
+            let pm = std::mem::replace(&mut self.bk.place_mut, true);
+            let r = self.try_indexable_as(e, expected_element);
+            self.bk.place_mut = pm;
+            self.mut_recv = at;
+            return r;
+        }
         // (a range of a range, `v[a..][..n]` (aho-corasick's `dfa.trans[sid..][..stride]`): the inner range as the
         // slice it borrows, `&v[a..]` / `&mut v[a..]` in a place written through)
         if let Expr::Index(_, ix, _) = strip_paren(e) {
@@ -4244,6 +4292,9 @@ impl Cx<'_> {
                     && self.prog.std_method(sid, "deref_mut").is_none()
                 {
                     return err(expr_start(e), "cannot mutably index through a type without `DerefMut` (E0596)");
+                }
+                if let Some(message) = self.shared_target(sid, false) {
+                    return err(expr_start(e), message);
                 }
             }
         }
@@ -4466,6 +4517,11 @@ impl Cx<'_> {
         // `&s[a..b]` (String / &str): cuts at byte positions, panics if not on a char boundary
         let base_ty = self.peek(base);
         let bt = base_ty.map(|t| self.strip_refs(t));
+        if m && let Some(Ty::Struct(sid)) = bt
+            && let Some(message) = self.shared_target(sid, true)
+        {
+            return err(expr_start(base), message);
+        }
         if let Some(ty) = base_ty
             && let Some(Ty::Box(inner @ Ty::Struct(sid))) = bt
             && (self.unsized_deref_of(*inner, false).is_some()
@@ -4578,6 +4634,13 @@ impl Cx<'_> {
                 self.bk_autoderef(base, from);
                 Some(self.deref_coerce(value, ty, sref))
             }
+        } else if let Some(ty) = base_ty
+            && let Some(target) = self.text_step(ty)
+        {
+            // (text behind several pointers, `b[1..]` of an `Rc<Box<str>>` or a `B<Cow<str>>`: one deref, and on from there)
+            let place = self.keep_expr(Self::boxed_place(base, ty));
+            self.lets.insert(place as *const Expr as usize, target);
+            return self.slice_range(place, rg, m);
         } else {
             None
         };

@@ -1,0 +1,307 @@
+== fields
+deref_mut
+[3, 1, 2] [3, 1, 2] sz W(1)
+deref_mut
+[1, 2, 3] [3, 1, 2] s W(1)
+deref_mut
+[4, 2, 3] [3, 1, 2] s W(1)
+deref_mut
+[3, 1, 2] [4, 2, 3] s W(1)
+deref_mut
+[3, 1, 2] [1, 2, 3] s W(1)
+deref_mut
+add_assign
+[3, 1, 2] [3, 1, 2] s W(2)
+deref_mut
+[3, 1, 2] [3, 1, 2] s W(2)
+deref
+[3, 1, 2] Some(1) {1: 1} W(1) b
+deref_mut
+[3, 1, 2] None {1: 1} W(1) b
+deref_mut
+[3, 1, 2] Some(2) {1: 1} W(1) b
+deref_mut
+[3, 1, 2] Some(1) {1: 1} W(1) b
+deref_mut
+[3, 1, 2] Some(1) {1: 2} W(1) b
+deref_mut
+[3, 1, 2] Some(1) {1: 1} W(2) b
+deref
+[3, 1, 2] Some(1) {1: 1} W(1) b
+deref_mut
+add_assign
+[3, 1, 2] Some(1) {1: 1} W(2) b
+deref_mut
+[3, 1, 2] Some(1) {1: 1} W(1) ba
+deref
+[3, 1, 2] Some(1) {1: 1} W(1) b
+deref_mut
+[4, 2, 3] Some(1) {1: 1} W(1) b
+deref_mut
+[4, 1, 2] Some(1) {1: 1} W(1) b
+deref_mut
+[4, 1, 2] Some(1) {1: 1} W(1) b
+deref_mut
+[3, 1, 2] Some(1) {1: 1} W(1) b
+deref_mut
+[3, 1, 2] Some(1) {1: 1} W(1) b
+== methods of what a field derefs to
+deref_mut
+add_assign
+[3, 1, 2] [3, 1, 2] {1: 1} W(1)
+deref_mut
+add_assign
+[3, 1, 2] [3, 1, 2] {1: 1} W(1)
+deref_mut
+add_assign
+[3, 1, 2] [3, 1, 2] {1: 1} W(1)
+deref_mut
+[3, 1, 2] [3, 1, 2] {1: 1} W(2)
+deref_mut
+[3, 1, 2] [3, 1, 2] {1: 1} W(2)
+deref_mut
+[3, 1, 2] [2, 1, 3] {1: 1} W(1)
+deref_mut
+[3, 1, 2] [1, 3, 2] {1: 1} W(1)
+deref_mut
+[3, 1, 2] [1, 1, 1] {1: 1} W(1)
+deref_mut
+[1, 1, 1] [3, 1, 2] {1: 1} W(1)
+deref_mut
+[1, 1, 1] [3, 1, 2] {1: 1} W(1)
+deref_mut
+[4, 2, 3] [3, 1, 2] {1: 1} W(1)
+deref_mut
+[3, 1, 2] [4, 2, 3] {1: 1} W(1)
+deref_mut
+[3, 1, 2] [4, 2, 3] {1: 1} W(1)
+deref_mut
+[3, 1, 2] [3, 1, 2] {1: 2} W(1)
+deref_mut
+[] [3, 1, 2] {1: 1} W(1)
+deref_mut
+[1, 1, 1] [3, 1, 2] {1: 1} W(1)
+deref_mut
+[1, 1, 2] [3, 1, 2] {1: 1} W(1)
+deref_mut
+[1, 1, 2] [3, 1, 2] {1: 1} W(1)
+== patterns, closures and references
+deref_mut
+[3, 1, 2] [3, 1, 2] Some(2) W(1)
+deref_mut
+[3, 1, 2] [3, 1, 2] Some(2) W(1)
+deref_mut
+[3, 1, 2] [3, 1, 2] Some(2) W(1)
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+[] [3, 1, 2] Some(1) W(1)
+deref_mut
+[3, 1, 2] [3, 1, 2] Some(1) W(1)
+deref_mut
+add_assign
+[3, 1, 2] [3, 1, 2] Some(1) W(1)
+deref_mut
+[3, 1, 2] [3, 1, 2] Some(1) W(1)
+deref_mut
+add_assign
+[3, 1, 2] [3, 1, 2] Some(1) W(1)
+deref_mut
+[3, 1, 2] [3, 1, 2] Some(1) W(2)
+deref_mut
+[3, 1, 2] [3, 1, 2] Some(1) W(2)
+deref_mut
+[3, 1, 2] [3, 1, 2] None W(1)
+== write!
+deref_mut
+s1
+deref_mut
+deref_mut
+["ab"]
+deref_mut
+deref_mut
+[97, 98]
+== indexes
+deref_mut
+deref_mut
+deref
+deref
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+add_assign
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref
+deref_mut
+deref_mut
+deref
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref
+deref_mut
+deref
+deref_mut
+deref
+[3, 11, 12] [3, 2, 2]
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref
+[[2, 4, 6]] 3
+deref_mut
+deref_mut
+deref_mut
+deref
+[3] 3
+== several
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+add_assign
+deref_mut
+deref_mut
+deref_mut
+deref
+deref_mut
+deref_mut
+add_assign
+deref_mut
+deref_mut
+add_assign
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+deref_mut
+== slices of a trait
+deref_mut
+deref_mut
+deref
+[13, 21, 22] 3
+== numbers
+deref_mut
+deref_mut
+4
+deref_mut
+deref_mut
+deref_mut
+(3, 6.0, false)
+deref_mut
+3
+deref_mut
+deref_mut
+deref_mut
+[9]
+deref_mut
+add_assign
+deref_mut
+add_assign
+[W(5)]
+== callees
+deref_mut
+deref_mut
+1 3
+deref_mut
+deref_mut
+1 4
+deref_mut
+deref
+2 4
+== text
+deref_mut
+deref_mut
+deref
+Abc 2
+deref_mut
+deref_mut
+deref
+Abc 2
+Abc
+Abc
+Abc
+{1: "aBC"}
+Some(1) bc
+== a clone
+deref
+abcd
+deref
+deref_mut
+["abcd"]
+== `&self` methods with the names of a slice's
+deref
+deref
+deref
+deref
+deref
+deref
+1 5 5
+deref
+deref
+deref
+2 5 5
+deref
+deref
+deref
+3 5 5
+deref
+deref
+deref
+deref
+deref
+deref
+1 5 5
+deref_mut
+deref
+deref
+2 3
+deref
+deref
+1
+deref
+deref
+5
+== an array's own method before its slice's
+deref
+6
+deref
+6
+deref_mut
+([6, 8], 1)
+== ranges of a type's own that derefs to a text
+index_mut
+index_mut
+index
+[1, 6, 4] 2 3
+index_mut
+[1, 6, 8]
+== an `FnMut` that is an `Fn` too
+deref
+deref
+deref
+2 3 4
+deref_mut
+deref_mut
+4 8
+== an index through nine pointers
+1 1
