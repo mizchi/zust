@@ -10419,7 +10419,7 @@ impl Cx<'_> {
             let ty = self.prog.subst(self.prog.consts[ci as usize].ty, &[owner]);
             self.const_value(func, ci, Some(ty))?
         } else if is_place_expr(func) && !matches!(&**func, Expr::Path(..) if self.fn_item(func).is_some()) {
-            let callee = self.mut_callee_of(func);
+            let callee = self.mut_callee_of(func, cargs.len());
             let mut_recv = std::mem::replace(&mut self.mut_recv, callee);
             let p = self.place(func);
             self.mut_recv = mut_recv;
@@ -10512,7 +10512,7 @@ impl Cx<'_> {
                     // nothing calls): the call is checked against the bound, its result a value of the bound's result
                     // type; `FnMut` borrows the callee mutably, `FnOnce` takes it. A bound of a program's trait whose
                     // supertrait is one (`C: Callback` of `trait Callback: Fn(u8) -> u8 {}`) is that one)
-                    let bound = self.prog.structs[sid as usize].placeholder.as_ref().and_then(|bs| self.callable_bound(bs));
+                    let bound = self.prog.structs[sid as usize].placeholder.as_ref().and_then(|bs| self.callable_bound(bs, args.len()));
                     if let (Some((kind, b)), true) = (bound, self.prog.is_placeholder(sid)) {
                         let (ps, ret) = self.dyn_fn_sig(&b).map_err(|e| self.at(SP, e))?;
                         // (the bound's arity and its parameters of primitive types. A placeholder's instance's type errors

@@ -195,6 +195,53 @@ fn len(c: &Mutex<Vec<u32>>) -> u32 {
     c.lock().unwrap().len() as u32
 }
 
+/// `+=` on a place of a type that a bound names is a call of `add_assign` in the generic fn (the place first), even
+/// where the type is a number; not where the bound says which number it is
+trait Sum {
+    type N: AddAssign<u32>;
+}
+
+impl Sum for u8 {
+    type N = u32;
+}
+
+fn of_assoc<T: Sum>(v: &mut [T::N]) {
+    v[u("l")] += t("r");
+}
+
+fn of_assoc_field<T: Sum>(v: &mut Vec<(T::N, u32)>) {
+    v[u("l")].0 += t("r");
+    v[u("l")].1 += t("r");
+}
+
+fn of_item<I: Iterator>(v: &mut [I::Item], _: I)
+where
+    I::Item: AddAssign<u32>,
+{
+    v[u("l")] += t("r");
+}
+
+fn of_known_item<I: Iterator<Item = u32>>(v: &mut [I::Item], _: I) {
+    v[u("l")] += t("r");
+}
+
+fn of_known_assoc<T>(v: &mut [T::N])
+where
+    T: Sum<N = u32>,
+{
+    v[u("l")] += t("r");
+}
+
+struct Sums<T: Sum> {
+    v: Vec<T::N>,
+}
+
+impl<T: Sum> Sums<T> {
+    fn add(&mut self) {
+        self.v[u("l")] += t("r");
+    }
+}
+
 fn main() {
     println!("== calls on the way");
     {
@@ -615,5 +662,21 @@ fn main() {
     {
         let q = P { v: mk("ab").0.bytes().map(|b| b as u32).collect(), ..P { n: mk("c").n(), ..{ t("m"); p() } } };
         println!("{:?}", q);
+    }
+    println!("== a type that a bound names");
+    {
+        let mut v = [1, 2];
+        of_assoc::<u8>(&mut v);
+        of_item(&mut v, 0..3);
+        println!("{v:?}");
+        of_known_item(&mut v, 0..3);
+        of_known_assoc::<u8>(&mut v);
+        println!("{v:?}");
+        let mut v = vec![(1, 1)];
+        of_assoc_field::<u8>(&mut v);
+        println!("{v:?}");
+        let mut s = Sums::<u8> { v: vec![1] };
+        s.add();
+        println!("{:?}", s.v);
     }
 }

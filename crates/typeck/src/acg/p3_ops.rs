@@ -1266,7 +1266,8 @@ impl Cx<'_> {
             // (for primitive operands the right side is evaluated first, then the place on the left (as rustc does:
             // `{ log(L); x }.0 += { log(R); 0 }` logs R, L))
             // (in a generic fn, `x += y` with x of a type parameter is a call of `add_assign` (left first), even when
-            // the instance's type is primitive)
+            // the instance's type is primitive. So is one of a type a parameter's bound names, `v[0] += 1` of a
+            // `v: &mut [T::Item]`)
             // (a left side whose type is not known ahead (`(*r.borrow_mut()).y`) is placed first: its type is the
             // hint for a literal on the right. One of only a variable and fields has no effects: placing it first is
             // not observable, and needs no type lookup ahead)
@@ -1280,8 +1281,11 @@ impl Cx<'_> {
             // (`n += &m` is a call of `add_assign` (left first))
             let first = self.value_goes_first(left, right) && !matches!(self.peek(right), Some(Ty::Ref(..)));
             let lt0 = if plain && !first { None } else { self.peek(left) };
-            let generic = lt0.is_some_and(|t| self.env.params.iter().any(|(_, pt)| *pt == t))
-                && !matches!(self.gen_ty(left, 0), Some(t) if !matches!(t, Ty::Param(_)));
+            let generic = lt0.is_some() && match self.gen_ty(left, 0) {
+                Some(Ty::Assoc(a)) => !self.bound_names_type(a),
+                Some(t) => matches!(t, Ty::Param(_)),
+                None => self.env.params.iter().any(|(_, pt)| Some(*pt) == lt0),
+            };
             let mut lhs = None;
             let simple = matches!(root, Expr::Path(..) | Expr::Block(..)) && (first || super::assign::only_read(right));
             if receiver_first || generic || lt0.is_none() || !first && (plain || !simple) {

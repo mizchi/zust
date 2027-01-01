@@ -99,6 +99,22 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether a bound of the fn's type parameter says which type its associated type is (`T::N` with `T: Num<N = u8>`)
+    #[cold]
+    pub(crate) fn bound_names_type(&self, a: &crate::types::AssocTy) -> bool {
+        let gens = &self.prog.sigs[self.root as usize].generics;
+        let (Ty::Param(i), Some(name)) = (a.base, a.name.rsplit([':', '#']).next()) else { return false };
+        gens.get(i as usize).is_some_and(|(_, bounds)| {
+            bounds.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b)).any(|(n, t)| {
+                n == name && match &t {
+                    crate::types::TySyn::Prim(_) => true,
+                    crate::types::TySyn::Named(t) => !gens.iter().any(|g| g.0 == *t),
+                    _ => false,
+                }
+            })
+        })
+    }
+
     /// `left = right` with the value first (value_goes_first). t: the place's type
     pub(crate) fn assign_value_first(&mut self, left: &Expr, right: &Expr, t: Ty) -> R<V> {
         self.bk_frame();

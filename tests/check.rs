@@ -30463,3 +30463,36 @@ fn values_of_closures_with_types_that_name_each_other() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].line == line && errors[0].msg.contains("(E0502)"), "{errors:?}");
 }
+
+/// A value of a type parameter with several `Fn` bounds is called by the first of `Fn`, `FnMut` and `FnOnce` that takes
+/// as many arguments as it is given
+#[test]
+fn a_call_takes_the_fn_bound_of_its_arity() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let derefs = "struct D<T>(T);\n\
+        impl<T> std::ops::Deref for D<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }\n\
+        impl<T> std::ops::DerefMut for D<T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }\n\
+        struct H<F> { f: F }\n\
+        trait Cb: Fn(u8) {}\n\
+        fn main() {}\n";
+    for (body, expected) in [
+        ("fn t<F: Fn() + FnMut(u8)>(f: F) { f(); }", None),
+        ("fn t<F: FnMut(u8) + Fn()>(mut f: F) { f(1); f(); }", None),
+        ("fn t<F: Fn(u8, u8) + FnMut(u8) + FnOnce()>(mut f: F) { f(1); f(1, 2); f(); }", None),
+        ("fn t<F: FnMut(u8) -> u8 + Fn() -> u16>(mut f: F) -> u16 { let a: u8 = f(1); a as u16 + f() }", None),
+        ("fn t<F: Fn() + FnMut(u8)>(mut d: D<H<F>>) { (d.f)(1); }", None),
+        ("fn t<F: Fn() + FnMut(u8)>(d: D<H<F>>) { (d.f)(); }", None),
+        ("fn t<F: Fn() + FnMut(u8)>(f: F) { f(1); }", Some("cannot borrow `f` as mutable")),
+        ("fn t<F: Cb + FnMut()>(f: F) { f(1); f(); }", Some("cannot borrow `f` as mutable")),
+        ("fn t<F: Fn() + FnMut(u8)>(d: D<H<F>>) { (d.f)(1); }", Some("cannot borrow `d` as mutable")),
+        ("fn t<F: Fn(u8) + FnOnce()>(f: F) { f(1); f(); f(1); }", Some("use of moved value: `f`")),
+        ("fn t<F: FnMut(u8) + Fn()>(mut f: F) { f(1); let s = String::new(); let r = &s; drop(s); println!(\"{r}\"); }", Some("cannot move out of `s`")),
+        ("fn t<F: FnMut(u8) -> u8 + Fn() -> u16>(f: F) -> u8 { f() }", Some("expected `u8`, found `u16`")),
+    ] {
+        let errors = check(&format!("{derefs}{body}\n"));
+        match expected {
+            None => assert!(errors.is_empty(), "{body}: {errors:?}"),
+            Some(text) => assert!(errors.len() == 1 && errors[0].line == 7 && errors[0].msg.contains(text), "{body}: {errors:?}"),
+        }
+    }
+}

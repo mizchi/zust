@@ -194,3 +194,22 @@ m
 drop c
 drop ab
 P { n: 1, v: [97, 98], b: 1 }
+== a type that a bound names
+l
+r
+l
+r
+[1, 2]
+r
+l
+r
+l
+[1, 2]
+l
+r
+r
+l
+[(1, 1)]
+l
+r
+[1]

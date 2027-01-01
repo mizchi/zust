@@ -28,8 +28,8 @@ impl Cx<'_> {
     }
 
     /// The callee of `(d.hook)(x)` (its address) where the call borrows it mutably, as an `FnMut`, and it is reached
-    /// through a type of the program's with a `DerefMut`. 0 for the others
-    pub(crate) fn mut_callee_of(&self, callee: &Expr) -> usize {
+    /// through a type of the program's with a `DerefMut`. 0 for the others. count: how many arguments it is given
+    pub(crate) fn mut_callee_of(&self, callee: &Expr, count: usize) -> usize {
         if self.prog.deref_mut_of.is_empty() || !self.through_deref_mut(callee) {
             return 0;
         }
@@ -41,7 +41,7 @@ impl Cx<'_> {
         }
         if let Some(Ty::Param(i)) = declared {
             let bounds = self.prog.sigs[self.root as usize].generics.get(i as usize);
-            let by_mut = bounds.and_then(|(_, bounds)| self.callable_bound(bounds)).is_some_and(|(kind, _)| kind == "FnMut");
+            let by_mut = bounds.and_then(|(_, bounds)| self.callable_bound(bounds, count)).is_some_and(|(kind, _)| kind == "FnMut");
             return if by_mut { strip_paren(callee) as *const Expr as usize } else { 0 };
         }
         let mut t = self.peek(callee);
@@ -57,16 +57,18 @@ impl Cx<'_> {
     }
 
     /// The `Fn` trait that a value of a type parameter with these bounds is called by, with the bound's text: an `Fn`
-    /// before an `FnMut`, that before an `FnOnce` (`F: FnMut() + Fn()`). One may be a supertrait of a trait of the
-    /// program's (`C: Callback` of `trait Callback: Fn(u8) -> u8 {}`)
-    pub(crate) fn callable_bound(&self, bounds: &[String]) -> Option<(String, String)> {
-        let parsed = |text: &str| crate::ast_summary::parse_fn_bound(text).map(|(kind, _, _)| (kind, text.to_string()));
+    /// before an `FnMut`, that before an `FnOnce` (`F: FnMut() + Fn()`), of those that take `count` arguments where
+    /// one does (`f(1)` with `F: FnMut(u8) + Fn()`). One may be a supertrait of a trait of the program's (`C: Callback`
+    /// of `trait Callback: Fn(u8) -> u8 {}`)
+    pub(crate) fn callable_bound(&self, bounds: &[String], count: usize) -> Option<(String, String)> {
+        let parsed = |text: &str| crate::ast_summary::parse_fn_bound(text).map(|(kind, params, _)| (kind, params.len(), text.to_string()));
         bounds.iter().filter_map(|b| parsed(b).or_else(|| self.prog.callable_super_text(b).and_then(|b| parsed(&b))))
-            .min_by_key(|(kind, _)| match kind.as_str() {
+            .min_by_key(|(kind, params, _)| (*params != count, match kind.as_str() {
                 "Fn" => 0,
                 "FnMut" => 1,
                 _ => 2,
-            })
+            }))
+            .map(|(kind, _, text)| (kind, text))
     }
 
     /// The type of `x[i]` and `x[a..b]` where x derefs to a Vec, an array or a slice, and of `*x`, in an expression the
