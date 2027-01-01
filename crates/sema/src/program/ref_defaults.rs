@@ -22,7 +22,11 @@ impl Program {
         {
             return None;
         }
-        let takes = self.recv_code(id);
+        // (and `self: Box<Self>` a Box of it; no other pointer to Self is looked for)
+        let takes = *self.sigs[id as usize].params.first()?;
+        if !matches!(takes, Ty::Param(0) | Ty::Ref(_, Ty::Param(0)) | Ty::Box(Ty::Param(0))) {
+            return None;
+        }
         let mut at = receiver;
         for _ in 0..8 {
             let referent = if let Ty::Ref(_, inner) = at { *inner } else { at };
@@ -36,8 +40,9 @@ impl Program {
             }
             for given in [at, Ty::Ref(false, intern(at)), Ty::Ref(true, intern(at))] {
                 let own = match (takes, given) {
-                    (0, _) => given,
-                    (1, Ty::Ref(false, inner)) | (2, Ty::Ref(true, inner)) => *inner,
+                    (Ty::Param(_), _) => given,
+                    (Ty::Box(_), Ty::Box(inner)) => *inner,
+                    (Ty::Ref(change, _), Ty::Ref(mutable, inner)) if change == mutable => *inner,
                     _ => continue,
                 };
                 match self.tdb.holds(self, own, tr) {

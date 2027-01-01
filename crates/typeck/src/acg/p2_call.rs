@@ -25768,6 +25768,7 @@ impl Cx<'_> {
                 && slots.iter().all(|&c| matches!(c, R_STATIC | R_ELIDED_ADT | R_DYN_DEFAULT))
                 && !self.prog.has_param(sig.ret)
                 && self.default_objects(sig.ret, 0) != Some(false)
+                && !self.writes_unused_lifetimes(slots)
                 && regionck::count(self.prog, sig.ret, 0).is_some_and(|count| count + erased == written + self.objects(sig.ret, 0));
         }
         let default_object = slots.contains(&crate::types::R_DYN_DEFAULT);
@@ -25827,6 +25828,9 @@ impl Cx<'_> {
         if erased == 0 {
             return false;
         }
+        if self.writes_unused_lifetimes(codes) {
+            return true;
+        }
         let (mut written, mut named, mut plain, mut at) = (0, 0, 0, 0);
         while let Some(&code) = codes.get(at) {
             at += 1;
@@ -25848,6 +25852,34 @@ impl Cx<'_> {
             written += self.objects(ret, 0);
         }
         regionck::count(self.prog, ret, 0).is_none_or(|count| count + erased > written)
+    }
+
+    /// Whether the codes of a signature's result, one of them of a type written without a lifetime, may be more than its
+    /// regions: the program has an alias with a lifetime that is no region of its type (`type Byte<'a> = u8`)
+    pub(crate) fn writes_unused_lifetimes(&self, codes: &[u8]) -> bool {
+        let prog = self.prog;
+        !prog.alias_lts.is_empty() && codes.contains(&crate::types::R_ELIDED_ADT)
+            && prog.alias_lts.iter().any(|(name, &lifetimes)| {
+                !prog.alias_rcodes.contains_key(name) && prog.aliases.get(name).is_none_or(|(_, body)| self.regions_written(body) < lifetimes as usize)
+            })
+    }
+
+    /// How many regions a type has at least, by what is written of it
+    fn regions_written(&self, t: &crate::types::TySyn) -> usize {
+        use crate::types::TySyn;
+        let named = |name: &String| match (self.prog.alias_lts.get(name), self.prog.struct_index.get(name)) {
+            (Some(&lifetimes), _) => lifetimes as usize,
+            (None, Some(&id)) => crate::program::adt_region_count(self.prog, id) + self.erased_region(id),
+            (None, None) => 0,
+        };
+        match t {
+            TySyn::Ref(_, inner) => 1 + self.regions_written(inner),
+            TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => self.regions_written(inner),
+            TySyn::Tuple(parts) => parts.iter().map(|part| self.regions_written(part)).sum(),
+            TySyn::Named(name) => named(name),
+            TySyn::App(name, args) => named(name) + args.iter().map(|arg| self.regions_written(arg)).sum::<usize>(),
+            _ => 0,
+        }
     }
 
     /// How many types without a lifetime are in a type: each has a code of its own where it is written, and none where an

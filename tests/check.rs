@@ -30593,6 +30593,66 @@ fn what_a_mut_self_method_keeps_of_an_argument_of_its_own_type_parameter() {
     ]);
 }
 
+/// Of a struct with fields of both, the loan that the tied field was given is kept, also where it is one of the place
+/// that the untied one borrows: `Two { o: &s, k: first(&s) }`
+#[test]
+fn what_a_mut_self_method_keeps_of_a_struct_with_tied_and_untied_fields() {
+    check_last_lines("fn main() {}\n\
+         pub trait Seed<'de> { fn get(&self) -> &'de u8; }\n\
+         pub struct R<'de>(Vec<&'de u8>); impl<'de> R<'de> { fn add<K: Seed<'de>>(&mut self, k: K) { self.0.push(k.get()); } }\n\
+         pub struct Two<'x, 'de> { o: &'x String, k: &'de u8 } impl<'x, 'de> Seed<'de> for Two<'x, 'de> { fn get(&self) -> &'de u8 { self.k } }\n\
+         impl<'x, 'de> Two<'x, 'de> { fn new(o: &'x String, k: &'de u8) -> Self { Two { o, k } } fn same<'a>(o: &'a String, k: &'a u8) -> Two<'a, 'a> { Two { o, k } } }\n\
+         pub struct Out<'x: 'de, 'de>(&'x String, &'de u8); impl<'x, 'de> Seed<'de> for Out<'x, 'de> { fn get(&self) -> &'de u8 { self.1 } }\n\
+         pub struct Mu<'x, 'de>(&'x mut Vec<&'de u8>, &'de u8); impl<'x, 'de> Seed<'de> for Mu<'x, 'de> { fn get(&self) -> &'de u8 { self.0[0] } }\n\
+         pub static B: u8 = 1; pub fn first(s: &String) -> &u8 { &s.as_bytes()[0] }\n", &[
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two { o: &s, k: &B }); drop(s); r.0.len(); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two::new(&s, &B)); drop(s); r.0.len(); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let z: &u8 = &B; let mut r = R(vec![]); let t = Two { o: &s, k: z }; r.add(t); drop(s); r.0.len(); }", None),
+        ("pub fn f() { let mut w = vec![&B]; let mut r = R(vec![]); r.add(Mu(&mut w, &B)); drop(w); r.0.len(); }", None),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two { o: &s, k: first(&s) }); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); let o = &s; r.add(Two { k: first(o), o }); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two::new(&s, first(&s))); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Two::same(&s, &B)); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); let t = Two { o: &s, k: first(&s) }; r.add(t); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut r = R(vec![]); r.add(Out(&s, &B)); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::from(\"a\"); let mut w = vec![first(&s)]; let mut r = R(vec![]); r.add(Mu(&mut w, &B)); drop(w); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+    ]);
+}
+
+/// A lifetime given to an alias that does not use it (`type Byte<'a> = u8`) is not one of the regions of a result, which
+/// may leave another out: `(Cow<str>, &'static Byte<'static>)` borrows the argument
+#[test]
+fn a_result_written_with_an_alias_of_an_unused_lifetime_borrows_what_it_leaves_out() {
+    check_last_lines("fn main() {}\n\
+         use std::borrow::Cow;\n\
+         pub type Byte<'unused> = u8; pub type Names<'a> = Vec<Cow<'a, str>>; pub struct W<'a>(&'a str); pub static N: u8 = 3;\n\
+         pub struct Ag<'a> { s: &'a str }\n\
+         pub fn cow(a: Ag<'_>) -> (Cow<str>, &'static Byte<'static>) { (Cow::Borrowed(a.s), &N) }\n\
+         pub fn names(a: Ag<'_>) -> (Cow<str>, Names<'static>, Byte<'static>) { (Cow::Borrowed(a.s), vec![], 1) }\n\
+         pub fn own(a: Ag<'_>) -> (W, &'static Byte<'static>) { (W(a.s), &N) }\n\
+         pub fn text(_: Ag<'_>) -> (String, &'static u8) { (String::new(), &N) }\n\
+         impl<'a> Ag<'a> { fn of(&self) -> (Cow<str>, &'static Byte<'static>) { (Cow::Borrowed(self.s), &N) } }\n", &[
+        ("pub fn f() { let s = String::new(); let r = cow(Ag { s: &s }); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let r = names(Ag { s: &s }); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let r = own(Ag { s: &s }); drop(s); r.1.count_ones(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let g = Ag { s: &s }; let r = g.of(); drop(s); r.0.len(); }", Some("cannot move out of `s` because it is borrowed")),
+        ("pub fn f() { let s = String::new(); let r = text(Ag { s: &s }); drop(s); r.0.len(); }", None),
+    ]);
+}
+
+/// `self: Box<Self>` of a default method takes the box of a Self, where a reference and the box implement the trait too
+#[test]
+fn a_default_method_with_a_boxed_receiver_is_of_what_the_box_holds() {
+    check_last_lines("fn main() {}\n\
+         pub trait Tr { fn unbox(self: Box<Self>) -> Self where Self: Sized { *self } } impl Tr for u8 {} impl Tr for Box<u8> {} impl Tr for &'static u8 {}\n\
+         pub trait Two { fn unbox2(self: Box<Self>) -> Self where Self: Sized { *self } } impl Two for u8 {} impl Two for &'static u8 {}\n", &[
+        ("pub fn f() -> u8 { let n = Box::new(7u8).unbox(); n + 1 }", None),
+        ("pub fn f() -> u8 { let f = |b: Box<u8>| b.unbox(); f(Box::new(3)) + 1 }", None),
+        ("pub fn f() -> u8 { let f = |b: Box<u8>| b.unbox2(); f(Box::new(3)) + 1 }", None),
+        ("pub fn f() -> bool { let n = Box::new(7u8).unbox(); n }", Some("expected `bool`, found `u8`")),
+    ]);
+}
+
 /// A closure's result holds what a value that it captured borrows only where it is made of it: the position read out of
 /// a moved cursor is a number
 #[test]

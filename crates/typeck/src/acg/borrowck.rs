@@ -3690,7 +3690,7 @@ fn mentions_in_value(e: &Expr, n: &str) -> bool {
 }
 
 /// e has a macro call, whose arguments `mentions` does not look into
-fn has_macro(e: &Expr) -> bool {
+pub(crate) fn has_macro(e: &Expr) -> bool {
     if matches!(e, Expr::Macro(..)) {
         return true;
     }
@@ -4668,6 +4668,11 @@ impl Cx<'_> {
             call @ (Expr::Call(..) | Expr::MethodCall(..)) => self.bk.call_fields.get(&(call as *const Expr as usize)),
             _ => None,
         }
+    }
+
+    /// What each of the fields of the struct owner in a local holds, of those it is known for
+    pub(crate) fn bk_known_fields(&self, local: u32, owner: u32) -> Option<&[(usize, Src)]> {
+        self.bk.local_fields.get(&local).filter(|known| !known.option && known.owner == owner).map(|known| known.fields.as_slice())
     }
 
     fn bk_bind_call_fields(&mut self, local: u32, fields: CallFields) {
@@ -7386,6 +7391,11 @@ impl Cx<'_> {
             }
         }
         if !rc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT) {
+            return false;
+        }
+        // (nor where a lifetime that an alias does not use is written for one that is left out, `(Cow<str>, &'b Byte<'b>)`
+        // of `type Byte<'a> = u8`)
+        if self.writes_unused_lifetimes(rc) {
             return false;
         }
         let Some(regions) = super::regionck::count(self.prog, sig.ret, 0) else { return false };
@@ -11908,7 +11918,7 @@ impl Cx<'_> {
     /// A part of an aggregate whose type is want (bk_direct): `&x` of x a reference, where want is not a reference to
     /// x's type, is a deref coercion (`W { slice: &self }` with self: `&[T]`), which copies `*x`'s reference: it holds
     /// what x does, not a loan of x
-    fn bk_direct_part(&self, x: &Expr, want: Option<Ty>, out: &mut Vec<Src>) {
+    pub(crate) fn bk_direct_part(&self, x: &Expr, want: Option<Ty>, out: &mut Vec<Src>) {
         if let (Expr::Ref(_, inner), Some(w)) = (strip_paren(x), want) {
             if let Some(it @ Ty::Ref(..)) = self.peek(inner) {
                 if !matches!(w, Ty::Ref(_, i) if *i == it) {
