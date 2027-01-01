@@ -14,6 +14,35 @@ use crate::parse::Expr;
 use crate::types::Ty;
 use crate::acg::clif::types;
 
+/// The trait of a bound as written, without its arguments and binder
+fn trait_head(bound: &str) -> &str {
+    let b = match bound.strip_prefix("for<").or_else(|| bound.strip_prefix("for <")) {
+        Some(rest) => rest.split_once('>').map_or(rest, |x| x.1),
+        None => bound,
+    };
+    b.split('<').next().unwrap_or(b).trim().trim_start_matches('?').trim()
+}
+
+/// trait_head's last name
+fn trait_tail(bound: &str) -> &str {
+    let head = trait_head(bound);
+    head.rsplit("::").next().unwrap_or(head).trim()
+}
+
+/// A bound as a trait writes it, of a type with the bound `of`: with the arguments that gives the trait's parameters,
+/// and the type's name for `Self` (None: one of them is not known)
+fn with_args(written: &str, params: &[String], of: &str, own: Option<&str>) -> Option<String> {
+    let inner = of.split_once('<').map(|x| x.1.trim_end()).map(|x| x.strip_suffix('>').unwrap_or(x)).unwrap_or("");
+    let args: Vec<&str> = crate::program::written_type_args(inner).into_iter()
+        .filter(|a| !a.trim_start().starts_with('\'') && !a.split_once('=').is_some_and(|(n, _)| !n.contains(['<', '(']))).collect();
+    let words: Option<Vec<&str>> = written.split(' ').map(|w| match params.iter().position(|p| p == w) {
+        Some(i) => args.get(i).copied(),
+        None if w == "Self" => own,
+        None => Some(w),
+    }).collect();
+    Some(words?.join(" "))
+}
+
 /// How a place is reached
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Way {
@@ -99,20 +128,211 @@ impl Cx<'_> {
         }
     }
 
-    /// Whether a bound of the fn's type parameter says which type its associated type is (`T::N` with `T: Num<N = u8>`)
+    /// Whether `place op= value` is a call of the operator's method in the generic fn, whatever the instance's types (t:
+    /// the place's): its type there is a type parameter, or an associated type that the bounds do not say
     #[cold]
-    pub(crate) fn bound_names_type(&self, a: &crate::types::AssocTy) -> bool {
-        let gens = &self.prog.sigs[self.root as usize].generics;
-        let (Ty::Param(i), Some(name)) = (a.base, a.name.rsplit([':', '#']).next()) else { return false };
-        gens.get(i as usize).is_some_and(|(_, bounds)| {
-            bounds.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b)).any(|(n, t)| {
-                n == name && match &t {
-                    crate::types::TySyn::Prim(_) => true,
-                    crate::types::TySyn::Named(t) => !gens.iter().any(|g| g.0 == *t),
-                    _ => false,
-                }
-            })
+    pub(crate) fn opaque_place(&self, place: &Expr, op: &str, t: Ty) -> bool {
+        match self.declared_place(place, 0).filter(|t| !matches!(t, Ty::Param(crate::program::HOLE))) {
+            Some(Ty::Assoc(a)) => !self.bound_names_type(a),
+            Some(t) => matches!(t, Ty::Param(_)),
+            // (not known: one of them whose type here is t, and for which the bounds give the operator)
+            None => {
+                let tr = match op {
+                    "+" => "AddAssign",
+                    "-" => "SubAssign",
+                    "*" => "MulAssign",
+                    "/" => "DivAssign",
+                    "%" => "RemAssign",
+                    "^" => "BitXorAssign",
+                    "&" => "BitAndAssign",
+                    "|" => "BitOrAssign",
+                    "<<" => "ShlAssign",
+                    _ => "ShrAssign",
+                };
+                self.env.params.iter().enumerate().any(|(i, &(_, pt))| self.opaque_as(Ty::Param(i as u8), pt, tr, t, 0))
+            }
+        }
+    }
+
+    /// Whether t is what the instance has for p (pt), a type parameter or an associated type of one that the bounds do
+    /// not say, or for such an associated type of it, and p's bounds have the trait tr
+    fn opaque_as(&self, p: Ty, pt: Ty, tr: &str, t: Ty, depth: u32) -> bool {
+        let bounds = self.bounds_of(p, 0);
+        if pt == t && bounds.iter().any(|b| trait_tail(b) == tr) && !matches!(p, Ty::Assoc(a) if self.bound_names_type(a)) {
+            return true;
+        }
+        if depth > 2 {
+            return false;
+        }
+        let of = |tr: &str| bounds.iter().any(|b| tr == trait_head(b) || tr == trait_tail(b));
+        let mut names: Vec<&String> = self.prog.assoc_bounds.keys().filter(|(tr, _)| of(tr)).map(|(_, name)| name).collect();
+        names.sort_unstable();
+        names.dedup();
+        names.into_iter().any(|name| {
+            let member = Ty::Assoc(crate::types::intern_assoc(crate::types::AssocTy { base: p, name: name.clone() }));
+            self.prog.assoc_of(pt, name).is_some_and(|value| self.opaque_as(member, value, tr, t, depth + 1))
         })
+    }
+
+    /// The type of a place as the generic fn has it (gen_ty), also of a field of what a method gives, and of what that
+    /// dereferences to
+    fn declared_place(&self, e: &Expr, depth: u32) -> Option<Ty> {
+        if depth > 32 {
+            return None;
+        }
+        let e = strip_paren(e);
+        // (gen_ty of a `&mut x` it does not know is the instance's)
+        if !matches!(e, Expr::Ref(..)) && let Some(t) = self.gen_ty(e, 0) {
+            return Some(t);
+        }
+        let prog = self.prog;
+        let of = |e: &Expr| self.declared_place(e, depth + 1);
+        // (the steps to what a value derefs to, itself first)
+        let steps = |t: Ty| std::iter::successors(Some(t), |&t| prog.probe_step(t)).take(16);
+        match e {
+            // (a parameter of a fn whose body needs no gen_params)
+            Expr::Path(None, p) => {
+                let n = ident_of(p)?;
+                let f = self.generic_body.filter(|_| self.inline_depth == 0)?;
+                let bound = |s: &Vec<(String, Loc, Ty)>| s.iter().rev().find(|b| b.0 == n).map(|b| b.1);
+                let at = self.scopes.iter().rev().find_map(bound)?;
+                if self.scopes[0].iter().find(|b| b.0 == n).map(|b| b.1) != Some(at) {
+                    return None;
+                }
+                let recv = f.sig.recv.is_some() as usize;
+                let i = if n == "self" { 0 } else { recv + f.sig.params.iter().position(|(p, _)| matches!(p, crate::parse::Pat::Ident(_, _, x, None) if x == n))? };
+                prog.sigs[self.root as usize].params.get(i).copied()
+            }
+            Expr::Unary(op, x, _) if op == "*" => prog.probe_step(of(x)?),
+            Expr::Ref(m, x) => Some(Ty::Ref(*m, intern(of(x)?))),
+            Expr::Block(None, false, b) => match b.stmts.last()? {
+                Stmt::Expr(tail, false) => of(tail),
+                _ => None,
+            },
+            Expr::Field(x, f, _) => steps(of(x)?).find_map(|t| match t {
+                Ty::Struct(sid) => self.declared_field_of(sid, f),
+                _ => None,
+            }),
+            Expr::Index(x, k, _) if !matches!(&**k, Expr::Range(..)) => steps(of(x)?).find_map(|t| match t {
+                Ty::Slice(t) | Ty::Array(t, _) => Some(*t),
+                Ty::Struct(sid) => prog.std_collection_output(sid),
+                _ => None,
+            }),
+            Expr::MethodCall(x, m, _, args, _) => steps(of(x)?).find_map(|t| {
+                let Ty::Struct(sid) = t else { return None };
+                let sig = &prog.sigs[prog.method(sid, m)? as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                let own = sig.self_ty?;
+                (sig.params.len() == args.len() + 1 && prog.match_ty(own, t, &mut sol)).then_some(())?;
+                // (`impl<T> S<T>`'s T is this fn's of the same index where its self type is t itself. One of the
+                // method's own parameters is none of this fn's)
+                let known = |i: u8| sol[i as usize].is_some() || !prog.names_param(sig.ret, i) || own == t && prog.names_param(own, i);
+                (0..sol.len() as u8).all(known).then(|| prog.partial_subst(sig.ret, &sol))
+            }),
+            _ => None,
+        }
+    }
+
+    /// A field's type as its struct declares it, with the arguments of sid, which may be the fn's type parameters
+    fn declared_field_of(&self, sid: u32, f: &str) -> Option<Ty> {
+        let sd = &self.prog.structs[sid as usize];
+        if self.prog.is_tuple(sid) {
+            return sd.args.get(f.parse::<usize>().ok()?).copied();
+        }
+        let base = &self.prog.structs[self.prog.base_of(sid) as usize];
+        let (_, t, _) = base.fields.iter().find(|x| x.0 == f)?;
+        (sd.args.len() == base.generics.len()).then(|| self.prog.subst(*t, &sd.args))
+    }
+
+    /// Whether the fn's bounds say which type an associated type of its type parameters is (`T::N` with `T: Num<N =
+    /// u8>`), one that is no type parameter
+    #[cold]
+    fn bound_names_type(&self, a: &crate::types::AssocTy) -> bool {
+        self.bound_type(a, 0).is_some_and(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// The type that the fn's bounds say the associated type is: one written in a bound of what it is of or in a
+    /// supertrait's (`trait Sub: Num<N = u8>`), itself followed where it is another associated type (`T: Num<N = <U as
+    /// Num>::N>`)
+    fn bound_type(&self, a: &crate::types::AssocTy, depth: u32) -> Option<Ty> {
+        if depth > 8 {
+            return None;
+        }
+        let gens = &self.prog.sigs[self.root as usize].generics;
+        let names: Vec<&str> = gens.iter().map(|g| g.0.as_str()).collect();
+        let name = a.name.rsplit([':', '#']).next()?;
+        let of = crate::ast_types::split_trait_assoc(&a.name).1.map(trait_tail);
+        let base = match a.base {
+            Ty::Assoc(of) => self.bound_type(of, depth + 1).unwrap_or(a.base),
+            t => t,
+        };
+        if !matches!(base, Ty::Param(_) | Ty::Assoc(_)) {
+            return self.prog.assoc_of(base, name);
+        }
+        let bound = self.bounds_of(base, depth);
+        let (_, t) = bound.iter().filter(|b| of.is_none_or(|of| trait_tail(b) == of))
+            .flat_map(|b| crate::ast_summary::assoc_bindings(b)).find(|(n, _)| n == name)?;
+        match self.prog.resolve_param_bound(&t, gens, &names).ok()? {
+            Ty::Assoc(a) => self.bound_type(a, depth + 1),
+            t => Some(t),
+        }
+    }
+
+    /// The bounds that hold of a type parameter or an associated type of one in the fn: those written for it, those its
+    /// trait declares (`type A: Num<N = u8>`), and their supertraits'
+    fn bounds_of(&self, t: Ty, depth: u32) -> Vec<String> {
+        let prog = self.prog;
+        let gens = &prog.sigs[self.root as usize].generics;
+        let named = |t: Ty| match t {
+            Ty::Param(i) => gens.get(i as usize).map(|g| g.0.as_str()),
+            _ => None,
+        };
+        let mut bounds: Vec<String> = match t {
+            Ty::Param(i) => gens.get(i as usize).map(|g| g.1.clone()).unwrap_or_default(),
+            Ty::Assoc(a) if depth <= 8 => {
+                let Some(name) = a.name.rsplit([':', '#']).next() else { return vec![] };
+                let of = crate::ast_types::split_trait_assoc(&a.name).1.map(trait_tail);
+                let mut found = vec![];
+                for b in self.bounds_of(a.base, depth + 1) {
+                    if of.is_some_and(|of| trait_tail(&b) != of) {
+                        continue;
+                    }
+                    let declared = [trait_head(&b), trait_tail(&b)].into_iter().find_map(|tr| prog.assoc_bounds.get(&(tr.to_string(), name.to_string())));
+                    found.extend(declared.into_iter().flatten().filter_map(|d| with_args(d, &[], &b, named(a.base))));
+                }
+                let names: Vec<&str> = gens.iter().map(|g| g.0.as_str()).collect();
+                for (subject, _, bs) in prog.fn_preds.get(&self.root).into_iter().flatten() {
+                    if let Ok(Ty::Assoc(s)) = prog.resolve_param_bound(subject, gens, &names)
+                        && s.base == a.base && s.name.rsplit([':', '#']).next() == Some(name)
+                    {
+                        found.extend(bs.iter().cloned());
+                    }
+                }
+                found
+            }
+            _ => return vec![],
+        };
+        let mut i = 0;
+        while let Some(b) = bounds.get(i).cloned() {
+            i += 1;
+            let mut supers: Vec<String> = vec![];
+            for map in [&prog.trait_super_args, &prog.trait_super_binds] {
+                if let Some((params, written)) = map.get(trait_head(&b)).or_else(|| map.get(trait_tail(&b))) {
+                    supers.extend(written.iter().filter_map(|s| with_args(s, params, &b, named(t))));
+                }
+            }
+            for s in prog.trait_supers.get(trait_head(&b)).or_else(|| prog.trait_supers.get(trait_tail(&b))).into_iter().flatten() {
+                if !s.starts_with('#') && !supers.iter().any(|w| trait_tail(w) == trait_tail(s)) {
+                    supers.push(s.clone());
+                }
+            }
+            for s in supers {
+                if bounds.len() < 64 && !bounds.contains(&s) {
+                    bounds.push(s);
+                }
+            }
+        }
+        bounds
     }
 
     /// `left = right` with the value first (value_goes_first). t: the place's type

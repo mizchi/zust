@@ -232,6 +232,77 @@ where
     v[u("l")] += t("r");
 }
 
+trait Known: Sum<N = u32> {}
+
+impl Known for u8 {}
+
+fn of_super<T: Known>(v: &mut [T::N]) {
+    v[u("l")] += t("r");
+}
+
+fn of_projection<T: Sum<N = <u8 as Sum>::N>>(v: &mut [T::N]) {
+    v[u("l")] += t("r");
+}
+
+fn of_projection_of<T: Sum<N = U::N>, U: Sum>(v: &mut [T::N]) {
+    v[u("l")] += t("r");
+}
+
+fn of_collected<I: Iterator<Item = u32>>(i: I) {
+    let mut v: Vec<_> = i.collect();
+    v[u("l")] += t("r");
+}
+
+fn of_local<T>(x: T::N)
+where
+    T: Sum,
+{
+    let mut v = vec![x];
+    v[u("l")] += t("r");
+    let mut w = vec![1u32];
+    w[u("l")] ^= t("r");
+}
+
+fn of_gotten<T: Sum>(m: &mut HashMap<u8, T::N>) {
+    *m.get_mut(&(u("l") as u8)).unwrap() += t("r");
+}
+
+fn of_into<I: IntoIterator>(v: &mut I::Item)
+where
+    I::Item: AddAssign<u32>,
+{
+    *{
+        u("l");
+        v
+    } += t("r");
+}
+
+struct Pair<T: Sum> {
+    a: T::N,
+    b: (u32, [T::N; 1]),
+}
+
+impl<T: Sum> Pair<T> {
+    fn me(&mut self) -> &mut Self {
+        u("l");
+        self
+    }
+
+    fn a(&mut self) -> &mut T::N {
+        u("l");
+        &mut self.a
+    }
+
+    fn add(&mut self) {
+        self.me().a += t("r");
+        self.me().b.1[0] += t("r");
+        *self.a() += t("r");
+        self.b.1[u("l")] += t("r");
+        println!("-");
+        self.me().b.0 += t("r");
+    }
+}
+
 struct Sums<T: Sum> {
     v: Vec<T::N>,
 }
@@ -678,5 +749,21 @@ fn main() {
         let mut s = Sums::<u8> { v: vec![1] };
         s.add();
         println!("{:?}", s.v);
+    }
+    {
+        let mut v = [1];
+        of_super::<u8>(&mut v);
+        of_projection::<u8>(&mut v);
+        println!("-");
+        of_projection_of::<u8, u8>(&mut v);
+        println!("-");
+        of_collected(0..1);
+        println!("-");
+        of_local::<u8>(1);
+        println!("-");
+        of_gotten::<u8>(&mut HashMap::from([(0, 1)]));
+        of_into::<Vec<u32>>(&mut v[0]);
+        println!("-");
+        Pair::<u8> { a: 1, b: (1, [1]) }.add();
     }
 }
